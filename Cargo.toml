@@ -1,0 +1,18 @@
+[package]
+name = "git-autopen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Conditionally sign Git commits by committer identity"
+license = "MIT"
+keywords = ["git", "gpg", "openpgp", "signing"]
+categories = ["command-line-utilities", "development-tools"]
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"

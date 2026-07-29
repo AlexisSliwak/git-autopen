@@ -1,45 +1,66 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use crate::profile::MatchField;
+
 pub const HELP: &str = "\
-git-autopen - conditionally sign Git commits by committer identity
+git-autopen - add OpenPGP signatures to matching commits in existing history
 
 USAGE:
-    git-autopen setup --name <NAME> --email <EMAIL> --fingerprint <FPR> [--gpg-program <PATH>]
-    git-autopen <git arguments...>
-    git-autopen -- <git arguments beginning with a reserved word>
+    git-autopen setup --name <NAME> --email <EMAIL> --fingerprint <FPR> [OPTIONS]
+    git-autopen sign-history [--apply]
     git-autopen --help
     git-autopen --version
 
+`sign-history` previews the current branch by default. Add `--apply` to create
+the rewritten history and atomically move the branch after making a backup ref.
 When installed on PATH, `git autopen ...` is equivalent to `git-autopen ...`.
-Run `git-autopen setup --help` for setup details.
 ";
 
 pub const SETUP_HELP: &str = "\
-git-autopen setup - configure the current repository
+git-autopen setup - configure historical commit matching and signing
 
 USAGE:
-    git-autopen setup --name <NAME> --email <EMAIL> --fingerprint <FPR> [--gpg-program <PATH>]
+    git-autopen setup --name <NAME> --email <EMAIL> --fingerprint <FPR> [OPTIONS]
 
 OPTIONS:
-    --name <NAME>           Default committer name and exact signing-policy match
-    --email <EMAIL>         Default committer email and exact signing-policy match
+    --name <NAME>           Exact identity name to match
+    --email <EMAIL>         Exact identity email to match
     --fingerprint <FPR>     Full 40- or 64-hex OpenPGP primary-key fingerprint
+    --match <FIELD>         Identity field: author, committer, or either [default: author]
     --gpg-program <PATH>    GnuPG executable; discovered automatically when omitted
     -h, --help              Print this help
 
 The matching secret key must already be available to GnuPG. Private keys and
-passphrases are never imported, read, or stored by git-autopen. Key unlock and
-hardware-token availability are checked by GnuPG when a commit is signed.
+passphrases are never imported, read, or stored by git-autopen.
+";
+
+pub const HISTORY_HELP: &str = "\
+git-autopen sign-history - sign matching commits in the current branch history
+
+USAGE:
+    git-autopen sign-history
+    git-autopen sign-history --apply
+
+OPTIONS:
+    --apply                 Write rewritten commits and atomically update the branch
+    --dry-run               Preview only; this is the default
+    -h, --help              Print this help
+
+Rewriting a commit changes its object ID, so unsigned descendants are recreated
+with identical metadata, messages, and trees. The tool refuses to invalidate a
+signature on a nonmatching descendant or an affected signed merge tag. Apply
+creates a backup under refs/git-autopen/backups/ before updating the branch.
 ";
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Action {
     Help,
     SetupHelp,
+    HistoryHelp,
     Version,
     Setup(SetupArgs),
-    Proxy(Vec<OsString>),
+    SignHistory(HistoryArgs),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -47,27 +68,33 @@ pub struct SetupArgs {
     pub name: String,
     pub email: String,
     pub fingerprint: String,
+    pub match_field: MatchField,
     pub gpg_program: Option<PathBuf>,
 }
 
-pub fn parse(mut args: Vec<OsString>) -> Result<Action, String> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryArgs {
+    pub apply: bool,
+}
+
+pub fn parse(args: Vec<OsString>) -> Result<Action, String> {
     let Some(first) = args.first() else {
         return Ok(Action::Help);
     };
 
     match first.to_str() {
-        Some("-h" | "--help" | "help") => Ok(Action::Help),
-        Some("-V" | "--version" | "version") => Ok(Action::Version),
-        Some("setup") => parse_setup(args.drain(1..).collect()),
-        Some("--") => {
-            args.remove(0);
-            Ok(Action::Proxy(args))
-        }
-        _ => Ok(Action::Proxy(args)),
+        Some("-h" | "--help" | "help") if args.len() == 1 => Ok(Action::Help),
+        Some("-V" | "--version" | "version") if args.len() == 1 => Ok(Action::Version),
+        Some("setup") => parse_setup(&args[1..]),
+        Some("sign-history" | "rewrite") => parse_history(&args[1..]),
+        Some(command) => Err(format!(
+            "unknown command {command:?}; use `git-autopen --help`"
+        )),
+        None => Err("command names must be valid Unicode".to_owned()),
     }
 }
 
-fn parse_setup(args: Vec<OsString>) -> Result<Action, String> {
+fn parse_setup(args: &[OsString]) -> Result<Action, String> {
     if args
         .iter()
         .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")))
@@ -78,6 +105,7 @@ fn parse_setup(args: Vec<OsString>) -> Result<Action, String> {
     let mut name = None;
     let mut email = None;
     let mut fingerprint = None;
+    let mut match_field = None;
     let mut gpg_program = None;
     let mut index = 0;
 
@@ -90,22 +118,29 @@ fn parse_setup(args: Vec<OsString>) -> Result<Action, String> {
             set_once(&mut name, value.to_owned(), "--name")?;
             index += 1;
         } else if argument == "--name" {
-            let value = next_unicode_value(&args, index, "--name")?;
+            let value = next_unicode_value(args, index, "--name")?;
             set_once(&mut name, value, "--name")?;
             index += 2;
         } else if let Some(value) = argument.strip_prefix("--email=") {
             set_once(&mut email, value.to_owned(), "--email")?;
             index += 1;
         } else if argument == "--email" {
-            let value = next_unicode_value(&args, index, "--email")?;
+            let value = next_unicode_value(args, index, "--email")?;
             set_once(&mut email, value, "--email")?;
             index += 2;
         } else if let Some(value) = argument.strip_prefix("--fingerprint=") {
             set_once(&mut fingerprint, value.to_owned(), "--fingerprint")?;
             index += 1;
         } else if argument == "--fingerprint" {
-            let value = next_unicode_value(&args, index, "--fingerprint")?;
+            let value = next_unicode_value(args, index, "--fingerprint")?;
             set_once(&mut fingerprint, value, "--fingerprint")?;
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--match=") {
+            set_once(&mut match_field, MatchField::parse(value)?, "--match")?;
+            index += 1;
+        } else if argument == "--match" {
+            let value = next_unicode_value(args, index, "--match")?;
+            set_once(&mut match_field, MatchField::parse(&value)?, "--match")?;
             index += 2;
         } else if let Some(value) = argument.strip_prefix("--gpg-program=") {
             set_once(&mut gpg_program, PathBuf::from(value), "--gpg-program")?;
@@ -125,8 +160,35 @@ fn parse_setup(args: Vec<OsString>) -> Result<Action, String> {
         name: required(name, "--name")?,
         email: required(email, "--email")?,
         fingerprint: required(fingerprint, "--fingerprint")?,
+        match_field: match_field.unwrap_or(MatchField::Author),
         gpg_program,
     }))
+}
+
+fn parse_history(args: &[OsString]) -> Result<Action, String> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")))
+    {
+        return Ok(Action::HistoryHelp);
+    }
+
+    let mut apply = false;
+    let mut dry_run = false;
+    for argument in args {
+        match argument.to_str() {
+            Some("--apply") if !apply => apply = true,
+            Some("--dry-run") if !dry_run => dry_run = true,
+            Some("--apply") => return Err("--apply may only be specified once".to_owned()),
+            Some("--dry-run") => return Err("--dry-run may only be specified once".to_owned()),
+            Some(value) => return Err(format!("unknown sign-history option: {value}")),
+            None => return Err("sign-history options must be valid Unicode".to_owned()),
+        }
+    }
+    if apply && dry_run {
+        return Err("--apply and --dry-run cannot be used together".to_owned());
+    }
+    Ok(Action::SignHistory(HistoryArgs { apply }))
 }
 
 fn next_unicode_value(args: &[OsString], index: usize, option: &str) -> Result<String, String> {
@@ -163,23 +225,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_words_proxy_to_git() {
-        assert_eq!(
-            parse(vec![os("status"), os("--short")]).unwrap(),
-            Action::Proxy(vec![os("status"), os("--short")])
-        );
+    fn normal_git_commands_are_not_proxied() {
+        let error = parse(vec![os("commit"), os("-S")]).unwrap_err();
+        assert!(error.contains("unknown command"));
     }
 
     #[test]
-    fn proxy_escape_allows_reserved_word() {
-        assert_eq!(
-            parse(vec![os("--"), os("setup"), os("--help")]).unwrap(),
-            Action::Proxy(vec![os("setup"), os("--help")])
-        );
-    }
-
-    #[test]
-    fn parses_complete_setup() {
+    fn setup_defaults_to_author_matching() {
         let action = parse(vec![
             os("setup"),
             os("--name"),
@@ -187,43 +239,57 @@ mod tests {
             os("--email=test@example.test"),
             os("--fingerprint"),
             os("0123456789012345678901234567890123456789"),
-            os("--gpg-program"),
-            os("C:\\Program Files\\Git\\usr\\bin\\gpg.exe"),
         ])
         .unwrap();
 
-        assert_eq!(
-            action,
-            Action::Setup(SetupArgs {
-                name: "Public Test".to_owned(),
-                email: "test@example.test".to_owned(),
-                fingerprint: "0123456789012345678901234567890123456789".to_owned(),
-                gpg_program: Some(PathBuf::from("C:\\Program Files\\Git\\usr\\bin\\gpg.exe")),
-            })
-        );
+        let Action::Setup(setup) = action else {
+            panic!("expected setup");
+        };
+        assert_eq!(setup.match_field, MatchField::Author);
     }
 
     #[test]
-    fn rejects_missing_and_duplicate_setup_options() {
-        let missing = parse(vec![os("setup"), os("--name"), os("Test")]).unwrap_err();
-        assert!(missing.contains("--email"));
-
-        let duplicate = parse(vec![
+    fn setup_parses_explicit_matching_field_and_program() {
+        let action = parse(vec![
             os("setup"),
-            os("--name=A"),
-            os("--name=B"),
-            os("--email=a@example.test"),
+            os("--name=Public Test"),
+            os("--email=test@example.test"),
             os("--fingerprint=0123456789012345678901234567890123456789"),
+            os("--match=either"),
+            os("--gpg-program"),
+            os("gpg2"),
         ])
-        .unwrap_err();
-        assert!(duplicate.contains("only be specified once"));
+        .unwrap();
+
+        let Action::Setup(setup) = action else {
+            panic!("expected setup");
+        };
+        assert_eq!(setup.match_field, MatchField::Either);
+        assert_eq!(setup.gpg_program, Some(PathBuf::from("gpg2")));
     }
 
     #[test]
-    fn setup_help_does_not_require_options() {
+    fn history_is_preview_only_unless_apply_is_explicit() {
+        assert_eq!(
+            parse(vec![os("sign-history")]).unwrap(),
+            Action::SignHistory(HistoryArgs { apply: false })
+        );
+        assert_eq!(
+            parse(vec![os("rewrite"), os("--apply")]).unwrap(),
+            Action::SignHistory(HistoryArgs { apply: true })
+        );
+        assert!(parse(vec![os("sign-history"), os("--apply"), os("--dry-run")]).is_err());
+    }
+
+    #[test]
+    fn help_does_not_require_setup_options() {
         assert_eq!(
             parse(vec![os("setup"), os("--help")]).unwrap(),
             Action::SetupHelp
+        );
+        assert_eq!(
+            parse(vec![os("sign-history"), os("--help")]).unwrap(),
+            Action::HistoryHelp
         );
     }
 }

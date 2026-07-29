@@ -3,8 +3,9 @@ use std::env;
 use std::ffi::OsStr;
 #[cfg(windows)]
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::git::Git;
 use crate::profile::normalize_fingerprint;
@@ -87,6 +88,56 @@ pub fn validate_secret_signing_key(program: &Path, fingerprint: &str) -> Result<
     let listing = String::from_utf8(output.stdout)
         .map_err(|_| "GnuPG returned non-UTF-8 machine output".to_owned())?;
     validate_listing(&listing, fingerprint)
+}
+
+pub fn sign_payload(program: &Path, fingerprint: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let mut child = Command::new(program)
+        .args(["--status-fd=2", "-bsau", fingerprint])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start GnuPG: {error}"))?;
+
+    let write_result = child
+        .stdin
+        .take()
+        .ok_or_else(|| "could not open GnuPG standard input".to_owned())?
+        .write_all(payload);
+    if let Err(error) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("could not send commit data to GnuPG: {error}"));
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("could not wait for GnuPG: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            "GnuPG failed to sign commit data".to_owned()
+        } else {
+            format!("GnuPG failed to sign commit data: {detail}")
+        });
+    }
+    if !output
+        .stderr
+        .windows(b"[GNUPG:] SIG_CREATED".len())
+        .any(|window| window == b"[GNUPG:] SIG_CREATED")
+    {
+        return Err("GnuPG exited successfully without confirming a signature".to_owned());
+    }
+    if !output.stdout.starts_with(b"-----BEGIN PGP SIGNATURE-----")
+        || !output
+            .stdout
+            .windows(b"-----END PGP SIGNATURE-----".len())
+            .any(|window| window == b"-----END PGP SIGNATURE-----")
+    {
+        return Err("GnuPG returned a malformed OpenPGP signature".to_owned());
+    }
+    Ok(output.stdout)
 }
 
 fn validate_program(program: &Path) -> Result<(), String> {

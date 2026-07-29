@@ -1,6 +1,7 @@
 mod cli;
 mod git;
 mod gpg;
+mod history;
 mod profile;
 
 use std::env;
@@ -31,12 +32,16 @@ fn run() -> Result<i32, String> {
             print!("{}", cli::SETUP_HELP);
             Ok(0)
         }
+        Action::HistoryHelp => {
+            print!("{}", cli::HISTORY_HELP);
+            Ok(0)
+        }
         Action::Version => {
             println!("git-autopen {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         Action::Setup(args) => setup(args),
-        Action::Proxy(args) => Git::discover()?.proxy(&args),
+        Action::SignHistory(args) => sign_history(args.apply),
     }
 }
 
@@ -53,16 +58,27 @@ fn setup(args: SetupArgs) -> Result<i32, String> {
         name: args.name,
         email: args.email,
         fingerprint,
+        match_field: args.match_field,
         gpg_program,
     };
 
     git.store_profile(&profile)?;
 
-    println!("Configured git-autopen for this repository.");
-    println!("  Committer: {} <{}>", profile.name, profile.email);
+    println!("Configured historical signing for this repository.");
+    println!("  Identity: {} <{}>", profile.name, profile.email);
+    println!("  Match: {}", profile.match_field.as_str());
     println!("  OpenPGP fingerprint: {}", profile.fingerprint);
     println!("  GnuPG program: {}", profile.gpg_program.display());
     println!();
-    println!("Use `git autopen <git arguments...>` for policy-controlled commits.");
+    println!("Preview with `git autopen sign-history`.");
+    println!("Apply with `git autopen sign-history --apply`.");
+    Ok(0)
+}
+
+fn sign_history(apply: bool) -> Result<i32, String> {
+    let git = Git::discover()?;
+    let profile = git.load_profile()?;
+    let result = history::run(&git, &profile, apply)?;
+    result.print(&profile);
     Ok(0)
 }

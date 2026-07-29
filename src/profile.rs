@@ -3,11 +3,38 @@ use std::path::PathBuf;
 
 pub const CONFIG_KEY: &str = "autopen.profile";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MatchField {
+    Author,
+    Committer,
+    Either,
+}
+
+impl MatchField {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "author" => Ok(Self::Author),
+            "committer" => Ok(Self::Committer),
+            "either" => Ok(Self::Either),
+            _ => Err("--match must be author, committer, or either".to_owned()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Author => "author",
+            Self::Committer => "committer",
+            Self::Either => "either",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Profile {
     pub name: String,
     pub email: String,
     pub fingerprint: String,
+    pub match_field: MatchField,
     pub gpg_program: PathBuf,
 }
 
@@ -15,10 +42,11 @@ impl Profile {
     pub fn encode(&self) -> Result<String, String> {
         let (path_encoding, path) = encode_os_path(self.gpg_program.as_os_str())?;
         Ok(format!(
-            "v1:{}:{}:{}:{}:{}",
+            "v2:{}:{}:{}:{}:{}:{}",
             encode_hex(self.name.as_bytes()),
             encode_hex(self.email.as_bytes()),
             self.fingerprint,
+            self.match_field.as_str(),
             path_encoding,
             path
         ))
@@ -26,15 +54,33 @@ impl Profile {
 
     pub fn decode(encoded: &str) -> Result<Self, String> {
         let fields: Vec<_> = encoded.split(':').collect();
-        if fields.len() != 6 || fields[0] != "v1" {
-            return Err("unsupported or malformed autopen.profile".to_owned());
-        }
+        let (name_field, email_field, fingerprint_field, match_field, encoding_field, path_field) =
+            match fields.as_slice() {
+                ["v1", name, email, fingerprint, encoding, path] => (
+                    *name,
+                    *email,
+                    *fingerprint,
+                    MatchField::Committer,
+                    *encoding,
+                    *path,
+                ),
+                ["v2", name, email, fingerprint, match_field, encoding, path] => (
+                    *name,
+                    *email,
+                    *fingerprint,
+                    MatchField::parse(match_field)
+                        .map_err(|_| "stored match field is invalid".to_owned())?,
+                    *encoding,
+                    *path,
+                ),
+                _ => return Err("unsupported or malformed autopen.profile".to_owned()),
+            };
 
-        let name = decode_utf8(fields[1], "name")?;
-        let email = decode_utf8(fields[2], "email")?;
+        let name = decode_utf8(name_field, "name")?;
+        let email = decode_utf8(email_field, "email")?;
         validate_identity(&name, &email)?;
-        let fingerprint = normalize_fingerprint(fields[3])?;
-        let gpg_program = PathBuf::from(decode_os_path(fields[4], fields[5])?);
+        let fingerprint = normalize_fingerprint(fingerprint_field)?;
+        let gpg_program = PathBuf::from(decode_os_path(encoding_field, path_field)?);
         if gpg_program.as_os_str().is_empty() {
             return Err("stored GnuPG path is empty".to_owned());
         }
@@ -43,6 +89,7 @@ impl Profile {
             name,
             email,
             fingerprint,
+            match_field,
             gpg_program,
         })
     }
@@ -199,6 +246,7 @@ mod tests {
             name: "Tëst User".to_owned(),
             email: "test+公開@example.test".to_owned(),
             fingerprint: "0123456789012345678901234567890123456789".to_owned(),
+            match_field: MatchField::Author,
             gpg_program: PathBuf::from("C:\\Program Files\\Git\\usr\\bin\\gpg.exe"),
         }
     }
@@ -279,7 +327,7 @@ mod tests {
     #[test]
     fn profile_rejects_unknown_versions_and_bad_hex() {
         let encoded = sample_profile().encode().unwrap();
-        assert!(Profile::decode(&encoded.replacen("v1:", "v2:", 1)).is_err());
+        assert!(Profile::decode(&encoded.replacen("v2:", "v3:", 1)).is_err());
         assert!(
             Profile::decode("v1:GG:00:0123456789012345678901234567890123456789:windows:00")
                 .is_err()
@@ -291,5 +339,23 @@ mod tests {
             1,
         );
         assert!(Profile::decode(&incompatible).is_err());
+    }
+
+    #[test]
+    fn legacy_profiles_retain_committer_matching() {
+        let profile = sample_profile();
+        let (encoding, path) = encode_os_path(profile.gpg_program.as_os_str()).unwrap();
+        let encoded = format!(
+            "v1:{}:{}:{}:{}:{}",
+            encode_hex(profile.name.as_bytes()),
+            encode_hex(profile.email.as_bytes()),
+            profile.fingerprint,
+            encoding,
+            path
+        );
+        assert_eq!(
+            Profile::decode(&encoded).unwrap().match_field,
+            MatchField::Committer
+        );
     }
 }

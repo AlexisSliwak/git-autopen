@@ -1,13 +1,24 @@
 # git-autopen
 
-`git-autopen` is a small, dependency-free Rust proxy that conditionally signs
-new Git commits. A commit is signed with a repository-specific OpenPGP key when
-its effective committer name and email exactly match the configured identity.
-A different committer can use the same repository through the proxy; their new
-commits are forced unsigned.
+`git-autopen` adds OpenPGP signatures to commits that already exist in a Git
+branch. It finds commits whose author or committer identity exactly matches a
+configured name and email, recreates those commits with a selected GnuPG key,
+and consistently rewrites affected descendants.
 
-Cryptography remains in GnuPG. The tool validates and references an existing
-key, but never imports, reads, or stores a private key or passphrase.
+It does not proxy `git commit`, configure automatic signing, or change future
+commit behavior. Normal future commits remain normal Git commands.
+
+## Important: this rewrites history
+
+A Git signature is stored inside the commit object. Adding one necessarily
+changes that commit's object ID, and changing a parent ID changes every
+descendant ID. Trees, messages, authors, committers, timestamps, and additional
+commit headers are preserved, but commit IDs change.
+
+Preview before applying, coordinate with anyone sharing the branch, and expect
+to force-push rewritten branches with an appropriate lease. A signature added
+today proves possession of the key today; it does not prove that the historical
+commit was originally signed.
 
 ## Install
 
@@ -17,135 +28,129 @@ Rust 1.85 or newer is required. From a downloaded source checkout:
 cargo install --path . --locked
 ```
 
-Ensure Cargo's binary directory is on `PATH`. Installing the executable as
-`git-autopen` enables Git's external-command form, `git autopen ...`.
+Ensure Cargo's binary directory is on `PATH`. The executable can be called as
+either `git-autopen` or Git's external-command form, `git autopen`.
 
 ## Configure a repository
 
-Run setup once inside each repository:
+Run setup inside the repository:
 
 ```console
 git autopen setup \
   --name "Your Name" \
   --email "you@example.com" \
-  --fingerprint <FULL_OPENPGP_PRIMARY_FINGERPRINT>
+  --fingerprint <FULL_OPENPGP_PRIMARY_FINGERPRINT> \
+  --match author
 ```
 
-The 40- or 64-hex fingerprint must be the full fingerprint of a primary key
-whose keyring entry has usable secret signing material. The secret material
-may belong to the primary key or to a signing subkey, so an offline primary key
-is supported.
+`--match` accepts:
 
-Setup inspects key metadata but does not unlock the key or probe a hardware
-token. GnuPG checks card presence and pinentry when a commit is signed.
+- `author` — sign commits with the matching author; this is the default;
+- `committer` — sign commits with the matching committer;
+- `either` — sign when either identity matches.
+
+Matching is exact for both name and email. The 40- or 64-hex fingerprint must
+identify a primary OpenPGP key with usable secret signing material. A signing
+subkey and offline primary key are supported.
 
 Use `--gpg-program <PATH>` to select GnuPG explicitly. Otherwise setup checks
-the included global `gpg.openpgp.program` and legacy `gpg.program` settings,
-then `PATH`, then common Git for Windows locations. Repository-local GPG
-settings are intentionally not executed during discovery.
+included global `gpg.openpgp.program` and legacy `gpg.program` settings, then
+`PATH`, then common Git for Windows locations. Setup validates key metadata but
+does not import, read, or store private keys or passphrases.
 
-Setup writes one `autopen.profile` value to the repository's local Git config.
-It contains only the encoded name, email, public fingerprint, validated GnuPG
-program path, and format version. Setup does not change global Git
-configuration or standard `user.*`, `commit.gpgSign`, or `user.signingKey`
-settings.
+Configuration is stored only in the repository's local `autopen.profile`.
+Global Git identity and signing settings are not changed.
 
-## Use
+## Preview and apply
 
-Run Git operations through the proxy:
+Preview the current branch:
 
 ```console
-git autopen status
-git autopen add src/main.rs
-git autopen commit -m "Add signing policy"
-git autopen rebase main
-git autopen cherry-pick <commit>
+git autopen sign-history
 ```
 
-The direct `git-autopen ...` form is equivalent. Use
-`git-autopen -- <arguments>` if the first forwarded argument is one of the
-tool's reserved words.
+The preview reports:
 
-For supported commit-producing commands, the proxy:
+- reachable and identity-matching commit counts;
+- matching commits already signed by the configured key;
+- matching commits that need signatures;
+- unsigned descendants that must be recreated.
 
-1. loads and validates the repository profile;
-2. asks Git for the effective committer identity;
-3. selects the signed or forced-unsigned policy;
-4. invokes Git with protected, command-scoped configuration; and
-5. forwards Git's standard input, output, errors, and exit status.
+No objects or refs are changed by a preview.
 
-The configured name and email are defaults for proxied commit-producing
-commands. `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, or explicit top-level
-Git `-c user.name=... -c user.email=...` options, can select another committer.
-For example:
+Apply the exact plan:
 
 ```console
-git -c user.name="Another User" \
-    -c user.email="another@example.com" \
-    autopen commit -m "Unsigned for this committer"
+git autopen sign-history --apply
 ```
 
-Authorship does not control the signing decision.
+The tool signs each required matching commit, verifies the resulting signature,
+recreates affected unsigned descendants, and then atomically:
 
-## Covered commit operations
+1. creates a backup under `refs/git-autopen/backups/`; and
+2. moves the current branch from its expected old tip to the rewritten tip.
 
-The policy covers new commit objects created by:
+If signing, verification, object creation, or the atomic ref transaction fails,
+the branch is not moved. Newly written but unreachable objects are harmless and
+can later be pruned by Git.
 
-- `commit`, including amend
-- `merge` and merge-based `pull`
-- `cherry-pick`
-- `revert`
-- `rebase`
-- `am`
-- `commit-tree`
+Running the preview again is idempotent: commits already signed by the
+configured primary key are reused when their parents have not changed.
 
-Caller-supplied `-S`, `--gpg-sign`, and `--no-gpg-sign` controls are rejected
-for these commands, including Git-accepted abbreviations. This prevents a
-command argument from overriding the repository policy. Signing-like text used
-as a commit message, filename, or pathspec remains valid.
+## Safety rules
 
-If a matching committer's key is missing, unusable, or cannot be unlocked, Git
-fails without advancing the commit. The proxy never silently falls back to an
-unsigned matching commit.
+The rewrite refuses to run when:
 
-Non-commit commands take a direct, one-process passthrough path.
+- the current branch has tracked worktree or index changes;
+- `HEAD` is detached;
+- the repository is shallow;
+- replacement objects or legacy grafts are active;
+- an affected nonmatching descendant already has a commit signature;
+- changing a parent would invalidate an embedded signed merge tag.
 
-## In-progress operations
+An unmatched signed descendant cannot be recreated without invalidating its
+existing signature, so the tool fails instead of silently removing or replacing
+someone else's signature.
 
-Start and continue merge, cherry-pick, revert, rebase, and `am` sequences
-through the proxy. Git can persist signing options in sequencer state, so the
-proxy refuses a nonmatching continuation only when that saved option would
-otherwise force a signature. Sequences started and continued by a nonmatching
-committer remain unsigned, while a switch to the matching committer enables
-signing.
+Untracked files are ignored because the final tree is unchanged.
 
-Exact non-committing recovery commands such as `--abort`, `--quit`,
-`--edit-todo`, and `--show-current-patch` remain available even when a profile
-cannot be loaded.
+## Scope and recovery
 
-## Boundaries
+Each run rewrites only commits reachable from the currently checked-out branch.
+Other local branches, tags, remote-tracking refs, and remotes are not changed.
+Run and review the tool separately on another branch if that branch also needs
+historical signatures.
 
-The guarantee applies only to operations invoked through `git-autopen`.
-Calling `git` directly, or using an IDE that invokes Git directly, bypasses the
-proxy.
+The successful command prints its old tip, new tip, and backup ref. Keep that
+backup until the rewritten history has been reviewed and published. To preserve
+the old history as a normal branch:
 
-Some Git operations create or reuse objects outside the supported
-commit-signing interface:
+```console
+git branch history-before-signing <printed-backup-ref>
+```
 
-- stash and autostash create internal unsigned commit objects;
-- fast-forward merges and pulls, `cherry-pick --ff`, and no-op rebases can
-  reuse existing commits without changing their signatures;
-- Git aliases, external Git commands, hooks, `fast-import`, notes, and custom
-  plumbing can create objects outside the supported command set.
+After review, publishing a previously shared branch generally requires a
+carefully coordinated force-with-lease push:
 
-Commit signing proves possession of a private key. Hosting providers and other
-verifiers may additionally require the public key, email, or trust policy to be
-registered separately.
+```console
+git push --force-with-lease origin <branch>
+```
+
+## Implementation
+
+The scanner uses one parent-first revision walk and a persistent
+`git cat-file --batch` process. Commit objects are parsed and rebuilt as raw
+bytes, so non-UTF-8 messages, encoding headers, merge parents, timestamps, and
+unknown headers are preserved.
+
+OpenPGP detached signatures are created by the configured GnuPG executable,
+embedded using Git's multiline `gpgsig` header format, written through
+`git hash-object`, and verified by Git before refs are updated.
 
 ## Build and test
 
-The checked-in toolchain pins the primary tested compiler and includes rustfmt
-and Clippy. The CI workflow also tests the declared Rust 1.85 minimum.
+The checked-in toolchain pins the primary compiler. CI also tests the Rust 1.85
+minimum on Ubuntu and runs the primary suite on Windows and Ubuntu.
 
 ```console
 cargo fmt --all -- --check
@@ -155,10 +160,9 @@ cargo build --release
 ```
 
 Integration tests use isolated temporary repositories, Git configuration, and
-GnuPG homes. They generate short-lived generic keys such as
-`Autopen Test <autopen@example.test>`, exercise real OpenPGP verification and
-offline-primary signing-subkey behavior, and never read or modify the user's
-Git identity, Git configuration, or OpenPGP keyring.
+GnuPG homes. They generate short-lived generic keys and `.example.test`
+identities, verify real OpenPGP signatures, exercise merges and failure
+rollback, and never read or modify the user's Git identity or OpenPGP keyring.
 
 The optimized executable is written to `target/release/git-autopen` or
 `target/release/git-autopen.exe` on Windows.

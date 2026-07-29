@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.85"
 description = "Add OpenPGP signatures to matching commits in existing Git history"
 license = "MIT"
+repository = "https://github.com/AlexisSliwak/git-autopen"
+homepage = "https://github.com/AlexisSliwak/git-autopen"
+readme = "README.md"
 keywords = ["git", "gpg", "openpgp", "signing"]
 categories = ["command-line-utilities", "development-tools"]
 

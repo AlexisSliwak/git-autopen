@@ -22,7 +22,25 @@ commit was originally signed.
 
 ## Install
 
-Rust 1.85 or newer is required. From a downloaded source checkout:
+Download the archive for your platform from
+[GitHub Releases](https://github.com/AlexisSliwak/git-autopen/releases), extract
+it, and place `git-autopen` or `git-autopen.exe` in a directory on `PATH`.
+
+The release archives are accompanied by `SHA256SUMS`. With the
+[GitHub CLI](https://cli.github.com/) installed, their build provenance can
+also be verified:
+
+```console
+gh attestation verify <DOWNLOADED_ARCHIVE> --repo AlexisSliwak/git-autopen
+```
+
+Rust 1.85 or newer is required when installing from crates.io:
+
+```console
+cargo install git-autopen --locked
+```
+
+To install from a downloaded source checkout instead:
 
 ```console
 cargo install --path . --locked

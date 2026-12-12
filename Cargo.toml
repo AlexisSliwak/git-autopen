@@ -1,6 +1,8 @@
 [package]
 name = "git-autopen"
-version = "0.2.0"
+version = "0.3.0"
+autobins = false
+publish = false
 edition = "2024"
 rust-version = "1.85"
 description = "Add OpenPGP signatures to matching commits in existing Git history"
@@ -9,7 +11,23 @@ repository = "https://github.com/AlexisSliwak/git-autopen"
 homepage = "https://github.com/AlexisSliwak/git-autopen"
 readme = "README.md"
 keywords = ["git", "gpg", "openpgp", "signing"]
-categories = ["command-line-utilities", "development-tools"]
+categories = ["development-tools"]
+include = ["/src/**", "/tests/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE"]
+
+[features]
+desktop-smoke = []
+
+[lib]
+name = "autopen_core"
+
+[[bin]]
+name = "autopen-engine"
+path = "src/engine.rs"
+
+# Exercises the original process-level contracts in existing regression fixtures.
+[[example]]
+name = "regression-driver"
+path = "tests/support/driver/main.rs"
 
 [profile.release]
 codegen-units = 1

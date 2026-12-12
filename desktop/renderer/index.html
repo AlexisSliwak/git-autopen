@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+    />
+    <title>Git Autopen</title>
+    <link rel="stylesheet" href="icons.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <aside id="rail">
+      <div class="brand">
+        <img src="icon.png" width="31" height="31" alt="" /><strong
+          >Git Autopen</strong
+        >
+      </div>
+      <div class="rail-body">
+        <div class="section-label">Workspace</div>
+        <nav aria-label="Workspace">
+          <button data-page="workspace">
+            <i class="icon i-panels-top-left"></i>Overview
+          </button>
+          <button data-page="profile">
+            <i class="icon i-key-round"></i>Signing profile
+          </button>
+          <button data-page="backups">
+            <i class="icon i-archive"></i>Backups
+          </button>
+        </nav>
+        <div class="recent-head">
+          <span class="section-label">Recent repositories</span
+          ><button
+            class="icon-button"
+            data-action="pick"
+            title="Open repository"
+            aria-label="Open repository"
+          >
+            <i class="icon i-plus"></i>
+          </button>
+        </div>
+        <div id="recent"></div>
+      </div>
+      <div class="rail-bottom">
+        <nav aria-label="Help">
+          <button data-page="guide">
+            <i class="icon i-book-open"></i>Signing guide
+          </button>
+        </nav>
+        <div class="local-status">
+          <span class="dot"></span>Local workspace <span id="version"></span>
+        </div>
+      </div>
+    </aside>
+    <div id="shell">
+      <header class="topbar">
+        <div class="crumb">
+          <i class="icon i-panel-left"></i><span>Workspace</span><b>/</b
+          ><strong id="crumb">Overview</strong>
+        </div>
+        <button class="header-open" data-action="pick" title="Open repository">
+          <i class="icon i-folder-open"></i>Open repository
+          <kbd id="shortcut">Ctrl O</kbd>
+        </button>
+      </header>
+      <div class="busy-line" role="status" hidden>
+        <i class="icon i-loader-circle" aria-hidden="true"></i><span></span>
+      </div>
+      <main id="content" tabindex="-1"></main>
+    </div>
+    <div id="live" class="sr-only" role="status" aria-live="polite"></div>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="modal">
+      <form id="recoveryForm">
+        <div class="modal-head">
+          <span class="tile"><i class="icon i-git-branch"></i></span
+          ><button
+            type="button"
+            class="icon-button"
+            data-action="cancel"
+            aria-label="Close"
+          >
+            <i class="icon i-x"></i>
+          </button>
+        </div>
+        <h2>Create a recovery branch</h2>
+        <p>
+          The new branch will point to the original commit. Your checkout stays
+          on its current branch.
+        </p>
+        <label for="branchName">New branch name</label
+        ><input id="branchName" required maxlength="230" autocomplete="off" />
+        <p class="modal-error" role="alert"></p>
+        <div class="actions">
+          <button type="button" class="button" data-action="cancel">
+            Cancel</button
+          ><button class="button primary" type="submit">Create branch</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

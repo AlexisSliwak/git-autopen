@@ -1,0 +1,9 @@
+.agents/
+.project-audit/
+build/
+desktop/renderer/assets/
+dist/
+node_modules/
+target/
+package-lock.json
+*.md

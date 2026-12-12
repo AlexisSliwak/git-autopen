@@ -1,0 +1,4 @@
+interface:
+  display_name: "Audit Git Autopen"
+  short_description: "Audit history integrity, signing, and recovery"
+  default_prompt: "Use $audit-git-autopen to audit this project and produce verified, prioritized fix groups."

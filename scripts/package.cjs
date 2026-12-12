@@ -1,0 +1,90 @@
+const { readFileSync } = require('node:fs')
+const path = require('node:path')
+const { build } = require('electron-builder')
+const { extractFile, listPackage } = require('@electron/asar')
+const { packageIdentity } = require('./release.cjs')
+
+const { appId, ...metadata } = packageIdentity(
+  process.env.AUTOPEN_RELEASE_VERSION,
+)
+// GitHub represents missing secrets as empty strings. The macOS packager
+// otherwise tries to import an empty certificate path into its keychain.
+const mac = {}
+if (
+  process.platform === 'darwin' &&
+  process.env.GITHUB_ACTIONS &&
+  !process.env.CSC_LINK
+) {
+  delete process.env.CSC_LINK
+  mac.identity = '-'
+}
+
+// Check the actual payload before it is signed or wrapped in an installer.
+// Installer extensions alone cannot tell us which engine or channel shipped.
+async function afterPack({ appOutDir, packager }) {
+  const resources =
+    process.platform === 'darwin'
+      ? path.join(
+          appOutDir,
+          packager.appInfo.productFilename + '.app',
+          'Contents',
+          'Resources',
+        )
+      : path.join(appOutDir, 'resources')
+  const engine =
+    process.platform === 'win32' ? 'autopen-engine.exe' : 'autopen-engine'
+  const bundled = readFileSync(path.join(resources, 'engine', engine))
+  if (
+    !bundled.length ||
+    !bundled.equals(readFileSync(path.join('build', 'engine', engine)))
+  )
+    throw new Error('The bundled engine differs from the native release build.')
+
+  const archive = path.join(resources, 'app.asar')
+  const packed = JSON.parse(extractFile(archive, 'package.json').toString())
+  for (const [key, value] of Object.entries(metadata)) {
+    if (packed[key] !== value)
+      throw new Error(
+        'Incorrect packaged ' + key + ' for ' + metadata.productName,
+      )
+  }
+  const files = listPackage(archive).map((file) =>
+    file.replaceAll('\\', '/').replace(/^\//, ''),
+  )
+  for (const file of files) {
+    if (!['LICENSE', 'package.json', 'desktop'].includes(file.split('/')[0]))
+      throw new Error('Unexpected application file ' + file)
+  }
+  for (const file of [
+    'LICENSE',
+    'desktop/main.cjs',
+    'desktop/preload.cjs',
+    'desktop/renderer/index.html',
+    'desktop/renderer/app.js',
+  ]) {
+    if (!files.includes(file))
+      throw new Error('Missing application file ' + file)
+  }
+  console.log(
+    'Verified ' +
+      metadata.productName +
+      ' ' +
+      metadata.version +
+      ' and its native engine.',
+  )
+}
+
+build({
+  dir: process.argv.includes('--dir'),
+  publish: 'never',
+  config: {
+    appId,
+    productName: metadata.productName,
+    extraMetadata: metadata,
+    mac,
+    afterPack,
+  },
+}).catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

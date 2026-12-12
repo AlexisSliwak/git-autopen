@@ -1,0 +1,133 @@
+# Git Autopen
+
+Electron desktop app backed by a dependency-free Rust history-signing engine. Prioritize lossless
+rewrites, recoverable failures, and predictable behavior on Windows and Unix.
+
+## Working principles
+
+- For every change, establish the outcome and root cause where relevant. Trace
+  execution and data paths, callers, dependencies, shared contracts, and invariants,
+  including affected tests, profile formats, configuration, build/CI/release
+  workflows, documentation, and project AI instructions or skills.
+- Read affected implementations, consumers, and tests beyond the diff. Check for
+  conflicting behavior or configuration, regressions, broken invariants, duplicate
+  work, unnecessary complexity, and resource inefficiencies. Verify suspected
+  problems with tests or targeted measurements; fix introduced problems and report
+  unrelated findings separately.
+- Make the smallest complete fix, including necessary guidance updates. Preserve
+  unrelated behavior; broad refactors, redesigns, dependency migrations, and cleanup
+  require an explicit request. The Rust engine has no dependencies: additions must
+  justify their cost. Review the final diff against the impact analysis; before
+  committing, inspect the staged diff and exclude unrelated edits.
+- Use Rust types to express valid states. Validate external input at boundaries
+  and propagate actionable errors with `Result`; avoid panics in production paths.
+  Respect the toolchain in `rust-toolchain.toml`, the minimum Rust version in
+  `Cargo.toml`, and the existing prohibition on unsafe code.
+- Keep byte transformations separate from Git/GnuPG process handling. Preserve
+  the parent-first walk and persistent batch reader; measure before adding work
+  inside a loop over history. Keep raw commit operations in `src/history/commit.rs`
+  and planning/apply orchestration in `src/history.rs`.
+- Keep persistent object-reader framing/lifetime in `src/git/batch.rs` and pure
+  GnuPG key metadata validation in `src/gpg/key.rs`, with their tests alongside.
+- Treat these as defaults that yield to explicit developer instructions. Resolve
+  routine choices autonomously; raise material ambiguities with a recommendation.
+  Preserve unrelated edits already in the working tree.
+- For library, framework, SDK, API, CLI, or cloud-service behavior, use Context7:
+  call `resolve-library-id` first unless given an exact library ID, then
+  `query-docs` for each distinct concept. Match the relevant version. General
+  programming, refactoring, and business-logic work do not require a lookup.
+
+- Keep folder selection, confirmation, process execution and the reviewed plan in
+  the Electron main process. Expose narrow operations through the sandboxed
+  preload. Keep the public workflow in the desktop app. The historical command
+  driver under `tests/support/driver/` exists for regression tests only.
+
+## History guarantees
+
+- Identity means the exact configured name and email, matched against the selected
+  author/committer field. Verify against the configured primary fingerprint;
+  usable signing subkeys remain supported.
+- Preview writes no objects or refs. Bind each desktop operation to the chosen
+  worktree and Git directories. Apply must match the reviewed branch, tip, profile
+  and counts, including replacements and re-signing. Disable lazy fetching
+  on every Git subprocess; Git 2.45+ is required. Apply changes only the
+  checked-out branch and creates its backup. Keep setup repository-local; leave
+  other branches, tags, remotes, and future commit-signing behavior alone.
+- Treat commit contents as bytes. Preserve trees, messages, identities, timestamps,
+  parent order, and unknown headers; only change the required parent references
+  and signature headers. Preserve non-UTF-8 content and native OS paths losslessly.
+- Verify newly signed commits before moving refs. Recheck repository safety and
+  refuse unfinished Git operations even with a clean index/worktree. Recheck
+  the original branch/tip, then create the backup and update the branch in one
+  transaction that checks the expected old tip. Prepare through HEAD and check
+  its branch while the transaction holds the locks; abort before cleanup when
+  commit has not been requested. Failures before that request leave refs unchanged;
+  a lost commit acknowledgement must report an uncertain outcome and identify
+  branch, backup, and tips for inspection. Preserve the desktop recovery record
+  until the result is confirmed or explicitly dismissed. Unreachable objects are acceptable.
+- Keep repeat runs idempotent. Refuse rewrites that invalidate a nonmatching
+  commit's signature or an embedded signed merge tag. Preserve the refusals in
+  [README.md](README.md#safety-rules); never silently discard someone else's signature.
+
+## Verification and documentation
+
+- Write extensive automated coverage for changed behavior: normal paths, boundary
+  cases, failure recovery, and affected integrations. Include regression tests for
+  fixes and demonstrate they catch the original defect when feasible. Assert
+  observable behavior, not implementation details.
+- Use the isolation helpers in [tests/support/mod.rs](tests/support/mod.rs) for
+  real Git/GnuPG tests: temporary repositories, Git configuration, and keyrings.
+  Never test a rewrite against the developer's checkout or use personal keys.
+  Run integration tests serially and consider both Windows and Unix behavior.
+  Group scenarios under `tests/integration/`, retaining one `tests/integration.rs`
+  harness so serial execution covers every scenario module.
+- For Rust changes, run the checks in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+
+  ```console
+  cargo fmt --all -- --check
+  cargo clippy --all-targets --all-features -- -D warnings
+  cargo test --all-targets -- --test-threads=1
+  cargo build --release
+  ```
+
+  For desktop changes, run `npm ci`, `npm run format:check`, `npm test`,
+  `npm run test:ui` in a desktop session and `npm run dist` on the build host.
+  For release changes, check both channels and the [release guide](docs/releasing.md).
+  The release workflow's manual dispatch publishes a real nightly.
+
+  CI also runs `cargo +1.85.0 test --all-targets -- --test-threads=1` on Ubuntu.
+  Before committing, new tests, relevant existing suites, and all required checks
+  must pass against the final changes. Never weaken assertions, skip failures, or
+  bypass checks. If checks fail or cannot run, report the blocker and do not commit
+  or claim validation succeeded. Documentation-only edits need link, command, and
+  diff review, not a rebuild. Report what actually ran.
+- For every change, check README/docs, comments, examples, contributor guidance,
+  root/nested AI instruction files, and project skills with their scripts and
+  references. Update affected guidance in the same change for behavior, interfaces,
+  setup, architecture, or workflow changes; correct stale links and conflicts at
+  their authoritative source. Completion requires consistent implementation and
+  guidance. Leave genuinely unaffected artifacts alone.
+- When commands, configuration, guarantees, or recovery change, update
+  [README.md](README.md) and the signing guide in [desktop/renderer/app.js](desktop/renderer/app.js) together. Keep
+  terminology consistent. Explain durable constraints and their reasons; link to
+  existing sources instead of duplicating them. Keep this file concise.
+
+## PR communication
+
+- Use a short, concrete outcome title following repository conventions, or
+  Conventional Commits by default. Begin the body with the problem, then explain
+  the fix and resulting behavior, material risks, and actual validation. Keep one
+  concern per PR and rewrite the description when scope changes.
+- End agent-written PR bodies with the actual model and harness. Begin posted
+  comments and review replies with brief model/harness attribution and say whom
+  you represent. Use known identities; if metadata is unavailable, identify the
+  agent honestly and use "the user" when needed. Never post placeholders.
+- Verify review feedback against current source and diff. Reply with the specific
+  fix and evidence or a reasoned dismissal; distinguish false positives from valid
+  improvements outside scope. Resolve threads only after addressing or justifiably
+  dismissing concerns. Avoid repetitive status comments and unrun-test claims.
+- For visible UI changes, include before/after images, or a short video for timing
+  or motion, through the supported PR upload mechanism. Keep PR-only media out of
+  source control and disclose unavailable evidence.
+- These rules do not authorize opening PRs or posting messages; do so only with
+  explicit user authorization, including existing review-management authorization.

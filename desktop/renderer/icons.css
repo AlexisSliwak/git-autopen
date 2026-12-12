@@ -1,0 +1,77 @@
+.icon {
+  display: inline-block;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  background: currentColor;
+  mask: var(--icon) center/contain no-repeat;
+}
+.i-alert-circle {
+  --icon: url('assets/icons/alert-circle.svg');
+}
+.i-archive {
+  --icon: url('assets/icons/archive.svg');
+}
+.i-book-open {
+  --icon: url('assets/icons/book-open.svg');
+}
+.i-check {
+  --icon: url('assets/icons/check.svg');
+}
+.i-chevron-right {
+  --icon: url('assets/icons/chevron-right.svg');
+}
+.i-circle-check {
+  --icon: url('assets/icons/circle-check.svg');
+}
+.i-copy {
+  --icon: url('assets/icons/copy.svg');
+}
+.i-fingerprint {
+  --icon: url('assets/icons/fingerprint.svg');
+}
+.i-folder-git-2 {
+  --icon: url('assets/icons/folder-git-2.svg');
+}
+.i-folder-open {
+  --icon: url('assets/icons/folder-open.svg');
+}
+.i-git-branch {
+  --icon: url('assets/icons/git-branch.svg');
+}
+.i-history {
+  --icon: url('assets/icons/history.svg');
+}
+.i-key-round {
+  --icon: url('assets/icons/key-round.svg');
+}
+.i-list-checks {
+  --icon: url('assets/icons/list-checks.svg');
+}
+.i-loader-circle {
+  --icon: url('assets/icons/loader-circle.svg');
+}
+.i-lock-keyhole {
+  --icon: url('assets/icons/lock-keyhole.svg');
+}
+.i-panel-left {
+  --icon: url('assets/icons/panel-left.svg');
+}
+.i-panels-top-left {
+  --icon: url('assets/icons/panels-top-left.svg');
+}
+.i-plus {
+  --icon: url('assets/icons/plus.svg');
+}
+.i-refresh-cw {
+  --icon: url('assets/icons/refresh-cw.svg');
+}
+.i-scan-line {
+  --icon: url('assets/icons/scan-line.svg');
+}
+.i-shield-check {
+  --icon: url('assets/icons/shield-check.svg');
+}
+.i-x {
+  --icon: url('assets/icons/x.svg');
+}

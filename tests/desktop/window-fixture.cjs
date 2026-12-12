@@ -1,0 +1,221 @@
+// Native pickers and modal responses are substituted. The sandboxed page,
+// preload, IPC, engine, temporary repository and keyring are real.
+const { app, dialog } = require('electron')
+const { strict: assert } = require('node:assert')
+const fs = require('node:fs/promises')
+const { execFileSync } = require('node:child_process')
+const path = require('node:path')
+const fault = process.env.AUTOPEN_TEST_FAULT
+app.setVersion(require('../../package.json').version)
+app.setPath('userData', process.env.AUTOPEN_TEST_DATA)
+let confirmations = 0
+dialog.showOpenDialog = async (_win, options) => ({
+  canceled: false,
+  filePaths: [
+    options.properties.includes('openDirectory')
+      ? process.env.AUTOPEN_TEST_REPO
+      : process.env.AUTOPEN_TEST_GPG,
+  ],
+})
+const dialogs = []
+dialog.showMessageBox = async (win, options) => {
+  dialogs.push(options)
+  assert.equal(options.defaultId, 0)
+  assert.equal(options.cancelId, 0)
+  if (options.title === 'Inspect signing outcome') return { response: 1 }
+  const progressVisible = await win.webContents.executeJavaScript(`(() => {
+    const line = document.querySelector('.busy-line')
+    const box = line.getBoundingClientRect()
+    return box.height > 0 && box.top >= 0 && box.bottom <= innerHeight &&
+      line.innerText.includes('GnuPG') && !document.querySelector('#plan').innerText.includes('Read-only')
+  })()`)
+  assert.ok(
+    progressVisible,
+    'the signing status must stay onscreen at confirmation',
+  )
+  confirmations++
+  return { response: !fault && confirmations === 1 ? 0 : 1 }
+}
+dialog.showErrorBox = (_title, error) => {
+  console.error(error)
+  app.exit(1)
+}
+app.once('browser-window-created', (_event, win) => {
+  win.webContents.once('did-finish-load', () =>
+    exercise(win).then(
+      () => {
+        console.log('Desktop workflow passed')
+        app.exit(0)
+      },
+      (error) => {
+        console.error(error)
+        app.exit(1)
+      },
+    ),
+  )
+})
+require('../../desktop/main.cjs')
+
+async function capture(win, file) {
+  await win.webContents.executeJavaScript(`(async () => {
+    await document.fonts.ready
+    await Promise.all([...document.images].map(image => image.decode()))
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    return true
+  })()`)
+  // Chromium can report the first compositor frame as empty while showing a
+  // native window. Do not save a blank screenshot as evidence.
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    if (!win.isVisible()) continue
+    let image
+    try {
+      image = await win.webContents.capturePage()
+    } catch (error) {
+      if (attempt === 9) throw error
+      continue
+    }
+    if (image.isEmpty()) continue
+    const pixels = image.resize({ width: 96 }).getBitmap()
+    if (new Set(pixels).size > 20) return fs.writeFile(file, image.toPNG())
+  }
+  throw new Error('The window did not produce a painted frame.')
+}
+
+async function exercise(win) {
+  const js = (code) => win.webContents.executeJavaScript(code)
+  const idle = () =>
+    js("document.querySelector('main').getAttribute('aria-busy') === 'false'")
+  async function waitFor(predicate) {
+    const end = Date.now() + 15000
+    while (Date.now() < end) {
+      if ((await idle()) && (await predicate())) return
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    throw new Error(
+      'Window did not reach the expected state. ' +
+        (await js("document.querySelector('main').innerText")),
+    )
+  }
+  const text = (value) =>
+    waitFor(() =>
+      js(
+        'document.querySelector("main").innerText.includes(' +
+          JSON.stringify(value) +
+          ')',
+      ),
+    )
+  const click = (selector) =>
+    js('document.querySelector(' + JSON.stringify(selector) + ').click()')
+  const fill = (selector, value) =>
+    js(
+      `{const input = document.querySelector(${JSON.stringify(selector)}); input.value = ${JSON.stringify(value)}; input.dispatchEvent(new Event('input', {bubbles:true}))}`,
+    )
+  await text('Open a Git repository')
+  assert.equal(await js('typeof require'), 'undefined')
+  assert.equal(await js('document.activeElement.matches("h1")'), false)
+  if (process.env.AUTOPEN_TEST_SCREENSHOT)
+    await capture(win, process.env.AUTOPEN_TEST_SCREENSHOT)
+  win.setSize(820, 640)
+  await click('.hero [data-action="pick"]')
+  if (fault) {
+    await text('Preview history')
+    await click('.hero [data-action="preview"]')
+    await text('This will replace signatures on 1 matching commit')
+    process.env.GIT_AUTOPEN_GIT = fault
+    await click('[data-action="apply"]')
+    await text('commit outcome could not be confirmed')
+    delete process.env.GIT_AUTOPEN_GIT
+    assert.match(dialogs[0].detail, /Replace existing signatures on 1/)
+    assert.equal(dialogs[0].buttons[1], 'Replace signatures and sign')
+    await click('[data-page="backups"]')
+    await text('Create recovery branch')
+    await text('Inspect outcome')
+    const warning = await js(
+      'document.querySelector(".recovery-notice").innerText',
+    )
+    assert.match(warning, /refs\/heads\/main/)
+    assert.match(warning, /refs\/git-autopen\/backups\//)
+    assert.equal(warning.match(/[0-9a-f]{40}/g).length, 2)
+    await click('[data-action="acknowledge"]')
+    await waitFor(() => js('!document.querySelector(".recovery-notice")'))
+    assert.match(dialogs[1].message, /Both refs match/)
+    assert.equal(confirmations, 1)
+    return
+  }
+  await text('Set up signing profile')
+  await click('.hero [data-action="profile"]')
+  await text('Primary key fingerprint')
+  await fill('#identityName', process.env.AUTOPEN_TEST_NAME)
+  await fill('#identityEmail', process.env.AUTOPEN_TEST_EMAIL)
+  await click('[data-action="program"]')
+  await text('Use chosen executable')
+  await click('[data-action="keys"]')
+  await text('Available signing keys')
+  await js(
+    "const key=document.querySelector('#localKey'); key.selectedIndex=1; key.dispatchEvent(new Event('change',{bubbles:true}))",
+  )
+  await click('#profileForm [type="submit"]')
+  await text('Preview history')
+  const git = (...args) =>
+    execFileSync('git', args, {
+      cwd: process.env.AUTOPEN_TEST_REPO,
+      encoding: 'utf8',
+    })
+  const saved = git('config', '--local', 'autopen.profile').trim()
+  git(
+    'config',
+    '--local',
+    'autopen.profile',
+    saved.replace(':author:', ':either:'),
+  )
+  await click('.hero [data-action="preview"]')
+  await text('Review and sign')
+  assert.equal(await js('document.activeElement.id'), 'plan')
+  await click('[data-page="profile"]')
+  await text('Primary key fingerprint')
+  assert.equal(
+    await js('document.querySelector("#matchField").value'),
+    'either',
+  )
+  await click('[data-page="workspace"]')
+  await text('Review and sign')
+  await js('document.querySelector("#plan .primary").scrollIntoView()')
+  await click('[data-action="apply"]')
+  await text('Review and sign')
+  await click('[data-action="apply"]')
+  await text('History signed')
+  assert.equal(await js('document.activeElement.id'), 'plan')
+  assert.match(dialogs[0].detail, /Primary key [0-9A-F]{40}/)
+  process.env.GIT_AUTOPEN_GIT = path.join(
+    process.env.AUTOPEN_TEST_DATA,
+    'missing',
+  )
+  await click('#plan [data-action="backups"]')
+  await text('Backup history unavailable')
+  await text('GIT_AUTOPEN_GIT')
+  assert.equal(await js('document.activeElement.getAttribute("role")'), 'alert')
+  assert.equal(
+    await js(
+      'document.querySelector("main").innerText.includes("No backups yet")',
+    ),
+    false,
+  )
+  delete process.env.GIT_AUTOPEN_GIT
+  await click('main [data-action="backups"]')
+  await text('Create recovery branch')
+  assert.ok(
+    await js(
+      'document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth',
+    ),
+  )
+  await click('[data-action="recover"]')
+  await fill('#branchName', 'recovered-history')
+  await click('#recoveryForm [type="submit"]')
+  await waitFor(() => js("!document.querySelector('dialog').open"))
+  await click('[data-page="workspace"]')
+  await text('Signing workspace')
+  await click('.hero [data-action="preview"]')
+  await text('No history changes are needed')
+  assert.equal(confirmations, 2)
+}

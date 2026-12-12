@@ -1,0 +1,546 @@
+//! Persistent commit reader: framing, allocation, and child-process lifetime.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdout};
+
+use super::{Git, validate_oid};
+use crate::process::start_piped;
+
+// A SHA-256 OID, type, decimal usize and line ending fit comfortably here.
+// Bound malformed headers independently of the (unrestricted) object body.
+const MAX_HEADER_BYTES: u64 = 128;
+
+pub struct BatchCatFile {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    response_header: Vec<u8>,
+    commit_headers: Vec<u8>,
+    pending: usize,
+}
+
+impl BatchCatFile {
+    pub const MAX_REQUESTS: usize = 128;
+
+    pub(super) fn start(git: &Git) -> Result<BatchCatFile, String> {
+        let (child, stdout) = start_piped(
+            git.command()
+                .args(["cat-file", "--batch-command", "--buffer"]),
+            "git cat-file",
+        )?;
+        Ok(Self {
+            child,
+            stdout,
+            response_header: Vec::new(),
+            commit_headers: Vec::new(),
+            pending: 0,
+        })
+    }
+
+    pub fn queue_commits(&mut self, oids: &[&str]) -> Result<(), String> {
+        if self.pending != 0 {
+            return Err("git cat-file still has unread commits".to_owned());
+        }
+        if oids.len() > Self::MAX_REQUESTS {
+            return Err(format!(
+                "git cat-file accepts at most {} queued commits",
+                Self::MAX_REQUESTS
+            ));
+        }
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let mut request = String::new();
+        for oid in oids {
+            validate_oid(oid)?;
+            request.push_str("contents ");
+            request.push_str(oid);
+            request.push('\n');
+        }
+        // With --buffer Git queues these commands until flush, so it cannot
+        // block writing an object while we are still sending this request.
+        // Bodies are then consumed one at a time, irrespective of their size.
+        request.push_str("flush\n");
+        let stdin = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "git cat-file input is closed".to_owned())?;
+        stdin
+            .write_all(request.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("could not query git cat-file: {error}"))?;
+        self.pending = oids.len();
+        Ok(())
+    }
+
+    pub fn read_commit(&mut self, oid: &str) -> Result<Vec<u8>, String> {
+        let size = self.read_size(oid)?;
+        let mut content = Vec::new();
+        content.try_reserve_exact(size).map_err(|error| {
+            format!("could not allocate {size} bytes for commit {oid}: {error}")
+        })?;
+        // Reserve the final capacity once, but initialize bytes only as they
+        // arrive. A truncated response can advertise a much larger body.
+        self.stdout
+            .by_ref()
+            .take(size as u64)
+            .read_to_end(&mut content)
+            .map_err(|error| format!("could not read commit {oid}: {error}"))?;
+        if content.len() != size {
+            return Err(format!(
+                "could not read commit {oid}: unexpected end of commit body"
+            ));
+        }
+        self.finish_content(oid)?;
+        Ok(content)
+    }
+
+    pub fn read_commit_headers(&mut self, oid: &str) -> Result<&[u8], String> {
+        let size = self.read_size(oid)?;
+        read_headers_and_drain(&mut self.stdout, size, &mut self.commit_headers)
+            .map_err(|error| format!("could not read commit {oid}: {error}"))?;
+        self.finish_content(oid)?;
+        Ok(&self.commit_headers)
+    }
+
+    fn read_size(&mut self, oid: &str) -> Result<usize, String> {
+        validate_oid(oid)?;
+        if self.pending == 0 {
+            self.queue_commits(&[oid])?;
+        }
+
+        let header = &mut self.response_header;
+        header.clear();
+        self.stdout
+            .by_ref()
+            .take(MAX_HEADER_BYTES)
+            .read_until(b'\n', header)
+            .map_err(|error| format!("could not read git cat-file header: {error}"))?;
+        if header.len() as u64 == MAX_HEADER_BYTES && header.last() != Some(&b'\n') {
+            return Err(format!(
+                "git cat-file returned an overlong header for commit {oid}"
+            ));
+        }
+        if header.pop() != Some(b'\n') {
+            return Err("git cat-file returned an unterminated header".to_owned());
+        }
+        if header.last() == Some(&b'\r') {
+            header.pop();
+        }
+        let header = std::str::from_utf8(header)
+            .map_err(|_| "git cat-file returned a non-UTF-8 header".to_owned())?;
+        let mut fields = header.split_whitespace();
+        let unexpected = || format!("git cat-file returned an unexpected header: {header}");
+        let (Some(response_oid), Some("commit"), Some(size), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(unexpected());
+        };
+        if response_oid != oid {
+            return Err(unexpected());
+        }
+        size.parse()
+            .map_err(|_| format!("git cat-file returned an invalid size: {size}"))
+    }
+
+    fn finish_content(&mut self, oid: &str) -> Result<(), String> {
+        let mut separator = [0];
+        self.stdout
+            .read_exact(&mut separator)
+            .map_err(|error| format!("could not finish reading commit {oid}: {error}"))?;
+        if separator != *b"\n" {
+            return Err("git cat-file returned a malformed object separator".to_owned());
+        }
+        self.pending -= 1;
+        Ok(())
+    }
+}
+
+// Preserve the header terminator for the same metadata parser used by full
+// commits. Drain exactly the advertised body even after finding the terminator.
+fn read_headers_and_drain(
+    reader: &mut impl BufRead,
+    size: usize,
+    headers: &mut Vec<u8>,
+) -> Result<(), String> {
+    headers.clear();
+    let mut remaining = size;
+    let mut complete = false;
+    while remaining != 0 {
+        let buffer = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let count = remaining.min(buffer.len());
+        if count == 0 {
+            return Err("unexpected end of commit body".to_owned());
+        }
+        if !complete {
+            let chunk = &buffer[..count];
+            let end = if headers.last() == Some(&b'\n') && chunk[0] == b'\n' {
+                Some(1)
+            } else {
+                chunk
+                    .windows(2)
+                    .position(|pair| pair == b"\n\n")
+                    .map(|index| index + 2)
+            };
+            let retain = end.unwrap_or(count);
+            headers
+                .try_reserve(retain)
+                .map_err(|error| format!("could not allocate commit headers: {error}"))?;
+            headers.extend_from_slice(&chunk[..retain]);
+            complete = end.is_some();
+        }
+        reader.consume(count);
+        remaining -= count;
+    }
+    Ok(())
+}
+
+impl Drop for BatchCatFile {
+    fn drop(&mut self) {
+        self.child.stdin.take();
+        // On a framing/read error the child can still be blocked writing a body.
+        // Terminate it before waiting instead of waiting on an undrained pipe.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, process::Command};
+
+    #[test]
+    fn batch_child() {
+        let Ok(mode) = env::var("GIT_AUTOPEN_BATCH_TEST_CHILD") else {
+            return;
+        };
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::process::exit(86);
+        });
+        let read_requests = || {
+            let mut requests = Vec::new();
+            loop {
+                let mut request = String::new();
+                if std::io::stdin().read_line(&mut request).unwrap() == 0 {
+                    assert!(requests.is_empty());
+                    return requests;
+                }
+                if request == "flush\n" {
+                    return requests;
+                }
+                requests.push(
+                    request
+                        .trim_end()
+                        .strip_prefix("contents ")
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        };
+        if matches!(
+            mode.as_str(),
+            "queued-valid" | "queued-large" | "queued-headers"
+        ) {
+            loop {
+                let requests = read_requests();
+                if requests.is_empty() {
+                    break;
+                }
+                for oid in requests {
+                    let content = if mode == "queued-headers" {
+                        let mut content = b"unknown preserved\n continuation\n\n".to_vec();
+                        content.extend_from_slice(&vec![0xff; 2 * 1024 * 1024]);
+                        content
+                    } else if mode == "queued-large" {
+                        vec![b'x'; 2 * 1024 * 1024]
+                    } else {
+                        oid.as_bytes().to_vec()
+                    };
+                    println!("{oid} commit {}", content.len());
+                    std::io::stdout().write_all(&content).unwrap();
+                    println!();
+                }
+                std::io::stdout().flush().unwrap();
+            }
+            std::process::exit(0);
+        }
+        let requests = read_requests();
+        let oid = &requests[0];
+        match mode.as_str() {
+            "queued-truncated" => {
+                print!("{oid} commit 1\nx\n{} commit 10\nx", requests[1]);
+            }
+            "wrong-oid" => print!("{} commit 1\nx\n", "b".repeat(40)),
+            "bad-type" => {
+                println!("{oid} blob 2097152");
+                std::io::stdout().write_all(&vec![b'x'; 2097152]).unwrap();
+            }
+            "truncated" => print!("{oid} commit 10\nx"),
+            "headers-truncated" => print!("{oid} commit 100\nheader value\n\nshort"),
+            "large-truncated" => println!("{oid} commit 134217728"),
+            "oversized" => println!("{oid} commit {}", usize::MAX),
+            "overlong-header" => {
+                std::io::stdout().write_all(&vec![b'x'; 2097152]).unwrap();
+            }
+            "bad-separator" => print!("{oid} commit 1\nx!"),
+            "large-valid" => {
+                println!("{oid} commit 2097152");
+                std::io::stdout().write_all(&vec![b'x'; 2097152]).unwrap();
+                println!();
+            }
+            _ => print!("{oid} commit 1\nx\n"),
+        }
+        std::io::stdout().flush().unwrap();
+        std::process::exit(0);
+    }
+
+    fn fixture(mode: &str) -> BatchCatFile {
+        let (child, mut stdout) = start_piped(
+            Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "git::batch::tests::batch_child",
+                    "--nocapture",
+                    "--quiet",
+                ])
+                .env("GIT_AUTOPEN_BATCH_TEST_CHILD", mode)
+                .stderr(std::process::Stdio::null()),
+            "batch fixture",
+        )
+        .unwrap();
+        // The test harness announces its run before invoking the fixture.
+        let mut line = String::new();
+        while !line.contains("running 1 test") {
+            line.clear();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+        }
+        BatchCatFile {
+            child,
+            stdout,
+            response_header: Vec::new(),
+            commit_headers: Vec::new(),
+            pending: 0,
+        }
+    }
+
+    #[test]
+    fn batch_reader_rejects_wrong_objects_and_reaps_failed_children() {
+        for mode in [
+            "valid",
+            "sha256",
+            "wrong-oid",
+            "bad-type",
+            "truncated",
+            "oversized",
+            "overlong-header",
+            "bad-separator",
+            "large-valid",
+        ] {
+            let mut batch = fixture(mode);
+            let oid = "a".repeat(if mode == "sha256" { 64 } else { 40 });
+            let result = batch.read_commit(&oid);
+            if matches!(mode, "valid" | "sha256") {
+                assert_eq!(result.unwrap(), b"x");
+            } else if mode == "large-valid" {
+                assert_eq!(result.unwrap(), vec![b'x'; 2097152]);
+            } else if mode == "overlong-header" {
+                assert!(result.unwrap_err().contains("overlong header"));
+            } else {
+                assert!(result.is_err(), "accepted {mode}");
+            }
+            let start = std::time::Instant::now();
+            drop(batch);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(4),
+                "blocked dropping {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_read_reports_truncated_large_body_with_its_oid() {
+        let oid = "c".repeat(64);
+        let mut batch = fixture("large-truncated");
+        let error = batch.read_commit(&oid).unwrap_err();
+        assert!(error.contains(&oid));
+        assert!(error.contains("unexpected end of commit body"), "{error}");
+    }
+
+    #[test]
+    fn queued_reads_preserve_order_and_resume_after_draining() {
+        for width in [40, 64] {
+            let mut batch = fixture("queued-valid");
+            let oids: Vec<_> = (0..BatchCatFile::MAX_REQUESTS)
+                .map(|index| format!("{index:0width$x}"))
+                .collect();
+            let requests: Vec<_> = oids.iter().map(String::as_str).collect();
+            batch.queue_commits(&[]).unwrap();
+            assert!(batch.queue_commits(&vec![requests[0]; 129]).is_err());
+            assert!(batch.queue_commits(&[requests[0], "invalid"]).is_err());
+            batch.queue_commits(&requests).unwrap();
+            assert!(batch.queue_commits(&[requests[0]]).is_err());
+            for oid in &oids {
+                assert_eq!(batch.read_commit(oid).unwrap(), oid.as_bytes());
+            }
+            batch.queue_commits(&requests[..2]).unwrap();
+            for oid in &oids[..2] {
+                assert_eq!(batch.read_commit(oid).unwrap(), oid.as_bytes());
+            }
+            assert_eq!(batch.read_commit(&oids[0]).unwrap(), oids[0].as_bytes());
+        }
+    }
+
+    #[test]
+    fn queued_reads_reject_wrong_order_and_drop_undrained_large_bodies() {
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        let mut batch = fixture("queued-valid");
+        batch.queue_commits(&[&first, &second]).unwrap();
+        assert!(batch.read_commit(&second).is_err());
+        drop(batch);
+
+        let mut batch = fixture("queued-large");
+        batch.queue_commits(&[&first, &second, &first]).unwrap();
+        for oid in [&first, &second, &first] {
+            assert_eq!(batch.read_commit(oid).unwrap(), vec![b'x'; 2097152]);
+        }
+        batch.queue_commits(&[&first, &second, &first]).unwrap();
+        assert_eq!(batch.read_commit(&first).unwrap(), vec![b'x'; 2097152]);
+        // The next queued body is larger than a pipe. An early planning failure
+        // must still terminate and reap Git instead of waiting for its output.
+        let start = std::time::Instant::now();
+        drop(batch);
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn queued_reads_reject_a_truncated_later_response() {
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        let mut batch = fixture("queued-truncated");
+        batch.queue_commits(&[&first, &second]).unwrap();
+        assert_eq!(batch.read_commit(&first).unwrap(), b"x");
+        assert!(batch.read_commit(&second).unwrap_err().contains(&second));
+    }
+    #[test]
+    fn header_reads_preserve_prefix_and_drain_exact_size_at_every_buffer_boundary() {
+        let samples: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"x".to_vec(),
+            b"\n".to_vec(),
+            b"\n\n".to_vec(),
+            b"header one\n folded\nunknown \xff\n\n\0\xffmessage\n\n".to_vec(),
+            [vec![b'x'; 16384], b"\n\n".to_vec(), vec![0xff; 131072]].concat(),
+            vec![b'x'; 16384],
+        ];
+        for content in samples {
+            let end = content
+                .windows(2)
+                .position(|pair| pair == b"\n\n")
+                .map_or(content.len(), |index| index + 2);
+            for capacity in [1, 2, 3, 7, 31, 8192] {
+                let mut bytes = content.clone();
+                bytes.extend_from_slice(b"NEXT RESPONSE");
+                let mut reader = BufReader::with_capacity(capacity, std::io::Cursor::new(bytes));
+                let mut retained = b"previous commit".to_vec();
+                read_headers_and_drain(&mut reader, content.len(), &mut retained).unwrap();
+                assert_eq!(retained, content[..end]);
+                let mut remaining = Vec::new();
+                reader.read_to_end(&mut remaining).unwrap();
+                assert_eq!(remaining, b"NEXT RESPONSE");
+            }
+        }
+    }
+
+    #[test]
+    fn header_reads_reject_truncation_even_after_header_terminator() {
+        for content in [b"header\n\nbody".as_slice(), b"header", b""] {
+            let mut reader = BufReader::with_capacity(3, std::io::Cursor::new(content));
+            assert!(
+                read_headers_and_drain(&mut reader, content.len() + 1, &mut Vec::new()).is_err()
+            );
+        }
+        for mode in [
+            "wrong-oid",
+            "bad-type",
+            "truncated",
+            "headers-truncated",
+            "oversized",
+            "overlong-header",
+            "bad-separator",
+        ] {
+            let mut batch = fixture(mode);
+            assert!(
+                batch.read_commit_headers(&"a".repeat(40)).is_err(),
+                "accepted {mode}"
+            );
+            drop(batch);
+        }
+    }
+
+    #[test]
+    fn queued_header_reads_drain_large_messages_and_can_mix_with_full_reads() {
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        let headers = b"unknown preserved\n continuation\n\n";
+        let mut batch = fixture("queued-headers");
+        batch.queue_commits(&[&first, &second, &first]).unwrap();
+        assert_eq!(batch.read_commit_headers(&first).unwrap(), headers);
+        let full = batch.read_commit(&second).unwrap();
+        assert_eq!(&full[..headers.len()], headers);
+        assert_eq!(&full[headers.len()..], vec![0xff; 2 * 1024 * 1024]);
+        assert_eq!(batch.read_commit_headers(&first).unwrap(), headers);
+        assert_eq!(batch.read_commit_headers(&second).unwrap(), headers);
+    }
+    #[test]
+    fn header_reads_retry_interrupted_io_before_headers_and_while_draining() {
+        struct InterruptedReader {
+            inner: BufReader<std::io::Cursor<Vec<u8>>>,
+            calls: usize,
+            error_kind: std::io::ErrorKind,
+        }
+        impl Read for InterruptedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buffer)
+            }
+        }
+        impl BufRead for InterruptedReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                let call = self.calls;
+                self.calls += 1;
+                if matches!(call, 0 | 3) {
+                    return Err(std::io::Error::new(self.error_kind, "injected read error"));
+                }
+                self.inner.fill_buf()
+            }
+            fn consume(&mut self, amount: usize) {
+                self.inner.consume(amount);
+            }
+        }
+        let content = b"x y\n\nabcdefghijk";
+        for error_kind in [std::io::ErrorKind::Interrupted, std::io::ErrorKind::Other] {
+            let mut reader = InterruptedReader {
+                inner: BufReader::with_capacity(4, std::io::Cursor::new(content.to_vec())),
+                calls: 0,
+                error_kind,
+            };
+            let mut headers = Vec::new();
+            let result = read_headers_and_drain(&mut reader, content.len(), &mut headers);
+            if error_kind == std::io::ErrorKind::Interrupted {
+                result.unwrap();
+                assert_eq!(headers, b"x y\n\n");
+                assert!(reader.calls > 4);
+                assert!(reader.fill_buf().unwrap().is_empty());
+            } else {
+                assert!(result.unwrap_err().contains("injected read error"));
+                assert_eq!(reader.calls, 1);
+            }
+        }
+    }
+}

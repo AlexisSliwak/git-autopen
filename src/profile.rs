@@ -54,33 +54,24 @@ impl Profile {
 
     pub fn decode(encoded: &str) -> Result<Self, String> {
         let fields: Vec<_> = encoded.split(':').collect();
-        let (name_field, email_field, fingerprint_field, match_field, encoding_field, path_field) =
-            match fields.as_slice() {
-                ["v1", name, email, fingerprint, encoding, path] => (
-                    *name,
-                    *email,
-                    *fingerprint,
-                    MatchField::Committer,
-                    *encoding,
-                    *path,
-                ),
-                ["v2", name, email, fingerprint, match_field, encoding, path] => (
-                    *name,
-                    *email,
-                    *fingerprint,
-                    MatchField::parse(match_field)
-                        .map_err(|_| "stored match field is invalid".to_owned())?,
-                    *encoding,
-                    *path,
-                ),
-                _ => return Err("unsupported or malformed autopen.profile".to_owned()),
-            };
-
-        let name = decode_utf8(name_field, "name")?;
-        let email = decode_utf8(email_field, "email")?;
+        let malformed = "unsupported or malformed autopen.profile";
+        let [version, name, email, fingerprint, rest @ ..] = fields.as_slice() else {
+            return Err(malformed.to_owned());
+        };
+        let (match_field, encoding, path) = match (*version, rest) {
+            ("v1", [encoding, path]) => (MatchField::Committer, encoding, path),
+            ("v2", [field, encoding, path]) => (
+                MatchField::parse(field).map_err(|_| "stored match field is invalid")?,
+                encoding,
+                path,
+            ),
+            _ => return Err(malformed.to_owned()),
+        };
+        let name = decode_utf8(name, "name")?;
+        let email = decode_utf8(email, "email")?;
         validate_identity(&name, &email)?;
-        let fingerprint = normalize_fingerprint(fingerprint_field)?;
-        let gpg_program = PathBuf::from(decode_os_path(encoding_field, path_field)?);
+        let fingerprint = normalize_fingerprint(fingerprint)?;
+        let gpg_program = PathBuf::from(decode_os_path(encoding, path)?);
         if gpg_program.as_os_str().is_empty() {
             return Err("stored GnuPG path is empty".to_owned());
         }
@@ -233,7 +224,10 @@ fn require_path_encoding(actual: &str, expected: &str) -> Result<(), String> {
     if actual == expected {
         Ok(())
     } else {
-        Err("autopen.profile was created on another platform; run setup again".to_owned())
+        Err(
+            "autopen.profile was created on another platform; save the signing profile again"
+                .to_owned(),
+        )
     }
 }
 
@@ -248,6 +242,44 @@ mod tests {
             fingerprint: "0123456789012345678901234567890123456789".to_owned(),
             match_field: MatchField::Author,
             gpg_program: PathBuf::from("C:\\Program Files\\Git\\usr\\bin\\gpg.exe"),
+        }
+    }
+
+    // v2 fields follow version, name, email, fingerprint, match mode, path encoding, path.
+    fn assert_invalid_field(index: usize, values: impl IntoIterator<Item = impl AsRef<str>>) {
+        let valid = sample_profile().encode().unwrap();
+        for value in values {
+            let mut fields: Vec<_> = valid.split(':').collect();
+            fields[index] = value.as_ref();
+            let encoded = fields.join(":");
+            assert!(Profile::decode(&encoded).is_err(), "accepted {encoded:?}");
+        }
+    }
+
+    #[test]
+    fn match_fields_parse_and_profile_round_trip() {
+        for field in [
+            MatchField::Author,
+            MatchField::Committer,
+            MatchField::Either,
+        ] {
+            assert_eq!(MatchField::parse(field.as_str()).unwrap(), field);
+
+            let mut profile = sample_profile();
+            profile.match_field = field;
+            assert_eq!(
+                Profile::decode(&profile.encode().unwrap())
+                    .unwrap()
+                    .match_field,
+                field
+            );
+        }
+    }
+
+    #[test]
+    fn match_field_rejects_noncanonical_values() {
+        for value in ["", "Author", "AUTHOR", "both", " author", "author "] {
+            assert!(MatchField::parse(value).is_err(), "accepted {value:?}");
         }
     }
 
@@ -317,11 +349,172 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_accepts_prefix_ascii_whitespace_and_supported_lengths() {
+        let fingerprint_40 = "abcdef0123456789abcdef0123456789abcdef01";
+        let decorated_40 = format!(
+            " \t0 x{}\r\n",
+            fingerprint_40
+                .as_bytes()
+                .chunks(4)
+                .map(|chunk| format!("{}\n", String::from_utf8_lossy(chunk)))
+                .collect::<String>()
+        );
+        assert_eq!(
+            normalize_fingerprint(&decorated_40).unwrap(),
+            fingerprint_40.to_ascii_uppercase()
+        );
+
+        let fingerprint_64 = "a".repeat(64);
+        assert_eq!(
+            normalize_fingerprint(&format!("0X{fingerprint_64}")).unwrap(),
+            fingerprint_64.to_ascii_uppercase()
+        );
+    }
+
+    #[test]
+    fn fingerprint_rejects_unsupported_lengths_and_non_ascii_noise() {
+        for length in [0, 1, 39, 41, 63, 65] {
+            let value = "A".repeat(length);
+            assert!(
+                normalize_fingerprint(&value).is_err(),
+                "accepted {length}-digit fingerprint"
+            );
+            assert!(
+                normalize_fingerprint(&format!("0x{value}")).is_err(),
+                "accepted prefixed {length}-digit fingerprint"
+            );
+        }
+        assert!(normalize_fingerprint(&format!("{}Z", "A".repeat(39))).is_err());
+        assert!(normalize_fingerprint(&format!("{} {}", "A".repeat(20), "A".repeat(20))).is_err());
+    }
+
+    #[test]
     fn identity_rejects_ambiguous_git_ident_characters() {
         assert!(validate_identity("", "test@example.test").is_err());
         assert!(validate_identity("Test <Admin>", "test@example.test").is_err());
         assert!(validate_identity("Test", "not-an-email").is_err());
         assert!(validate_identity(" Test", "test@example.test").is_err());
+    }
+
+    #[test]
+    fn identity_accepts_minimal_email_boundaries() {
+        for email in ["@", "local@", "@domain", "local@domain"] {
+            assert!(validate_identity("A", email).is_ok(), "rejected {email:?}");
+        }
+    }
+
+    #[test]
+    fn identity_rejects_empty_and_boundary_whitespace() {
+        for name in ["", " ", " Test", "Test ", "\u{2003}Test", "Test\u{00a0}"] {
+            assert!(
+                validate_identity(name, "test@example.test").is_err(),
+                "accepted name {name:?}"
+            );
+        }
+        for email in [
+            "",
+            " ",
+            " test@example.test",
+            "test@example.test ",
+            "\u{2003}test@example.test",
+            "test@example.test\u{00a0}",
+        ] {
+            assert!(
+                validate_identity("Test", email).is_err(),
+                "accepted email {email:?}"
+            );
+        }
+        assert!(validate_identity("Test", "missing-at.example.test").is_err());
+    }
+
+    #[test]
+    fn identity_rejects_control_and_angle_characters_in_either_field() {
+        for name in [
+            "Te\nst",
+            "Te\tst",
+            "Te\0st",
+            "Te\u{007f}st",
+            "Te<st",
+            "Te>st",
+        ] {
+            assert!(
+                validate_identity(name, "test@example.test").is_err(),
+                "accepted name {name:?}"
+            );
+        }
+        for email in [
+            "te\nst@example.test",
+            "te\tst@example.test",
+            "te\0st@example.test",
+            "te\u{007f}st@example.test",
+            "te<st@example.test",
+            "te>st@example.test",
+        ] {
+            assert!(
+                validate_identity("Test", email).is_err(),
+                "accepted email {email:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_decode_rejects_wrong_field_counts_versions_and_matches() {
+        let encoded = sample_profile().encode().unwrap();
+        for malformed in [
+            String::new(),
+            "v2".to_owned(),
+            encoded.replacen("v2:", "v3:", 1),
+            format!("{encoded}:extra"),
+            encoded.rsplit_once(':').unwrap().0.to_owned(),
+            encoded.replacen(":author:", "::", 1),
+            encoded.replacen(":author:", ":AUTHOR:", 1),
+            encoded.replacen(":author:", ":both:", 1),
+        ] {
+            assert!(
+                Profile::decode(&malformed).is_err(),
+                "accepted {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_decode_rejects_malformed_or_invalid_identity_fields() {
+        assert_invalid_field(1, ["", "0", "GG", "FF"]);
+        assert_invalid_field(2, ["", "0", "GG", "FF"]);
+        assert_invalid_field(
+            1,
+            [" Test", "Test ", "Te\nst", "Test <Admin>"].map(|s| encode_hex(s.as_bytes())),
+        );
+        assert_invalid_field(
+            2,
+            [
+                " test@example.test",
+                "test@example.test ",
+                "te\nst@example.test",
+                "test<admin>@example.test",
+                "missing-at.example.test",
+            ]
+            .map(|s| encode_hex(s.as_bytes())),
+        );
+    }
+
+    #[test]
+    fn profile_decode_rejects_invalid_fingerprint_fields() {
+        assert_invalid_field(3, [0, 39, 41, 63, 65].map(|len| "A".repeat(len)));
+        assert_invalid_field(3, [format!("{}Z", "A".repeat(39))]);
+    }
+
+    #[test]
+    fn profile_decode_rejects_empty_malformed_or_foreign_paths() {
+        assert_invalid_field(6, ["", "0", "GG"]);
+        let foreign = if cfg!(windows) { "unix" } else { "windows" };
+        assert_invalid_field(5, ["", "unknown", foreign]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_decode_rejects_odd_length_windows_wide_paths() {
+        assert_invalid_field(6, ["00"]);
     }
 
     #[test]

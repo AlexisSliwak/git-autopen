@@ -1,150 +1,185 @@
 name: Release
+run-name: ${{ github.event_name == 'push' && format('Ship {0}', github.ref_name) || 'Git Autopen Nightly' }}
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
+      - '!v*-nightly.*'
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Never cancel a publication in progress. Stable and nightly are independent.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'push' && 'stable' || 'nightly' }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  validate:
+  plan:
+    name: Resolve release and check source
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-
+    timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.97.1 --profile minimal --component clippy --component rustfmt
-
-      - name: Require the tag to match Cargo.toml
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a commit on main
         run: |
-          package_version="$(
-            cargo metadata --no-deps --format-version 1 |
-              python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])'
-          )"
-          if [[ "$GITHUB_REF_NAME" != "v$package_version" ]]; then
-            echo "Tag $GITHUB_REF_NAME does not match package version v$package_version" >&2
-            exit 1
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+      - name: Check whether this commit already has a published nightly
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag --points-at HEAD --list 'v*-nightly.*' > "$RUNNER_TEMP/candidates"
+          if [[ -s "$RUNNER_TEMP/candidates" ]]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.prerelease and (.draft | not)) | .tag_name' > "$RUNNER_TEMP/published"
+            if grep -Fxq -f "$RUNNER_TEMP/candidates" "$RUNNER_TEMP/published"; then
+              echo NIGHTLY_PUBLISHED=true >> "$GITHUB_ENV"
+            fi
           fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - run: rustup toolchain install --no-self-update
+      - id: plan
+        run: node scripts/release.cjs plan
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Lint
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --all-targets --locked -- --test-threads=1
-
-      - name: Validate crates.io package
-        run: cargo publish --dry-run --locked
+  checks:
+    name: Preflight
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_build: true
 
   build:
-    needs: validate
-    timeout-minutes: 20
+    name: Package ${{ matrix.os }} (${{ matrix.arch }})
+    needs: [plan, checks]
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            extension: zip
+            arch: x64
+            extension: exe
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            extension: tar.gz
+            arch: x64
+            extension: AppImage
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            extension: tar.gz
+            arch: arm64
+            extension: AppImage
           - os: macos-15-intel
-            target: x86_64-apple-darwin
-            extension: tar.gz
+            arch: x64
+            extension: dmg
           - os: macos-15
-            target: aarch64-apple-darwin
-            extension: tar.gz
+            arch: arm64
+            extension: dmg
     runs-on: ${{ matrix.os }}
-
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.97.1 --profile minimal --target ${{ matrix.target }}
-
-      - name: Build release executable
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package Windows executable
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archiveBase = "git-autopen-$env:GITHUB_REF_NAME-${{ matrix.target }}"
-          New-Item -ItemType Directory -Path $archiveBase | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/git-autopen.exe" $archiveBase
-          Copy-Item README.md, LICENSE $archiveBase
-          Compress-Archive -Path $archiveBase -DestinationPath "$archiveBase.zip"
-
-      - name: Package Unix executable
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          archive_base="git-autopen-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir "$archive_base"
-          cp "target/${{ matrix.target }}/release/git-autopen" README.md LICENSE "$archive_base/"
-          tar -czf "$archive_base.tar.gz" "$archive_base"
-
-      - name: Upload packaged executable
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: release-${{ matrix.target }}
-          path: git-autopen-*.${{ matrix.extension }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-desktop
+      - name: Confirm native host and test packaging rules
+        run: |
+          test "$(node -p process.arch)" = "${{ matrix.arch }}"
+          npm test
+      - name: Build and verify desktop installers
+        env:
+          AUTOPEN_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          CSC_LINK: ${{ runner.os == 'macOS' && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ runner.os == 'macOS' && secrets.CSC_KEY_PASSWORD || '' }}
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+          WIN_CSC_LINK: ${{ runner.os == 'Windows' && secrets.WIN_CSC_LINK || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+        run: npm run dist
+      - name: Verify the macOS application signature
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --strict --deep --verbose=2 dist/mac*/*.app
+          codesign --verify --strict dist/mac*/*.app/Contents/Resources/engine/autopen-engine
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/git-autopen-${{ needs.plan.outputs.version }}-*.${{ matrix.extension }}
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
+          compression-level: 0
+          overwrite: true
 
   publish:
-    needs: build
+    name: Verify, attest and publish ${{ needs.plan.outputs.tag }}
+    needs: [plan, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: write
       id-token: write
       attestations: write
-
     steps:
-      - name: Download packaged executables
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
-
-      - name: Create checksums
-        shell: bash
+      - name: Require all six installers and checksum them
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          node scripts/release.cjs verify "$VERSION"
           cd dist
-          sha256sum git-autopen-* > SHA256SUMS
-
-      - name: Attest release assets
-        uses: actions/attest@36051bcae73b7c2a8a6945a48cbf80953c6baa35 # v4
+          LC_ALL=C sha256sum git-autopen-* > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: |
-            dist/*.zip
-            dist/*.tar.gz
-            dist/SHA256SUMS
-
-      - name: Create GitHub release
+          subject-path: dist/*
+      - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
+          TAG: ${{ needs.plan.outputs.tag }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --generate-notes \
-            --title "git-autopen $GITHUB_REF_NAME"
+          if [[ "$CHANNEL" == nightly ]]; then
+            source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+            {
+              echo "Test build from [main at ${GITHUB_SHA:0:12}]($source_url). Installs alongside Git Autopen with separate app data."
+              echo
+              echo "Use a disposable clone first. Stable and nightly share the Git profile and backup refs of any repository you open."
+              echo
+              echo "Requires Git 2.45+ and GnuPG. See the [installation and verification guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#install)."
+            } > "$RUNNER_TEMP/nightly.md"
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Git Autopen Nightly $TAG" --notes-file "$RUNNER_TEMP/nightly.md"
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --latest --title "Git Autopen $TAG" --notes-file "docs/releases/$TAG.md"
+          fi

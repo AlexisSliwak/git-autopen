@@ -1,0 +1,94 @@
+{
+  "name": "git-autopen-desktop",
+  "productName": "Git Autopen",
+  "version": "0.3.0",
+  "private": true,
+  "packageManager": "npm@11.16.0",
+  "allowScripts": {
+    "electron-winstaller": false
+  },
+  "description": "Review and sign existing Git commit history with OpenPGP.",
+  "author": "Git Autopen contributors",
+  "license": "MIT",
+  "homepage": "https://github.com/AlexisSliwak/git-autopen",
+  "main": "desktop/main.cjs",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build:engine": "node scripts/build-engine.cjs",
+    "start": "npm run build:engine && electron .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "node --test tests/desktop/*.test.cjs",
+    "pack": "npm run build:engine && node scripts/package.cjs --dir",
+    "dist": "npm run build:engine && node scripts/package.cjs",
+    "test:ui": "npm run build:engine && cargo test --locked --features desktop-smoke --test integration desktop::electron_ -- --test-threads=1"
+  },
+  "devDependencies": {
+    "@electron/asar": "4.3.4",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "prettier": "3.10.2"
+  },
+  "build": {
+    "appId": "com.gitautopen.desktop",
+    "artifactName": "git-autopen-${version}-${os}-${arch}.${ext}",
+    "files": [
+      "desktop/**/*",
+      "LICENSE"
+    ],
+    "linux": {
+      "target": "AppImage",
+      "category": "Development",
+      "icon": "build/icon.png",
+      "syncDesktopName": true,
+      "extraResources": [
+        {
+          "from": "build/engine/autopen-engine",
+          "to": "engine/autopen-engine"
+        }
+      ]
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "build/engine/autopen-engine.exe",
+          "to": "engine/autopen-engine.exe"
+        }
+      ]
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "build/engine/autopen-engine",
+          "to": "engine/autopen-engine"
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "git-autopen-${version}-win-${arch}-portable.${ext}"
+    },
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
+    }
+  },
+  "desktopName": "com.gitautopen.desktop.desktop",
+  "overrides": {
+    "tar@^7": "8.1.7",
+    "minimatch@^9": "11.0.12",
+    "minimatch@^10": "11.0.12"
+  }
+}

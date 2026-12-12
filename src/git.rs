@@ -1,18 +1,42 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::process::check_status;
 use crate::profile::{CONFIG_KEY, Profile};
+
+mod batch;
+mod repository;
+mod transaction;
+mod verify;
+mod walk;
+mod write;
+pub use batch::BatchCatFile;
+use write::CommitWriter;
 
 #[derive(Clone, Debug)]
 pub struct Git {
     program: OsString,
+    repository: Option<repository::Repository>,
 }
 
 impl Git {
+    fn command(&self) -> Command {
+        let mut command = crate::process::background_command(&self.program);
+        // Reading partial history must never implicitly fetch and write objects.
+        // Use the option so older Git versions fail closed instead of ignoring it.
+        command.arg("--no-lazy-fetch");
+        // Keep object reads immutable even if someone installs a replacement
+        // after preflight. The explicit replacement-ref check still lists them.
+        command.env("GIT_NO_REPLACE_OBJECTS", "1");
+        if let Some(repository) = &self.repository {
+            repository.pin(&mut command);
+        }
+        command
+    }
+
     pub fn discover() -> Result<Self, String> {
         let program = match env::var_os("GIT_AUTOPEN_GIT") {
             Some(value) if value.is_empty() => {
@@ -22,7 +46,14 @@ impl Git {
             None => OsString::from("git"),
         };
         prevent_recursion(&program)?;
-        Ok(Self { program })
+        let git = Self {
+            program,
+            repository: None,
+        };
+        let version = git.capture(&["--version"])?;
+        check_status(&version, "Git 2.45 or newer is required")?;
+        require_supported_version(&version.stdout)?;
+        Ok(git)
     }
 
     pub fn program(&self) -> &OsStr {
@@ -31,50 +62,59 @@ impl Git {
 
     pub fn require_repository(&self) -> Result<(), String> {
         let output = self.capture(&["rev-parse", "--git-dir"])?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "this command must run inside a Git repository{}",
-                format_stderr(&output)
-            ))
-        }
+        check_status(&output, "this command must run inside a Git repository")
     }
 
-    pub fn store_profile(&self, profile: &Profile) -> Result<(), String> {
-        let encoded = profile.encode()?;
-        let output = self.capture_os(&[
-            OsString::from("config"),
-            OsString::from("--local"),
-            OsString::from("--replace-all"),
-            OsString::from(CONFIG_KEY),
-            OsString::from(encoded),
-        ])?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "could not store the repository profile{}",
-                format_stderr(&output)
-            ))
+    pub fn repository_root(&self) -> Result<PathBuf, String> {
+        let root = self.capture(&["rev-parse", "--show-toplevel"])?;
+        if root.status.success() {
+            return path_from_output(root.stdout);
         }
+        if self.capture_text(&["rev-parse", "--is-bare-repository"])? != "true" {
+            return Err(
+                "Choose the repository working tree folder, outside its .git directory.".into(),
+            );
+        }
+        let root = self.capture(&["rev-parse", "--absolute-git-dir"])?;
+        check_status(&root, "Could not locate the bare repository")?;
+        path_from_output(root.stdout)
+    }
+
+    pub(crate) fn store_profile(
+        &self,
+        profile: &Profile,
+        previous: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let encoded = profile.encode()?;
+        self.check_repository()?;
+        if self.profile_bytes()?.as_deref() != previous {
+            return Err("The signing profile changed during key validation. Reopen the repository before saving.".into());
+        }
+        let output = self.capture_config(&["--local", "--replace-all", CONFIG_KEY, &encoded])?;
+        check_status(&output, "could not store the repository profile")
     }
 
     pub fn load_profile(&self) -> Result<Profile, String> {
-        let output = self.capture(&["config", "--local", "--get-all", CONFIG_KEY])?;
+        self.optional_profile()?.ok_or_else(|| {
+            "this repository is not configured; save a signing profile first".to_owned()
+        })
+    }
+
+    pub(crate) fn profile_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        let output = self.capture_config(&["--local", "--get-all", CONFIG_KEY])?;
         if output.status.code() == Some(1) && output.stdout.is_empty() {
-            return Err(
-                "this repository is not configured; run `git autopen setup` first".to_owned(),
-            );
+            return Ok(None);
         }
-        if !output.status.success() {
-            return Err(format!(
-                "could not read {CONFIG_KEY}{}",
-                format_stderr(&output)
-            ));
-        }
-        let text = String::from_utf8(output.stdout)
-            .map_err(|_| format!("{CONFIG_KEY} is not valid UTF-8"))?;
+        check_status(&output, format_args!("could not read {CONFIG_KEY}"))?;
+        Ok(Some(output.stdout))
+    }
+
+    pub fn optional_profile(&self) -> Result<Option<Profile>, String> {
+        let Some(bytes) = self.profile_bytes()? else {
+            return Ok(None);
+        };
+        let text =
+            String::from_utf8(bytes).map_err(|_| format!("{CONFIG_KEY} is not valid UTF-8"))?;
         let values: Vec<_> = text.lines().collect();
         if values.len() != 1 {
             return Err(format!(
@@ -82,22 +122,19 @@ impl Git {
                 values.len()
             ));
         }
-        Profile::decode(values[0])
+        Profile::decode(values[0]).map(Some)
     }
 
     pub fn global_config_value(&self, key: &str) -> Result<Option<OsString>, String> {
-        let output = self.capture(&["config", "--includes", "--global", "--null", "--get", key])?;
-        if output.status.success() {
-            return parse_null_config_value(output.stdout, key).map(Some);
-        }
+        let output = self.capture_config(&["--includes", "--global", "--null", "--get", key])?;
         if output.status.code() == Some(1) {
-            Ok(None)
-        } else {
-            Err(format!(
-                "could not read global Git configuration {key}{}",
-                format_stderr(&output)
-            ))
+            return Ok(None);
         }
+        check_status(
+            &output,
+            format_args!("could not read global Git configuration {key}"),
+        )?;
+        parse_null_config_value(output.stdout, key).map(Some)
     }
 
     pub fn exec_path(&self) -> Result<Option<OsString>, String> {
@@ -116,9 +153,45 @@ impl Git {
     }
 
     pub fn prepare_history_rewrite(&self) -> Result<(String, String), String> {
-        self.require_repository()?;
+        // One fresh query establishes repository membership and its two boolean
+        // properties. Keep the arbitrary native path last so embedded newlines
+        // cannot be confused with field separators. Repeat this before apply.
+        let state = self.capture(&[
+            "rev-parse",
+            "--is-bare-repository",
+            "--is-shallow-repository",
+            "--git-path",
+            "HEAD",
+        ])?;
+        check_status(&state, "this command must run inside a Git repository")?;
+        let state = parse_repository_state(state.stdout)?;
+        // HEAD's parent is the per-worktree Git directory, including linked worktrees.
+        // These operation records can exist even when the index and worktree are clean.
+        let git_dir = state
+            .head_path
+            .parent()
+            .ok_or_else(|| "Git returned a HEAD path without a parent".to_owned())?;
+        for (marker, operation) in [
+            ("MERGE_HEAD", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase or am"),
+            ("sequencer", "sequenced operation"),
+            ("BISECT_LOG", "bisect"),
+        ] {
+            let path = git_dir.join(marker);
+            if path
+                .try_exists()
+                .map_err(|error| format!("could not inspect {}: {error}", path.display()))?
+            {
+                return Err(format!(
+                    "refusing to rewrite while a {operation} is in progress; finish or abort it first"
+                ));
+            }
+        }
 
-        if self.capture_text(&["rev-parse", "--is-shallow-repository"])? == "true" {
+        if state.is_shallow {
             return Err(
                 "refusing to rewrite a shallow repository; fetch the complete history first"
                     .to_owned(),
@@ -126,12 +199,7 @@ impl Git {
         }
 
         let replacements = self.capture(&["replace", "-l"])?;
-        if !replacements.status.success() {
-            return Err(format!(
-                "could not inspect replacement objects{}",
-                format_stderr(&replacements)
-            ));
-        }
+        check_status(&replacements, "could not inspect replacement objects")?;
         if !replacements.stdout.is_empty() {
             return Err(
                 "refusing to rewrite while git replace objects are active; remove them first"
@@ -140,12 +208,7 @@ impl Git {
         }
 
         let grafts_output = self.capture(&["rev-parse", "--git-path", "info/grafts"])?;
-        if !grafts_output.status.success() {
-            return Err(format!(
-                "could not inspect legacy graft state{}",
-                format_stderr(&grafts_output)
-            ));
-        }
+        check_status(&grafts_output, "could not inspect legacy graft state")?;
         let grafts = path_from_output(grafts_output.stdout)?;
         if grafts.try_exists().map_err(|error| {
             format!(
@@ -158,19 +221,15 @@ impl Git {
             );
         }
 
-        if self.capture_text(&["rev-parse", "--is-bare-repository"])? == "false" {
+        if !state.is_bare {
             let status = self.capture(&[
+                "--no-optional-locks",
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=no",
-                "--ignore-submodules=none",
+                "--ignore-submodules=untracked",
             ])?;
-            if !status.status.success() {
-                return Err(format!(
-                    "could not inspect the worktree{}",
-                    format_stderr(&status)
-                ));
-            }
+            check_status(&status, "could not inspect the worktree")?;
             if !status.stdout.is_empty() {
                 return Err(
                     "refusing to rewrite with tracked worktree or index changes; commit or stash \
@@ -184,118 +243,31 @@ impl Git {
         if branch_output.status.code() == Some(1) {
             return Err("refusing to rewrite a detached HEAD; check out a branch first".to_owned());
         }
-        if !branch_output.status.success() {
-            return Err(format!(
-                "could not resolve the current branch{}",
-                format_stderr(&branch_output)
-            ));
-        }
+        check_status(&branch_output, "could not resolve the current branch")?;
         let branch = parse_one_line(branch_output.stdout, "current branch")?;
         if !branch.starts_with("refs/heads/") {
             return Err(format!("HEAD points to unsupported ref {branch:?}"));
         }
 
-        let head = self.capture(&["rev-parse", "--verify", "HEAD^{commit}"])?;
-        if !head.status.success() {
-            return Err(format!(
-                "the current branch has no commit history{}",
-                format_stderr(&head)
-            ));
-        }
+        let head = self.capture(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
+        check_status(&head, "the current branch has no commit history")?;
         let head = parse_oid_output(head.stdout)?;
         Ok((branch, head))
     }
 
-    pub fn rev_list_parent_first(&self, tip: &str) -> Result<Vec<String>, String> {
-        let output = self.capture(&["rev-list", "--reverse", "--topo-order", tip])?;
-        if !output.status.success() {
-            return Err(format!(
-                "could not enumerate commit history{}",
-                format_stderr(&output)
-            ));
-        }
-        let text = String::from_utf8(output.stdout)
-            .map_err(|_| "Git returned non-UTF-8 object IDs".to_owned())?;
-        let mut commits = Vec::new();
-        for line in text.lines() {
-            validate_oid(line)?;
-            commits.push(line.to_owned());
-        }
-        if commits.is_empty() {
-            return Err("the current branch has no commits".to_owned());
-        }
-        Ok(commits)
-    }
-
     pub fn cat_file_batch(&self) -> Result<BatchCatFile, String> {
-        let mut child = Command::new(&self.program)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|error| format!("could not start git cat-file: {error}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "could not open git cat-file input".to_owned())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "could not open git cat-file output".to_owned())?;
-        Ok(BatchCatFile {
-            child,
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-        })
-    }
-
-    pub fn signature_primary_fingerprint(
-        &self,
-        oid: &str,
-        profile: &Profile,
-    ) -> Result<Option<String>, String> {
-        let mut args = Vec::new();
-        push_config(&mut args, "gpg.format", OsStr::new("openpgp"));
-        push_config(&mut args, "gpg.program", profile.gpg_program.as_os_str());
-        push_config(
-            &mut args,
-            "gpg.openpgp.program",
-            profile.gpg_program.as_os_str(),
-        );
-        args.extend([
-            OsString::from("show"),
-            OsString::from("--no-patch"),
-            OsString::from("--format=%GP"),
-            OsString::from(oid),
-        ]);
-        let output = self.capture_os(&args)?;
-        if !output.status.success() {
-            return Err(format!(
-                "could not inspect the signature on commit {oid}{}",
-                format_stderr(&output)
-            ));
-        }
-        let fingerprint = String::from_utf8(output.stdout)
-            .map_err(|_| "Git returned a non-UTF-8 signing fingerprint".to_owned())?;
-        let fingerprint = fingerprint.trim();
-        if fingerprint.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(fingerprint.to_ascii_uppercase()))
-        }
+        BatchCatFile::start(self)
     }
 
     pub fn write_commit_object(&self, content: &[u8]) -> Result<String, String> {
         let output =
             self.capture_with_input(&["hash-object", "-t", "commit", "-w", "--stdin"], content)?;
-        if !output.status.success() {
-            return Err(format!(
-                "could not write rewritten commit object{}",
-                format_stderr(&output)
-            ));
-        }
+        check_status(&output, "could not write rewritten commit object")?;
         parse_oid_output(output.stdout)
+    }
+
+    pub fn commit_writer(&self, oid_len: usize) -> Result<CommitWriter, String> {
+        CommitWriter::start(self, oid_len)
     }
 
     pub fn update_branch_with_backup(
@@ -303,6 +275,7 @@ impl Git {
         branch: &str,
         old_tip: &str,
         new_tip: &str,
+        receipt: Option<&Path>,
     ) -> Result<String, String> {
         let branch_name = branch
             .strip_prefix("refs/heads/")
@@ -315,36 +288,24 @@ impl Git {
             "refs/git-autopen/backups/{timestamp}-{}/{branch_name}",
             std::process::id()
         );
-        let transaction =
-            format!("create {backup} {old_tip}\nupdate {branch} {new_tip} {old_tip}\n");
-        let output = self.capture_with_input(
-            &[
-                "update-ref",
-                "-m",
-                "git-autopen: sign matching history",
-                "--stdin",
-            ],
-            transaction.as_bytes(),
-        )?;
-        if output.status.success() {
-            Ok(backup)
-        } else {
-            Err(format!(
-                "could not atomically update {branch} and create its backup{}",
-                format_stderr(&output)
-            ))
-        }
+        transaction::update(self, branch, old_tip, new_tip, &backup, receipt).map_err(|error| {
+            format!("ref transaction for {branch} and backup {backup} failed: {error}")
+        })?;
+        Ok(backup)
     }
 
     pub fn capture(&self, args: &[&str]) -> Result<Output, String> {
-        Command::new(&self.program)
+        self.command()
             .args(args)
             .output()
             .map_err(|error| format!("could not run {}: {error}", self.program.to_string_lossy()))
     }
 
-    pub fn capture_os(&self, args: &[OsString]) -> Result<Output, String> {
-        Command::new(&self.program)
+    fn capture_config(&self, args: &[&str]) -> Result<Output, String> {
+        // GIT_CONFIG acts like --file and conflicts with our --local/--global scope.
+        self.command()
+            .env_remove("GIT_CONFIG")
+            .arg("config")
             .args(args)
             .output()
             .map_err(|error| format!("could not run {}: {error}", self.program.to_string_lossy()))
@@ -352,106 +313,62 @@ impl Git {
 
     fn capture_text(&self, args: &[&str]) -> Result<String, String> {
         let output = self.capture(args)?;
-        if !output.status.success() {
-            return Err(format!("Git command failed{}", format_stderr(&output)));
-        }
+        check_status(&output, "Git command failed")?;
         parse_one_line(output.stdout, "Git output")
     }
 
     fn capture_with_input(&self, args: &[&str], input: &[u8]) -> Result<Output, String> {
-        let mut child = Command::new(&self.program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                format!("could not run {}: {error}", self.program.to_string_lossy())
-            })?;
-        let write_result = child
-            .stdin
-            .take()
-            .ok_or_else(|| "could not open Git standard input".to_owned())?
-            .write_all(input);
-        if let Err(error) = write_result {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("could not send data to Git: {error}"));
-        }
-        child
-            .wait_with_output()
-            .map_err(|error| format!("could not wait for Git: {error}"))
+        crate::process::capture_with_input(self.command().args(args), input, "Git")
     }
 }
 
-pub struct BatchCatFile {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+struct RepositoryState {
+    is_bare: bool,
+    is_shallow: bool,
+    head_path: PathBuf,
 }
 
-impl BatchCatFile {
-    pub fn read_commit(&mut self, oid: &str) -> Result<Vec<u8>, String> {
-        validate_oid(oid)?;
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "git cat-file input is closed".to_owned())?;
-        stdin
-            .write_all(oid.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
-            .map_err(|error| format!("could not query git cat-file: {error}"))?;
+fn parse_repository_state(output: Vec<u8>) -> Result<RepositoryState, String> {
+    let mut fields = output.splitn(3, |byte| *byte == b'\n');
+    let mut boolean = |label| {
+        let field = fields.next().unwrap_or_default();
+        #[cfg(windows)]
+        let field = field.strip_suffix(b"\r").unwrap_or(field);
+        match field {
+            b"true" => Ok(true),
+            b"false" => Ok(false),
+            _ => Err(format!("Git returned malformed {label} repository state")),
+        }
+    };
+    let is_bare = boolean("bare")?;
+    let is_shallow = boolean("shallow")?;
+    let path = fields
+        .next()
+        .ok_or("Git did not return a repository HEAD path")?;
+    Ok(RepositoryState {
+        is_bare,
+        is_shallow,
+        head_path: path_from_output(path.to_vec())?,
+    })
+}
 
-        let mut header = Vec::new();
-        self.stdout
-            .read_until(b'\n', &mut header)
-            .map_err(|error| format!("could not read git cat-file header: {error}"))?;
-        if header.pop() != Some(b'\n') {
-            return Err("git cat-file returned an unterminated header".to_owned());
-        }
-        if header.last() == Some(&b'\r') {
-            header.pop();
-        }
-        let header = String::from_utf8(header)
-            .map_err(|_| "git cat-file returned a non-UTF-8 header".to_owned())?;
-        let fields: Vec<_> = header.split_whitespace().collect();
-        if fields.len() != 3 || fields[1] != "commit" {
-            return Err(format!(
-                "git cat-file returned an unexpected header: {header}"
-            ));
-        }
-        let size: usize = fields[2]
-            .parse()
-            .map_err(|_| format!("git cat-file returned an invalid size: {}", fields[2]))?;
-        let mut content = vec![0; size];
-        self.stdout
-            .read_exact(&mut content)
-            .map_err(|error| format!("could not read commit {oid}: {error}"))?;
-        let mut separator = [0];
-        self.stdout
-            .read_exact(&mut separator)
-            .map_err(|error| format!("could not finish reading commit {oid}: {error}"))?;
-        if separator != *b"\n" {
-            return Err("git cat-file returned a malformed object separator".to_owned());
-        }
-        Ok(content)
+fn require_supported_version(output: &[u8]) -> Result<(), String> {
+    let supported = std::str::from_utf8(output)
+        .ok()
+        .and_then(|text| text.strip_prefix("git version "))
+        .and_then(|version| {
+            let mut parts = version.trim().split('.');
+            Some((
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+            ))
+        })
+        .is_some_and(|version| version >= (2, 45));
+    if supported {
+        Ok(())
+    } else {
+        Err("Git 2.45 or newer is required for safe history reads".to_owned())
     }
-}
-
-impl Drop for BatchCatFile {
-    fn drop(&mut self) {
-        self.stdin.take();
-        let _ = self.child.wait();
-    }
-}
-
-fn push_config(args: &mut Vec<OsString>, key: &str, value: &OsStr) {
-    let mut assignment = OsString::from(key);
-    assignment.push("=");
-    assignment.push(value);
-    args.push(OsString::from("-c"));
-    args.push(assignment);
 }
 
 fn parse_oid_output(output: Vec<u8>) -> Result<String, String> {
@@ -492,7 +409,7 @@ fn path_from_output(mut output: Vec<u8>) -> Result<PathBuf, String> {
     if output.is_empty() {
         return Err("Git returned an empty repository path".to_owned());
     }
-    os_string_from_bytes(&output).map(PathBuf::from)
+    os_string_from_bytes(output).map(PathBuf::from)
 }
 
 fn parse_null_config_value(mut output: Vec<u8>, key: &str) -> Result<OsString, String> {
@@ -501,19 +418,59 @@ fn parse_null_config_value(mut output: Vec<u8>, key: &str) -> Result<OsString, S
             "global Git configuration {key} returned malformed null-delimited output"
         ));
     }
-    os_string_from_bytes(&output)
+    os_string_from_bytes(output)
         .map_err(|_| format!("global Git configuration {key} is not valid on this platform"))
 }
 
+fn parse_signature_verification(output: &[u8]) -> Result<Option<&[u8]>, String> {
+    let output = output
+        .strip_suffix(b"\n")
+        .ok_or("Git returned unterminated signature verification output")?;
+    let output = output.strip_suffix(b"\r").unwrap_or(output);
+    if output.contains(&b'\r') || output.contains(&b'\n') {
+        return Err("Git returned malformed signature verification output".to_owned());
+    }
+
+    let mut fields = output.split(|byte| *byte == 0);
+    let status = fields.next().unwrap_or_default();
+    let fingerprint = fields
+        .next()
+        .ok_or_else(|| "Git returned malformed signature verification output".to_owned())?;
+    if fields.next().is_some() || status.len() != 1 {
+        return Err("Git returned malformed signature verification output".to_owned());
+    }
+
+    match status[0] {
+        b'G' | b'U' => {}
+        b'B' | b'E' | b'N' | b'X' | b'Y' | b'R' => return Ok(None),
+        status => {
+            return Err(format!(
+                "Git returned unknown signature status {:?}",
+                char::from(status)
+            ));
+        }
+    }
+
+    if fingerprint.is_empty() {
+        return Err("Git returned a good signature status without a fingerprint".to_owned());
+    }
+    if !matches!(fingerprint.len(), 40 | 64)
+        || !fingerprint.iter().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("Git returned an invalid signing fingerprint".to_owned());
+    }
+    Ok(Some(fingerprint))
+}
+
 #[cfg(unix)]
-fn os_string_from_bytes(bytes: &[u8]) -> Result<OsString, String> {
+fn os_string_from_bytes(bytes: Vec<u8>) -> Result<OsString, String> {
     use std::os::unix::ffi::OsStringExt;
-    Ok(OsString::from_vec(bytes.to_vec()))
+    Ok(OsString::from_vec(bytes))
 }
 
 #[cfg(not(unix))]
-fn os_string_from_bytes(bytes: &[u8]) -> Result<OsString, String> {
-    String::from_utf8(bytes.to_vec())
+fn os_string_from_bytes(bytes: Vec<u8>) -> Result<OsString, String> {
+    String::from_utf8(bytes)
         .map(OsString::from)
         .map_err(|_| "Git returned a non-UTF-8 value".to_owned())
 }
@@ -552,19 +509,40 @@ fn resolve_on_path(program: &OsStr) -> Option<PathBuf> {
     None
 }
 
-fn format_stderr(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
-    if stderr.is_empty() {
-        String::new()
-    } else {
-        format!(": {stderr}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SHA1_FINGERPRINT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SHA256_FINGERPRINT: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn requires_git_with_lazy_fetch_control() {
+        for version in [
+            "2.45.0",
+            "2.55.0.windows.3",
+            "2.50.1 (Apple Git-155)",
+            "3.0.0",
+        ] {
+            assert!(
+                require_supported_version(format!("git version {version}\n").as_bytes()).is_ok()
+            );
+        }
+        for version in ["", "2.44.9", "1.99.0", "invalid", "2", "2.invalid"] {
+            assert!(
+                require_supported_version(format!("git version {version}\n").as_bytes()).is_err()
+            );
+        }
+        assert!(require_supported_version(b"other version 2.48.0\n").is_err());
+    }
+
+    fn signature_output(status: u8, fingerprint: &str, line_ending: &[u8]) -> Vec<u8> {
+        let mut output = vec![status, 0];
+        output.extend_from_slice(fingerprint.as_bytes());
+        output.extend_from_slice(line_ending);
+        output
+    }
 
     #[test]
     fn parses_sha1_and_sha256_object_ids() {
@@ -584,11 +562,133 @@ mod tests {
     }
 
     #[test]
+    fn repository_state_keeps_native_path_separate_from_exact_booleans() {
+        for bare in [false, true] {
+            for shallow in [false, true] {
+                let state = parse_repository_state(
+                    format!("{bare}\n{shallow}\nrepository\ntrue\nHEAD\n").into_bytes(),
+                )
+                .unwrap();
+                assert_eq!(state.is_bare, bare);
+                assert_eq!(state.is_shallow, shallow);
+                assert_eq!(state.head_path, PathBuf::from("repository\ntrue\nHEAD"));
+            }
+        }
+        for malformed in [
+            b"".as_slice(),
+            b"false\n",
+            b"false\nfalse\n",
+            b"false\nfalse\nHEAD",
+            b"FALSE\nfalse\nHEAD\n",
+            b"false \nfalse\nHEAD\n",
+            b"false\n0\nHEAD\n",
+            b"false\n\xff\nHEAD\n",
+        ] {
+            assert!(parse_repository_state(malformed.to_vec()).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repository_state_accepts_windows_line_endings() {
+        let state =
+            parse_repository_state(b"true\r\nfalse\r\nC:\\repo\\HEAD\r\n".to_vec()).unwrap();
+        assert!(state.is_bare);
+        assert!(!state.is_shallow);
+        assert_eq!(state.head_path, PathBuf::from(r"C:\repo\HEAD"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_state_preserves_non_utf8_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let state =
+            parse_repository_state(b"false\nfalse\nrepository\xff\nHEAD\n".to_vec()).unwrap();
+        assert_eq!(
+            state.head_path.as_os_str().as_bytes(),
+            b"repository\xff\nHEAD"
+        );
+    }
+
+    #[test]
     fn null_config_values_preserve_spaces() {
         assert_eq!(
             parse_null_config_value(b"C:\\Program Files\\gpg.exe\0".to_vec(), "gpg.program")
                 .unwrap(),
             OsString::from("C:\\Program Files\\gpg.exe")
         );
+    }
+
+    #[test]
+    fn signature_parser_accepts_good_sha1_and_unknown_trust_sha256() {
+        assert_eq!(
+            parse_signature_verification(&signature_output(b'G', SHA1_FINGERPRINT, b"\n")).unwrap(),
+            Some(SHA1_FINGERPRINT.as_bytes())
+        );
+        assert_eq!(
+            parse_signature_verification(&signature_output(b'U', SHA256_FINGERPRINT, b"\n"))
+                .unwrap(),
+            Some(SHA256_FINGERPRINT.as_bytes())
+        );
+    }
+
+    #[test]
+    fn signature_parser_accepts_crlf_output() {
+        assert_eq!(
+            parse_signature_verification(&signature_output(b'G', SHA1_FINGERPRINT, b"\r\n"))
+                .unwrap(),
+            Some(SHA1_FINGERPRINT.as_bytes())
+        );
+    }
+
+    #[test]
+    fn signature_parser_rejects_all_nonacceptable_git_statuses() {
+        for status in *b"BENXYR" {
+            assert_eq!(
+                parse_signature_verification(&signature_output(status, SHA1_FINGERPRINT, b"\n"))
+                    .unwrap(),
+                None,
+                "status {} should not be accepted",
+                char::from(status)
+            );
+        }
+        for status in *b"BEN" {
+            assert_eq!(
+                parse_signature_verification(&signature_output(status, "", b"\n")).unwrap(),
+                None
+            );
+            assert_eq!(
+                parse_signature_verification(&signature_output(status, "not-a-fingerprint", b"\n"))
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn signature_parser_rejects_malformed_machine_output() {
+        let short_fingerprint = "a".repeat(39);
+        let non_hex_fingerprint = "z".repeat(40);
+        let cases = [
+            Vec::new(),
+            b"\n".to_vec(),
+            b"\0\n".to_vec(),
+            b"G\0fingerprint".to_vec(),
+            format!("G{SHA1_FINGERPRINT}\n").into_bytes(),
+            format!("GG\0{SHA1_FINGERPRINT}\n").into_bytes(),
+            format!("G\0{SHA1_FINGERPRINT}\0\n").into_bytes(),
+            format!("G\0{SHA1_FINGERPRINT}\nextra\n").into_bytes(),
+            format!("G\0{SHA1_FINGERPRINT}\rjunk\n").into_bytes(),
+            b"G\0\n".to_vec(),
+            signature_output(b'G', &short_fingerprint, b"\n"),
+            signature_output(b'G', &non_hex_fingerprint, b"\n"),
+            signature_output(b'Q', SHA1_FINGERPRINT, b"\n"),
+        ];
+        for output in cases {
+            assert!(
+                parse_signature_verification(&output).is_err(),
+                "malformed signature output should fail closed"
+            );
+        }
     }
 }

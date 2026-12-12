@@ -1,190 +1,153 @@
-# git-autopen
+# Git Autopen
 
-`git-autopen` adds OpenPGP signatures to commits that already exist in a Git
-branch. It finds commits whose author or committer identity exactly matches a
-configured name and email, recreates those commits with a selected GnuPG key,
-and consistently rewrites affected descendants.
+[![CI](https://github.com/AlexisSliwak/git-autopen/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AlexisSliwak/git-autopen/actions/workflows/ci.yml)
+[Download stable](https://github.com/AlexisSliwak/git-autopen/releases/latest) · [Nightly builds](https://github.com/AlexisSliwak/git-autopen/releases) · [Release guide](docs/releasing.md)
 
-It does not proxy `git commit`, configure automatic signing, or change future
-commit behavior. Normal future commits remain normal Git commands.
+Git Autopen is a local desktop app for adding OpenPGP signatures to existing Git commits. Open a repository, choose an identity and key, then review the changes before signing. The app recreates affected descendants and saves the original branch tip for recovery.
 
-## Important: this rewrites history
-
-A Git signature is stored inside the commit object. Adding one necessarily
-changes that commit's object ID, and changing a parent ID changes every
-descendant ID. Trees, messages, authors, committers, timestamps, and additional
-commit headers are preserved, but commit IDs change.
-
-Preview before applying, coordinate with anyone sharing the branch, and expect
-to force-push rewritten branches with an appropriate lease. A signature added
-today proves possession of the key today; it does not prove that the historical
-commit was originally signed.
+![Git Autopen's signing workspace with repository selection, signing profile, history preview and backups](docs/workspace.png)
 
 ## Install
 
-Download the archive for your platform from
-[GitHub Releases](https://github.com/AlexisSliwak/git-autopen/releases), extract
-it, and place `git-autopen` or `git-autopen.exe` in a directory on `PATH`.
+Install Git 2.45 or newer and GnuPG on the machine running the app. Git Autopen needs a complete local branch history and a primary OpenPGP fingerprint with usable secret signing material. A signing subkey and offline primary are supported. For a passphrase-protected key, configure a graphical GnuPG pinentry that works in your desktop session.
 
-The release archives are accompanied by `SHA256SUMS`. With the
-[GitHub CLI](https://cli.github.com/) installed, their build provenance can
-also be verified:
+Choose the [latest stable release](https://github.com/AlexisSliwak/git-autopen/releases/latest). The desktop app starts at v0.3.0. Older releases contain the command-line product.
 
-```console
-gh attestation verify <DOWNLOADED_ARCHIVE> --repo AlexisSliwak/git-autopen
-```
+| Platform | Download and launch |
+| --- | --- |
+| Windows x64 | Run the `win-x64.exe` installer or launch `win-x64-portable.exe` directly. |
+| macOS | Choose `mac-arm64.dmg` for Apple silicon or `mac-x64.dmg` for Intel. Drag Git Autopen to Applications. |
+| Linux | Choose the `linux-x86_64.AppImage` or `linux-arm64.AppImage` for your CPU. Make it executable, then open it in a desktop session. |
 
-Rust 1.85 or newer is required when installing from crates.io:
+Each release includes `SHA256SUMS` and [GitHub build provenance](docs/releasing.md#verify-a-download). Windows may warn about an unknown publisher. macOS may block an app without Developer ID signing and notarization. Check the release notes and verify your download before opening it. You can also [run a checkout](#build-and-test).
 
-```console
-cargo install git-autopen --locked
-```
-
-To install from a downloaded source checkout instead:
-
-```console
-cargo install --path . --locked
-```
-
-Ensure Cargo's binary directory is on `PATH`. The executable can be called as
-either `git-autopen` or Git's external-command form, `git autopen`.
+**Git Autopen Nightly** is an optional prerelease for testing changes from `main`. Look for a dated `-nightly.` tag in [all releases](https://github.com/AlexisSliwak/git-autopen/releases). Nightly installs alongside stable and has separate recent folders and recovery notices. Both use the same repository-local profile and Git refs when you open the same checkout. Try a disposable clone first.
 
 ## Configure a repository
 
-Run setup inside the repository:
+1. Select **Open repository** and choose a trusted repository folder. Selecting a subfolder opens its containing worktree. Git honors local configuration and hooks when working in that repository.
+2. Open **Signing profile**. Enter the exact historical name and email and choose **Author**, **Committer**, or **Author or committer**. New profiles default to Author. Historical empty names or emails are preserved and cannot match the configured nonempty identity.
+3. Select **Find local keys** or enter the full 40- or 64-hex primary fingerprint. GnuPG handles all private key operations and passphrase prompts. To use a particular installation, choose **Browse** beside the GnuPG executable.
+4. Select **Save signing profile**. The app validates the secret signing key and saves one repository-local `autopen.profile` record. Existing v1 and v2 profiles load directly, including the original committer matching semantics of v1.
 
-```console
-git autopen setup \
-  --name "Your Name" \
-  --email "you@example.com" \
-  --fingerprint <FULL_OPENPGP_PRIMARY_FINGERPRINT> \
-  --match author
-```
+Automatic GnuPG discovery checks included global Git signing-program settings, executables on PATH and common Git for Windows locations. The app can reuse a stored executable path without re-encoding it through the UI. The desktop picker supports Unicode paths. Setup leaves global configuration and future commit signing settings alone. Linked worktrees share the repository profile. If a saved profile changes while you are editing, reload it and reapply your edits before saving.
 
-`--match` accepts:
-
-- `author` — sign commits with the matching author; this is the default;
-- `committer` — sign commits with the matching committer;
-- `either` — sign when either identity matches.
-
-Matching is exact for both name and email. The 40- or 64-hex fingerprint must
-identify a primary OpenPGP key with usable secret signing material. A signing
-subkey and offline primary key are supported.
-
-Use `--gpg-program <PATH>` to select GnuPG explicitly. Otherwise setup checks
-included global `gpg.openpgp.program` and legacy `gpg.program` settings, then
-`PATH`, then common Git for Windows locations. Setup validates key metadata but
-does not import, read, or store private keys or passphrases.
-
-Configuration is stored only in the repository's local `autopen.profile`.
-Global Git identity and signing settings are not changed.
+The sidebar remembers the last eight repository folders on this device. **Signing guide → Clear recent list** removes those paths. The app opens to an empty workspace at startup. If a repository moves, use **Open repository** to select it again. If you set `GIT_AUTOPEN_GIT`, use the absolute path to the Git executable. Unset it to restore automatic discovery.
 
 ## Preview and apply
 
-Preview the current branch:
+Select **Preview history** to inspect the repository, branch, tip, identity, primary fingerprint and counts. Preview writes no objects or refs. Missing objects must be fetched explicitly in Git.
 
-```console
-git autopen sign-history
-```
+Check how many matching commits need their first signature, how many must be signed again after a parent changes, and how many existing signatures would be replaced. **A signature that does not verify with the selected key may be valid under a different key.** Cancel if you want to keep it. Unchanged verified commits keep their IDs.
 
-The preview reports:
+**Review and sign** opens a confirmation for the selected repository and key. Applying checks the worktree and Git directories, recomputes the plan, and compares the branch, tip, profile and counts to the preview. If they change, open the repository again and review a fresh preview. The engine verifies each new signature, repeats the safety checks, locks HEAD and the current branch, and creates the backup in the same transaction that moves the branch. Apply needs writable app data and a system temporary directory.
 
-- reachable and identity-matching commit counts;
-- matching commits already signed by the configured key;
-- matching commits that need signatures;
-- unsigned descendants that must be recreated.
-
-No objects or refs are changed by a preview.
-
-Apply the exact plan:
-
-```console
-git autopen sign-history --apply
-```
-
-The tool signs each required matching commit, verifies the resulting signature,
-recreates affected unsigned descendants, and then atomically:
-
-1. creates a backup under `refs/git-autopen/backups/`; and
-2. moves the current branch from its expected old tip to the rewritten tip.
-
-If signing, verification, object creation, or the atomic ref transaction fails,
-the branch is not moved. Newly written but unreachable objects are harmless and
-can later be pruned by Git.
-
-Running the preview again is idempotent: commits already signed by the
-configured primary key are reused when their parents have not changed.
+Keep the app open during signing and check for a GnuPG prompt. Adding a signature changes the commit ID and every affected descendant ID. Git Autopen preserves trees, messages, identities, timestamps, parent order, and unrelated headers. A signature made today establishes possession of the key today. Coordinate with collaborators before rewriting a shared branch. Publishing remains a separate Git operation.
 
 ## Safety rules
 
-The rewrite refuses to run when:
+The following conditions stop a rewrite.
 
-- the current branch has tracked worktree or index changes;
-- `HEAD` is detached;
-- the repository is shallow;
-- replacement objects or legacy grafts are active;
-- an affected nonmatching descendant already has a commit signature;
-- changing a parent would invalidate an embedded signed merge tag.
+- The current branch has tracked worktree or index changes.
+- `HEAD` is detached.
+- A merge, cherry-pick, revert, rebase, `am`, sequenced operation, or bisect is in progress, even if the worktree is clean.
+- The repository is shallow.
+- Replacement objects or legacy grafts are active.
+- A commit has an unsupported header beginning with `gpgsig`.
+- An affected nonmatching descendant already has a commit signature.
+- Changing a tagged parent would invalidate an embedded signed merge tag.
+
+A merge tag is preserved unchanged when only its other parents change.
 
 An unmatched signed descendant cannot be recreated without invalidating its
 existing signature, so the tool fails instead of silently removing or replacing
 someone else's signature.
 
-Untracked files are ignored because the final tree is unchanged.
+Untracked files are ignored, including inside submodules, because the final tree
+is unchanged. Tracked submodule changes and changed submodule commits still block
+the rewrite, even when Git configuration normally hides them. Filenames that
+coincide with commit IDs do not affect history reads or signature verification.
 
 ## Scope and recovery
 
-Each run rewrites only commits reachable from the currently checked-out branch.
-Other local branches, tags, remote-tracking refs, and remotes are not changed.
-Run and review the tool separately on another branch if that branch also needs
-historical signatures.
+After a successful apply, the app shows the original tip, new tip and backup ref. **Backups** reads the repository's actual refs, including backups from older releases. If the list is unavailable, fix the reported error and select **Refresh**. **Create recovery branch** gives the original tip a new local branch name and leaves the current checkout in place. Keep the backup until you have reviewed and published the rewritten history.
 
-The successful command prints its old tip, new tip, and backup ref. Keep that
-backup until the rewritten history has been reviewed and published. To preserve
-the old history as a normal branch:
+Each signing run affects only the checked-out branch. Other branches, tags, remote-tracking refs and remotes retain their tips. A repeat preview needs no changes when matching commits already verify with the selected key and their parents are unchanged.
 
-```console
-git branch history-before-signing <printed-backup-ref>
-```
+A failure before the transaction commit request leaves the branch and backup refs untouched. Unreachable objects may remain. Just before that request, Git Autopen saves the branch, backup ref and both expected tips in the app's local data. The app clears the record after receiving a complete, matching result.
 
-After review, publishing a previously shared branch generally requires a
-carefully coordinated force-with-lease push:
-
-```console
-git push --force-with-lease origin <branch>
-```
+If signing was interrupted, Git may already have completed the transaction. Reopen the same folder with the same app channel and choose **Inspect outcome**. Compare the current branch and backup with both expected tips. **Keep record** retains the notice. **Dismiss record** clears it without changing any Git refs. If the record is incomplete, inspect the branch and **Backups** manually before retrying.
 
 ## Implementation
 
-The scanner uses one parent-first revision walk and a persistent
-`git cat-file --batch` process. Commit objects are parsed and rebuilt as raw
-bytes, so non-UTF-8 messages, encoding headers, merge parents, timestamps, and
-unknown headers are preserved.
+The planner reads a parent-first revision walk in batches of up to 128 IDs and
+tracks which parents have changed. Preview retains only the state needed to
+compute the plan. Apply records entries for changed commits, rereads them, and
+replaces affected parent IDs in their original order. Each safety pass queries
+bare/shallow state and the native HEAD path together. Apply repeats the full
+safety check before publishing.
 
-OpenPGP detached signatures are created by the configured GnuPG executable,
-embedded using Git's multiline `gpgsig` header format, written through
-`git hash-object`, and verified by Git before refs are updated.
+The persistent `git cat-file --batch-command --buffer` reader queues up to 128
+requests and consumes one body at a time. Preview retains headers and drains the
+whole message. Apply reserves space for the body and fills it as bytes arrive.
+Both paths check the object ID, announced length and separator.
+
+`src/history/commit.rs` rebuilds headers in the owned commit buffer. It preserves
+non-UTF-8 data, folded and valueless unknown headers, unchanged parent spelling,
+and commits ending at the final header newline. Inserting a signature reserves
+space for its folded lines before moving the message. Git excludes all
+`gpgsig`-prefixed headers from its verification payload, so an unrecognized
+signature header stops the rewrite.
+
+GnuPG signs sequentially. Git Autopen inserts the detached signature under
+`gpgsig` or, for SHA-256 repositories, `gpgsig-sha256`. A persistent
+`git hash-object --stdin-paths --no-filters` writer reuses one private scratch
+file after each flushed object ID. Windows paths that cannot use this protocol
+fall back to stdin. The writer and verifier enable Windows long-path support
+for their own subprocesses.
+
+Git verifies batches of up to 128 IDs. At 32 distinct signatures, verification
+can use up to four workers, bounded by available CPU parallelism. Results are
+matched to their requested IDs, including duplicates. Machine output uses UTF-8
+with color, decoration and displayed signatures disabled. Every worker must
+finish and the writer must exit successfully before the final safety check.
+
+The ref transaction prepares through HEAD, confirms the locked branch, and
+aborts unfinished preparations before waiting for Git. After requesting commit
+it closes and drains the process. Only a confirmed publication supplies the new
+tip and backup for the success summary. See [Scope and recovery](#scope-and-recovery).
 
 ## Build and test
 
-The checked-in toolchain pins the primary compiler. CI also tests the Rust 1.85
-minimum on Ubuntu and runs the primary suite on Windows and Ubuntu.
+From the repository root, use native Node.js 22.12 or newer (CI uses [Node 24](.node-version)), npm, rustup, Git 2.45+, and GnuPG. The primary Rust toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). A desktop display and Electron runtime libraries are required to launch the app or run window tests.
 
-```console
+```bash
+rustup toolchain install --no-self-update
+npm ci
+npm start
+```
+
+The first start builds the private Rust engine and opens the signing workspace. Packaged users need Git and GnuPG. The installer includes Electron and the signing engine. To build an installer for the current OS and architecture, run `npm run dist`. Artifacts appear in `dist/`. Use `npm run pack` for an unpacked application.
+
+```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets -- --test-threads=1
+rustup toolchain install 1.85.0 --profile minimal --no-self-update
+cargo +1.85.0 test --all-targets -- --test-threads=1
 cargo build --release
+npm run format:check
+npm test
+npm run test:ui
+npm run dist
 ```
 
-Integration tests use isolated temporary repositories, Git configuration, and
-GnuPG homes. They generate short-lived generic keys and `.example.test`
-identities, verify real OpenPGP signatures, exercise merges and failure
-rollback, and never read or modify the user's Git identity or OpenPGP keyring.
+On a Linux CI machine with Xvfb, run `xvfb-run -a npm run test:ui`. The window tests use disposable repositories, isolated Git configuration and temporary keys generated by [the integration fixtures](tests/support/mod.rs). They exercise confirmation, signing, a lost acknowledgement, backup inspection, recovery and an idempotent preview. The historical command driver under `tests/support/driver/` exercises existing engine regressions. The shipped application contains the desktop UI and private engine.
 
-The optimized executable is written to `target/release/git-autopen` or
-`target/release/git-autopen.exe` on Windows.
+To capture the initial window during a test, run `AUTOPEN_TEST_SCREENSHOT="$PWD/workspace.png" npm run test:ui` with a fresh output path. The optional capture waits for a painted frame. The tests replace native picker and confirmation responses while using the real renderer, preload, IPC, engine, Git and GnuPG.
+
+See [contributor guidance](AGENTS.md) for history guarantees and [the release guide](docs/releasing.md) for CI, channel selection and publication checks.
 
 ## License
 
-MIT
+MIT. Font and icon licenses are included with the [desktop assets](desktop/renderer/assets).

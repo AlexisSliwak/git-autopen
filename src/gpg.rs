@@ -1,52 +1,58 @@
+use crate::process::background_command;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 #[cfg(windows)]
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use crate::git::Git;
-use crate::profile::normalize_fingerprint;
+use crate::process::check_status;
+mod key;
+use key::validate_listing;
 
 pub fn discover(git: &Git, explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(explicit) = explicit {
-        let candidate = resolve_candidate(explicit);
-        validate_program(&candidate).map_err(|error| {
+        return usable_program(resolve_candidate(explicit)).map_err(|error| {
             format!(
                 "the requested GnuPG program {} is not usable: {error}",
                 explicit.display()
             )
-        })?;
-        return Ok(absolute_or_original(candidate));
+        });
     }
-
-    let mut candidates = Vec::new();
-    if let Some(configured) = git.global_config_value("gpg.openpgp.program")? {
-        candidates.push(PathBuf::from(configured));
-    }
-    if let Some(configured) = git.global_config_value("gpg.program")? {
-        candidates.push(PathBuf::from(configured));
-    }
-    if let Some(path) = find_on_path(OsStr::new("gpg")) {
-        candidates.push(path);
-    }
-    if let Some(path) = find_on_path(OsStr::new("gpg2")) {
-        candidates.push(path);
-    }
-    candidates.extend(git_for_windows_candidates(git)?);
 
     let mut seen = HashSet::new();
     let mut failures = Vec::new();
-    for candidate in candidates {
-        let candidate = resolve_candidate(&candidate);
+    let mut try_candidate = |candidate: PathBuf| {
         if !seen.insert(candidate.clone()) {
-            continue;
+            return None;
         }
-        match validate_program(&candidate) {
-            Ok(()) => return Ok(absolute_or_original(candidate)),
-            Err(error) => failures.push(format!("{} ({error})", candidate.display())),
+        match usable_program(candidate.clone()) {
+            Ok(program) => Some(program),
+            Err(error) => {
+                failures.push(format!("{} ({error})", candidate.display()));
+                None
+            }
+        }
+    };
+
+    // Resolve fallbacks only when needed: a usable preferred program must not
+    // depend on later configuration queries or Git-for-Windows discovery.
+    for key in ["gpg.openpgp.program", "gpg.program"] {
+        if let Some(configured) = git.global_config_value(key)? {
+            if let Some(program) = try_candidate(resolve_candidate(Path::new(&configured))) {
+                return Ok(program);
+            }
+        }
+    }
+    for name in ["gpg", "gpg2"] {
+        if let Some(program) = find_on_path(OsStr::new(name), &mut try_candidate) {
+            return Ok(program);
+        }
+    }
+    for candidate in git_for_windows_candidates(git)? {
+        if let Some(program) = try_candidate(candidate) {
+            return Ok(program);
         }
     }
 
@@ -56,12 +62,12 @@ pub fn discover(git: &Git, explicit: Option<&Path>) -> Result<PathBuf, String> {
         format!(" Tried: {}.", failures.join(", "))
     };
     Err(format!(
-        "could not find a usable GnuPG executable; pass --gpg-program <PATH>.{detail}"
+        "could not find a usable GnuPG executable; choose the executable in Signing profile.{detail}"
     ))
 }
 
 pub fn validate_secret_signing_key(program: &Path, fingerprint: &str) -> Result<(), String> {
-    let output = Command::new(program)
+    let output = background_command(program)
         .args([
             "--batch",
             "--no-tty",
@@ -75,73 +81,71 @@ pub fn validate_secret_signing_key(program: &Path, fingerprint: &str) -> Result<
         .output()
         .map_err(|error| format!("could not inspect the GnuPG keyring: {error}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = stderr.trim();
-        return Err(if stderr.is_empty() {
-            format!("GnuPG could not inspect secret key {fingerprint}")
-        } else {
-            format!("GnuPG could not inspect secret key {fingerprint}: {stderr}")
-        });
-    }
-
-    let listing = String::from_utf8(output.stdout)
-        .map_err(|_| "GnuPG returned non-UTF-8 machine output".to_owned())?;
-    validate_listing(&listing, fingerprint)
+    check_status(
+        &output,
+        format_args!("GnuPG could not inspect secret key {fingerprint}"),
+    )?;
+    validate_listing(&output.stdout, fingerprint)
 }
 
 pub fn sign_payload(program: &Path, fingerprint: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(program)
-        .args(["--status-fd=2", "-bsau", fingerprint])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("could not start GnuPG: {error}"))?;
-
-    let write_result = child
-        .stdin
-        .take()
-        .ok_or_else(|| "could not open GnuPG standard input".to_owned())?
-        .write_all(payload);
-    if let Err(error) = write_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("could not send commit data to GnuPG: {error}"));
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("could not wait for GnuPG: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(if detail.is_empty() {
-            "GnuPG failed to sign commit data".to_owned()
-        } else {
-            format!("GnuPG failed to sign commit data: {detail}")
-        });
-    }
-    if !output
-        .stderr
-        .windows(b"[GNUPG:] SIG_CREATED".len())
-        .any(|window| window == b"[GNUPG:] SIG_CREATED")
-    {
-        return Err("GnuPG exited successfully without confirming a signature".to_owned());
-    }
-    if !output.stdout.starts_with(b"-----BEGIN PGP SIGNATURE-----")
-        || !output
-            .stdout
-            .windows(b"-----END PGP SIGNATURE-----".len())
-            .any(|window| window == b"-----END PGP SIGNATURE-----")
-    {
+    let output = crate::process::capture_with_input(
+        background_command(program).args([
+            "--status-fd=2",
+            "--no-textmode",
+            "--output",
+            "-",
+            "--armor",
+            "--detach-sign",
+            "--local-user",
+            fingerprint,
+        ]),
+        payload,
+        "GnuPG",
+    )?;
+    check_status(&output, "GnuPG failed to sign commit data")?;
+    validate_signature_status(&output.stderr)?;
+    if !has_signature_armor(&output.stdout) {
         return Err("GnuPG returned a malformed OpenPGP signature".to_owned());
     }
     Ok(output.stdout)
 }
 
+fn has_signature_armor(output: &[u8]) -> bool {
+    let mut lines = output.trim_ascii_end().split(|byte| *byte == b'\n');
+    let begin = lines.next().unwrap_or_default();
+    begin.strip_suffix(b"\r").unwrap_or(begin) == b"-----BEGIN PGP SIGNATURE-----"
+        && lines.next_back() == Some(b"-----END PGP SIGNATURE-----".as_slice())
+}
+
+fn validate_signature_status(status: &[u8]) -> Result<(), String> {
+    let mut created = status
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"[GNUPG:] SIG_CREATED "));
+    let record = created
+        .next()
+        .ok_or_else(|| "GnuPG exited successfully without confirming a signature".to_owned())?;
+    if created.next().is_some() {
+        return Err("GnuPG created multiple signatures; check additional local-user entries in your GnuPG configuration and retry with a single signing key".to_owned());
+    }
+    // SIG_CREATED lists the type, public-key algorithm, hash algorithm, and class first.
+    let mut fields = record
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    if fields.next().and_then(|kind| kind.first()) != Some(&b'D') || fields.nth(2) != Some(b"00") {
+        return Err("GnuPG did not confirm a detached binary signature".to_owned());
+    }
+    Ok(())
+}
+
+fn usable_program(path: PathBuf) -> Result<PathBuf, String> {
+    let path = absolute_or_original(path)?;
+    validate_program(&path)?;
+    Ok(path)
+}
+
 fn validate_program(program: &Path) -> Result<(), String> {
-    let output = Command::new(program)
+    let output = background_command(program)
         .arg("--version")
         .output()
         .map_err(|error| error.to_string())?;
@@ -160,7 +164,7 @@ fn validate_program(program: &Path) -> Result<(), String> {
 
 fn resolve_candidate(candidate: &Path) -> PathBuf {
     if candidate.components().count() == 1 {
-        if let Some(resolved) = find_on_path(candidate.as_os_str()) {
+        if let Some(resolved) = find_on_path(candidate.as_os_str(), Some) {
             return resolved;
         }
     }
@@ -168,34 +172,69 @@ fn resolve_candidate(candidate: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn absolute_or_original(path: PathBuf) -> PathBuf {
-    let absolute = std::path::absolute(&path).unwrap_or(path);
-    if let Some(rendered) = absolute.to_str() {
-        if let Some(unc) = rendered.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(ordinary) = rendered.strip_prefix(r"\\?\") {
-            return PathBuf::from(ordinary);
-        }
+fn absolute_or_original(path: PathBuf) -> Result<PathBuf, String> {
+    if path.components().count() == 1 && !path.is_file() {
+        return Ok(path);
     }
-    absolute
+    let absolute = std::path::absolute(&path).unwrap_or(path);
+    compatible_program_path(absolute)
 }
 
 #[cfg(not(windows))]
-fn absolute_or_original(path: PathBuf) -> PathBuf {
-    std::path::absolute(&path).unwrap_or(path)
+fn absolute_or_original(path: PathBuf) -> Result<PathBuf, String> {
+    Ok(std::path::absolute(&path).unwrap_or(path))
 }
 
-fn find_on_path(program: &OsStr) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    let candidate = Path::new(program);
-    if candidate.components().count() > 1 {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+// Both direct signing and Git's verifier must select the executable that was
+// requested. Recheck stored profiles as well as newly discovered candidates.
+pub fn compatible_program_path(path: PathBuf) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return Ok(path);
+        };
+        let suffix = match prefix.kind() {
+            Prefix::VerbatimDisk(_) => r"\\?\",
+            Prefix::VerbatimUNC(_, _) => r"\\?\UNC\",
+            Prefix::Verbatim(_) | Prefix::DeviceNS(_) => {
+                return Err("GnuPG device paths cannot be passed safely to Git; use an ordinary executable path".to_owned());
+            }
+            _ => return Ok(path),
+        };
+        let rendered = path.to_str().ok_or("GnuPG verbatim path cannot be represented safely for Git; use an ordinary executable path")?;
+        let remainder = rendered
+            .strip_prefix(suffix)
+            .ok_or("unsupported GnuPG verbatim path prefix")?;
+        let ordinary = if matches!(prefix.kind(), Prefix::VerbatimUNC(_, _)) {
+            PathBuf::from(format!(r"\\{remainder}"))
+        } else {
+            PathBuf::from(remainder)
+        };
+        let original_target = std::fs::canonicalize(&path)
+            .map_err(|error| format!("could not resolve requested GnuPG verbatim path: {error}"))?;
+        let ordinary_target = std::fs::canonicalize(&ordinary).map_err(|error| {
+            format!("could not resolve an equivalent ordinary GnuPG path for Git: {error}")
+        })?;
+        if original_target != ordinary_target {
+            return Err("GnuPG verbatim path would select a different executable through Git; use an ordinary executable path that preserves the intended target".to_owned());
+        }
+        Ok(ordinary)
     }
+    #[cfg(not(windows))]
+    Ok(path)
+}
 
+// Explicit names use the first executable on PATH. Automatic discovery continues
+// after a candidate fails its version probe, stopping at the first usable GnuPG.
+fn find_on_path(
+    program: &OsStr,
+    mut accept: impl FnMut(PathBuf) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
     #[cfg(windows)]
     let extensions: Vec<OsString> = {
-        if candidate.extension().is_some() {
+        if Path::new(program).extension().is_some() {
             vec![OsString::new()]
         } else {
             env::var_os("PATHEXT")
@@ -225,20 +264,21 @@ fn find_on_path(program: &OsStr) -> Option<PathBuf> {
             name.push(extension);
             let full = directory.join(name);
             if full.is_file() {
-                return Some(full);
+                if let Some(program) = accept(full) {
+                    return Some(program);
+                }
             }
         }
 
         #[cfg(not(windows))]
         {
             let full = directory.join(program);
-            if full.is_file() {
-                use std::os::unix::fs::PermissionsExt;
-                if full
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
-                {
-                    return Some(full);
+            use std::os::unix::fs::PermissionsExt;
+            if full.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }) {
+                if let Some(program) = accept(full) {
+                    return Some(program);
                 }
             }
         }
@@ -274,237 +314,121 @@ fn git_for_windows_candidates(git: &Git) -> Result<Vec<PathBuf>, String> {
     Ok(candidates)
 }
 
-#[derive(Debug)]
-struct KeyRecord {
-    valid: bool,
-    secret_available: bool,
-    signing: bool,
-    aggregate_signing: bool,
-    fingerprint: Option<String>,
-}
-
-#[derive(Debug)]
-struct KeyBundle {
-    primary: KeyRecord,
-    subkeys: Vec<KeyRecord>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum PendingRecord {
-    Primary,
-    Subkey(usize),
-}
-
-fn validate_listing(listing: &str, requested: &str) -> Result<(), String> {
-    let bundles = parse_listing(listing)?;
-    let requested = normalize_fingerprint(requested)?;
-    let mut matches = bundles
-        .into_iter()
-        .filter(|bundle| bundle.primary.fingerprint.as_deref() == Some(&requested));
-
-    let Some(bundle) = matches.next() else {
-        return Err(format!(
-            "no secret primary key exactly matches fingerprint {requested}"
-        ));
-    };
-    if matches.next().is_some() {
-        return Err(format!(
-            "multiple secret primary keys match fingerprint {requested}"
-        ));
-    }
-    if !bundle.primary.valid {
-        return Err(format!(
-            "secret key {requested} is revoked, expired, or disabled"
-        ));
-    }
-    if !(bundle.primary.aggregate_signing || bundle.primary.signing) {
-        return Err(format!("secret key {requested} has no signing capability"));
-    }
-    if !std::iter::once(&bundle.primary)
-        .chain(bundle.subkeys.iter())
-        .any(|record| record.valid && record.secret_available && record.signing)
-    {
-        return Err(format!(
-            "secret key {requested} has no usable secret signing key material"
-        ));
-    }
-    Ok(())
-}
-
-fn parse_listing(listing: &str) -> Result<Vec<KeyBundle>, String> {
-    let mut bundles = Vec::new();
-    let mut current: Option<KeyBundle> = None;
-    let mut pending = None;
-
-    for line in listing.lines() {
-        let fields: Vec<_> = line.split(':').collect();
-        match fields.first().copied() {
-            Some("sec") => {
-                if let Some(bundle) = current.take() {
-                    bundles.push(bundle);
-                }
-                current = Some(KeyBundle {
-                    primary: parse_key_record(&fields),
-                    subkeys: Vec::new(),
-                });
-                pending = Some(PendingRecord::Primary);
-            }
-            Some("ssb") => {
-                if let Some(bundle) = current.as_mut() {
-                    bundle.subkeys.push(parse_key_record(&fields));
-                    pending = Some(PendingRecord::Subkey(bundle.subkeys.len() - 1));
-                }
-            }
-            Some("fpr") => {
-                let Some(raw_fingerprint) = fields.get(9) else {
-                    return Err(
-                        "GnuPG returned a fingerprint record without a fingerprint".to_owned()
-                    );
-                };
-                let fingerprint = normalize_fingerprint(raw_fingerprint).map_err(|_| {
-                    "GnuPG returned a malformed fingerprint in machine output".to_owned()
-                })?;
-                if let (Some(bundle), Some(record)) = (current.as_mut(), pending.take()) {
-                    match record {
-                        PendingRecord::Primary => {
-                            bundle.primary.fingerprint = Some(fingerprint);
-                        }
-                        PendingRecord::Subkey(index) => {
-                            bundle.subkeys[index].fingerprint = Some(fingerprint);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(bundle) = current {
-        bundles.push(bundle);
-    }
-
-    for bundle in &bundles {
-        if bundle.primary.fingerprint.is_none() {
-            return Err("GnuPG returned a secret key without a primary fingerprint".to_owned());
-        }
-    }
-    Ok(bundles)
-}
-
-fn parse_key_record(fields: &[&str]) -> KeyRecord {
-    let validity = fields.get(1).copied().unwrap_or_default();
-    let capabilities = fields.get(11).copied().unwrap_or_default();
-    let secret_marker = fields.get(14).copied().unwrap_or_default();
-    let unusable_validity = matches!(
-        validity.as_bytes().first().copied(),
-        Some(b'i' | b'd' | b'r' | b'e')
-    );
-
-    KeyRecord {
-        valid: !unusable_validity && !capabilities.contains('D'),
-        secret_available: secret_marker != "#",
-        signing: capabilities.contains('s'),
-        aggregate_signing: capabilities.contains('S'),
-        fingerprint: None,
-    }
+/// Discover from user-level settings or the native picker. Opening a repo never
+/// launches the GnuPG path stored in its profile just to enumerate keys.
+pub fn signing_fingerprints(git: &Git, explicit: Option<&Path>) -> Result<Vec<String>, String> {
+    let program = discover(git, explicit)?;
+    let output = background_command(program)
+        .args([
+            "--batch",
+            "--no-tty",
+            "--with-colons",
+            "--with-fingerprint",
+            "--with-subkey-fingerprint",
+            "--list-secret-keys",
+        ])
+        .output()
+        .map_err(|error| format!("Could not read local signing keys: {error}"))?;
+    check_status(&output, "Could not read local signing keys")?;
+    key::usable_fingerprints(&output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PRIMARY: &str = "0123456789012345678901234567890123456789";
-    const SUBKEY: &str = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
-
-    fn primary_line(validity: &str, capabilities: &str, marker: &str) -> String {
-        format!("sec:{validity}:255:22:KEY:0:0::u:::{capabilities}:::{marker}::ed25519::0:")
-    }
-
-    fn subkey_line(validity: &str, capabilities: &str, marker: &str) -> String {
-        format!("ssb:{validity}:255:22:SUB:0:0:::::{capabilities}:::{marker}::ed25519::0:")
-    }
-
-    fn fingerprint_line(fingerprint: &str) -> String {
-        format!("fpr:::::::::{fingerprint}:")
+    #[test]
+    fn signature_confirmation_requires_an_exact_status_record() {
+        for status in [
+            b"[GNUPG:] SIG_CREATED D 22 10 00 1 FPR\n".as_slice(),
+            b"diagnostic\r\n[GNUPG:] SIG_CREATED D 22 10 00 1 FPR\r\n",
+            b"[GNUPG:] SIG_CREATED D 22 10 00 1 FPR",
+        ] {
+            assert!(validate_signature_status(status).is_ok());
+        }
+        for status in [
+            b"".as_slice(),
+            b"diagnostic mentioning [GNUPG:] SIG_CREATED D 22 10 00 1 FPR\n",
+            b"[GNUPG:] SIG_CREATED_EXTRA D 22 10 00 1 FPR\n",
+            b"[GNUPG:] SIG_CREATED\n",
+        ] {
+            assert!(
+                validate_signature_status(status)
+                    .unwrap_err()
+                    .contains("without confirming")
+            );
+        }
     }
 
     #[test]
-    fn accepts_usable_primary_signing_key() {
-        let listing = format!(
-            "{}\n{}\nuid:u::::::::Autopen Test <autopen@example.test>:\n",
-            primary_line("u", "scSC", "+"),
-            fingerprint_line(PRIMARY)
-        );
-        assert!(validate_listing(&listing, PRIMARY).is_ok());
+    fn additional_signature_confirmation_explains_configuration_conflict() {
+        for newline in ["\n", "\r\n"] {
+            let status = format!(
+                "[GNUPG:] SIG_CREATED D 22 10 00 1 FIRST{newline}diagnostic{newline}[GNUPG:] SIG_CREATED D 22 10 00 1 SECOND{newline}"
+            );
+            let error = validate_signature_status(status.as_bytes()).unwrap_err();
+            assert!(error.contains("multiple signatures"));
+            assert!(error.contains("local-user"));
+        }
     }
 
     #[test]
-    fn accepts_certification_primary_with_signing_subkey() {
-        let listing = format!(
-            "{}\n{}\n{}\n{}\n",
-            primary_line("u", "cSC", "+"),
-            fingerprint_line(PRIMARY),
-            subkey_line("u", "s", "+"),
-            fingerprint_line(SUBKEY)
-        );
-        assert!(validate_listing(&listing, PRIMARY).is_ok());
+    fn requires_a_detached_binary_signature_class() {
+        for record in ["D 22 10 01 1 FPR", "S 22 10 00 1 FPR", "D 22 10"] {
+            let status = format!("[GNUPG:] SIG_CREATED {record}\n");
+            assert!(
+                validate_signature_status(status.as_bytes())
+                    .unwrap_err()
+                    .contains("detached binary signature")
+            );
+        }
     }
 
     #[test]
-    fn accepts_offline_primary_with_usable_secret_signing_subkey() {
-        let listing = format!(
-            "{}\n{}\n{}\n{}\n",
-            primary_line("u", "cSC", "#"),
-            fingerprint_line(PRIMARY),
-            subkey_line("u", "s", "+"),
-            fingerprint_line(SUBKEY)
-        );
-        assert!(validate_listing(&listing, PRIMARY).is_ok());
+    fn armor_delimiters_must_bound_the_output() {
+        let armor = "-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----";
+        assert!(has_signature_armor(armor.as_bytes()));
+        assert!(has_signature_armor(format!("{armor}\n").as_bytes()));
+        assert!(has_signature_armor(armor.replace('\n', "\r\n").as_bytes()));
+        assert!(!has_signature_armor(
+            format!("{armor}\ntrailing output").as_bytes()
+        ));
+        assert!(!has_signature_armor(
+            armor
+                .replace("BEGIN PGP SIGNATURE-----", "BEGIN PGP SIGNATURE-----x")
+                .as_bytes()
+        ));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn rejects_stubs_expired_keys_and_keys_without_signing_capability() {
-        let stub = format!(
-            "{}\n{}\n",
-            primary_line("u", "scSC", "#"),
-            fingerprint_line(PRIMARY)
-        );
-        assert!(validate_listing(&stub, PRIMARY).is_err());
-
-        let expired = format!(
-            "{}\n{}\n",
-            primary_line("e", "scSC", "+"),
-            fingerprint_line(PRIMARY)
-        );
-        assert!(validate_listing(&expired, PRIMARY).is_err());
-
-        let encryption = format!(
-            "{}\n{}\n",
-            primary_line("u", "ecEC", "+"),
-            fingerprint_line(PRIMARY)
-        );
-        assert!(validate_listing(&encryption, PRIMARY).is_err());
+    fn device_paths_are_refused_before_access() {
+        for path in [r"\\.\pipe\gpg", r"\\?\Volume{fixture}\gpg.exe"] {
+            assert!(
+                compatible_program_path(PathBuf::from(path))
+                    .unwrap_err()
+                    .contains("device paths")
+            );
+        }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn requires_exact_primary_fingerprint() {
-        let listing = format!(
-            "{}\n{}\n{}\n{}\n",
-            primary_line("u", "cSC", "+"),
-            fingerprint_line(PRIMARY),
-            subkey_line("u", "s", "+"),
-            fingerprint_line(SUBKEY)
+    fn non_unicode_verbatim_paths_are_refused_before_access() {
+        use std::os::windows::ffi::OsStringExt;
+        let mut units: Vec<_> = r"\\?\C:\fixture\".encode_utf16().collect();
+        units.push(0xd800);
+        assert!(
+            compatible_program_path(PathBuf::from(OsString::from_wide(&units)))
+                .unwrap_err()
+                .contains("cannot be represented safely")
         );
-        assert!(validate_listing(&listing, SUBKEY).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
-    fn ignores_unknown_records_but_rejects_missing_fingerprint() {
-        let with_unknown = format!(
-            "tru::1:::::::\n{}\n{}\ngrp:::::::::opaque:\n",
-            primary_line("u", "scSC", "+"),
-            fingerprint_line(PRIMARY)
-        );
-        assert!(validate_listing(&with_unknown, PRIMARY).is_ok());
-        assert!(parse_listing(&primary_line("u", "scSC", "+")).is_err());
+    fn unresolved_bare_program_is_not_rewritten_to_the_current_directory() {
+        let program = PathBuf::from("definitely-not-a-local-gpg-program");
+        assert_eq!(absolute_or_original(program.clone()).unwrap(), program);
     }
 }

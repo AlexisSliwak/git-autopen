@@ -1,0 +1,15 @@
+name: Set up desktop build
+description: Install the locked toolchains and desktop dependencies on a native runner
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: .node-version
+        cache: npm
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      run: rustup toolchain install --no-self-update
+    - name: Install desktop dependencies
+      shell: bash
+      run: npm ci --ignore-scripts --no-audit --no-fund

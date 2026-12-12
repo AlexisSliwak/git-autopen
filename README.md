@@ -19,6 +19,8 @@ Choose the [latest stable release](https://github.com/AlexisSliwak/git-autopen/r
 | macOS | Choose `mac-arm64.dmg` for Apple silicon or `mac-x64.dmg` for Intel. Drag Git Autopen to Applications. |
 | Linux | Choose the `linux-x86_64.AppImage` or `linux-arm64.AppImage` for your CPU. Make it executable, then open it in a desktop session. |
 
+If Linux reports a missing `libfuse.so.2`, install your distribution's FUSE 2 compatibility library (`libfuse2t64` on Ubuntu 24.04) or run the executable with `--appimage-extract-and-run`. The [AppImage troubleshooting guide](https://docs.appimage.org/user-guide/troubleshooting/fuse.html) covers both options.
+
 Each release includes `SHA256SUMS` and [GitHub build provenance](docs/releasing.md#verify-a-download). Windows may warn about an unknown publisher. macOS may block an app without Developer ID signing and notarization. Check the release notes and verify your download before opening it. You can also [run a checkout](#build-and-test).
 
 **Git Autopen Nightly** is an optional prerelease for testing changes from `main`. Look for a dated `-nightly.` tag in [all releases](https://github.com/AlexisSliwak/git-autopen/releases). Nightly installs alongside stable and has separate recent folders and recovery notices. Both use the same repository-local profile and Git refs when you open the same checkout. Try a disposable clone first.

@@ -76,12 +76,13 @@ pub(super) fn update(
     new_tip: &str,
     backup: &str,
     receipt: Option<&Path>,
+    source_backup: Option<&str>,
 ) -> Result<(), String> {
     let (child, output) = start_piped(
         git.command().args([
             "update-ref",
             "-m",
-            "git-autopen: sign matching history",
+            "git-autopen: rewrite reviewed history",
             "--stdin",
         ]),
         "ref transaction",
@@ -92,8 +93,13 @@ pub(super) fn update(
         commit_requested: false,
     };
     transaction.exchange("start\n", "start: ok")?;
+    // A reversal locks the original backup at the reviewed target, together
+    // with HEAD and the fresh backup. The original backup is never consumed.
+    let verify = source_backup
+        .map(|name| format!("verify {name} {new_tip}\n"))
+        .unwrap_or_default();
     transaction.exchange(
-        &format!("create {backup} {old_tip}\nupdate HEAD {new_tip} {old_tip}\nprepare\n"),
+        &format!("{verify}create {backup} {old_tip}\nupdate HEAD {new_tip} {old_tip}\nprepare\n"),
         "prepare: ok",
     )?;
     // The prepared HEAD update holds the symbolic ref and referent locks until
@@ -121,7 +127,9 @@ pub(super) fn update(
         })?;
         write!(record, "{branch}\0{old_tip}\0{new_tip}\0{backup}\0")
             .and_then(|()| record.sync_all())
-            .map_err(|error| format!("Could not save the recovery record. Signing stopped before publication. {error}"))?;
+            .map_err(|error| {
+                format!("Could not save the recovery record. Stopped before publication. {error}")
+            })?;
     }
     // Even a failed write can have sent part or all of the request. Beyond this
     // point, an I/O/protocol error cannot establish that refs remained unchanged.

@@ -1,5 +1,5 @@
 mod cli;
-use autopen_core::{git, gpg, history, profile};
+use autopen_core::{git, history, profile};
 
 use std::env;
 use std::io::{self, Write};
@@ -61,7 +61,7 @@ fn write_setup_summary(profile: &profile::Profile, output: &mut impl Write) -> i
     writeln!(output, "  Identity: {} <{}>", profile.name, profile.email)?;
     writeln!(output, "  Match: {}", profile.match_field.as_str())?;
     writeln!(output, "  OpenPGP fingerprint: {}", profile.fingerprint)?;
-    writeln!(output, "  GnuPG program: {}", profile.gpg_program.display())?;
+    writeln!(output, "  GnuPG program: {}", profile.display_program())?;
     writeln!(output)?;
     writeln!(output, "Preview with `git autopen sign-history`.")?;
     writeln!(output, "Apply with `git autopen sign-history --apply`.")?;
@@ -71,8 +71,7 @@ fn write_setup_summary(profile: &profile::Profile, output: &mut impl Write) -> i
 fn sign_history(apply: bool, output: &mut impl Write) -> Result<(), String> {
     let git = Git::discover()?;
     git.require_repository()?;
-    let mut profile = git.load_profile()?;
-    profile.gpg_program = gpg::compatible_program_path(profile.gpg_program)?;
+    let profile = git.load_profile()?.ready()?;
     let result = history::run(&git, &profile, apply)?;
     result
         .write_to(&profile, output)
@@ -108,7 +107,7 @@ mod tests {
             email: "test@example.test".to_owned(),
             fingerprint: "A".repeat(40),
             match_field: profile::MatchField::Author,
-            gpg_program: "gpg".into(),
+            signer: profile::Signer::OpenPgp("gpg".into()),
         }
     }
 

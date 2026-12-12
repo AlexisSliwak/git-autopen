@@ -170,11 +170,11 @@ jobs:
           if [[ "$CHANNEL" == nightly ]]; then
             source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
             {
-              echo "Test build from [main at ${GITHUB_SHA:0:12}]($source_url). Installs alongside Git Autopen with separate app data."
+              echo "Test build from [main at ${GITHUB_SHA:0:12}]($source_url). Nightly installs alongside Stable. Each app keeps its own recent folders and recovery records."
               echo
-              echo "Use a disposable clone first. Stable and nightly share the Git profile and backup refs of any repository you open."
+              echo "Try a disposable clone first. Both apps share preferences, repository signing profiles and backup refs. Resolve pending rewrites in the app that started them."
               echo
-              echo "Requires Git 2.45+ and GnuPG. See the [installation and verification guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#install)."
+              echo "Install Git 2.45 or newer. To sign commits, use GnuPG or a recent OpenSSH client. See the [installation and verification guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#install)."
             } > "$RUNNER_TEMP/nightly.md"
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --prerelease --latest=false \

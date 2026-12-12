@@ -3,6 +3,8 @@ pub mod gpg;
 pub mod history;
 pub mod process;
 pub mod profile;
+pub mod signing;
+pub mod ssh;
 
 use git::Git;
 use profile::{MatchField, Profile};
@@ -28,7 +30,7 @@ pub fn configure(
         email,
         fingerprint,
         match_field,
-        gpg_program,
+        signer: profile::Signer::OpenPgp(gpg_program),
     };
     git.store_profile(&profile, previous.as_deref())?;
     Ok(profile)

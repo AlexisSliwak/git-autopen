@@ -13,7 +13,16 @@
 
 The schedule skips a commit that already has a published nightly. A draft or a tag alone does not count. Manual dispatch intentionally builds again. Each build gets its own tag. The packaging step sets nightly metadata in memory, leaving the checked-in manifests unchanged.
 
-A repository's `autopen.profile` and backup refs are shared by both apps. Resolve a pending signing record in the channel that created it before working on that repository elsewhere.
+A repository's `autopen.profile` and backup refs are shared by both apps. Resolve a pending history update record in the channel that created it before working on that repository elsewhere.
+
+## Check desktop delivery
+
+Packaged builds share preferences, including the selected update channel, under `Git Autopen Preferences` in the OS application data directory. Recent folders, session files, diagnostics and recovery records stay in each app’s own data directory. Development runs use an isolated preferences file.
+
+1. Open **Settings → Updates**. Confirm the running version and channel match the built package. A fresh installation targets Stable, including when Nightly is the first build opened. Switching the target keeps the running label unchanged.
+2. Check Stable and Nightly separately. [The updater](../desktop/releases.cjs) reads the latest release for Stable and published dated prereleases for Nightly. Keep the [six artifact names](../scripts/release.cjs), upload state, size and GitHub SHA-256 digest in sync. Missing or ambiguous assets must fail closed.
+3. On each build host, verify the correct installer, portable executable, disk image or AppImage is offered. Test cancellation, retry and verification before opening or revealing a file. Check a return from Nightly to Stable even when Stable has a lower version. Review publisher and provenance checks separately.
+4. Run `npm test` and `npm run test:ui` locally to exercise synthetic release responses without publishing, installing or opening an external link.
 
 ## Cut a stable release
 
@@ -34,14 +43,20 @@ git push origin "refs/tags/$tag"
 
 4. Monitor [Release](https://github.com/AlexisSliwak/git-autopen/actions/workflows/release.yml). Verify the commit, latest or prerelease status, six platform assets, `SHA256SUMS` and provenance. If a runner fails before publication, inspect the logs and rerun failed jobs on the same revision for a transient failure. For a code fix, ship a new revision and version. Never move a published tag or overwrite published binaries. Check for a partial draft before retrying a failed upload.
 
-To exercise the full prerelease pipeline on demand from the repository root, run `gh workflow run release.yml --ref main`. This publishes a real prerelease. For local packaging only, use `npm run dist` or set `AUTOPEN_RELEASE_VERSION` to the next patch followed by a valid nightly suffix. For a base of `0.3.0`, an example is `AUTOPEN_RELEASE_VERSION=0.3.1-nightly.20261212.1 npm run dist`.
+To exercise the full prerelease pipeline on demand from the repository root, run `gh workflow run release.yml --ref main`. This publishes a real prerelease. For local packaging only, use `npm run dist` or set `AUTOPEN_RELEASE_VERSION` to the next patch followed by a valid nightly suffix. For a base of `0.4.0`, an example is `AUTOPEN_RELEASE_VERSION=0.4.1-nightly.20261212.1 npm run dist`.
 
 ## Build and publishing safeguards
 
 - [The planner](../scripts/release.cjs) rejects mismatched stable versions and off-branch nightly requests. [The packager](../scripts/package.cjs) checks the channel metadata, app archive and native Rust engine before platform signing.
 - Native runners build Windows x64 NSIS and portable executables, macOS Intel and Apple silicon DMGs, and Linux x64 and ARM64 AppImages. The publish job requires all six expected names, checksums the installers and attests the installers and checksum file before creating the release.
 - Windows publisher signing uses `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`. macOS Developer ID signing uses `CSC_LINK` and `CSC_KEY_PASSWORD`. Notarization also needs `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID`. Configure these only as GitHub Actions secrets. Without publisher credentials, Windows artifacts are unsigned and hosted macOS builds use ad hoc signing. Document the actual status in the release notes.
-- GitHub provenance identifies the producing workflow. OS publisher signatures, Apple notarization and the user's OpenPGP signatures on Git commits serve separate purposes.
+- GitHub provenance identifies the producing workflow. OS publisher signatures, Apple notarization and the user's OpenPGP or SSH signatures on Git commits serve separate purposes.
+
+## History and profile compatibility
+
+Before tagging, run the [full checks](../README.md#build-and-test) with Git 2.45+, GnuPG and OpenSSH available on the host. The Electron tests use disposable keyrings and repositories, a substituted clipboard and native dialog responses. Verify graph navigation, file comparisons, both signing formats, batch verification, selected edits, cancellation, uncertain publication, undo, redo and backup recovery. Check that the packaged archive contains the renderer modules and that the bundled engine matches the native release build for each channel.
+
+Exercise shared configuration across Stable and Nightly. A v1 profile retains committer matching, v2 stores the OpenPGP program, and v3 pins the SSH public key and signing source. Older builds may reject a newer profile. Explain this in release notes, link the [transfer guide](signing.md#register-or-transfer-a-key), and preserve the original checkout and backup refs when switching channels. Confirm that neither channel restores a previous rewrite approval.
 
 ## Verify a download
 
@@ -50,7 +65,7 @@ Download your installer and `SHA256SUMS` from the **same** [GitHub release](http
 ```bash
 set -euo pipefail
 repo=AlexisSliwak/git-autopen
-asset=git-autopen-0.3.0-linux-x86_64.AppImage
+asset=git-autopen-0.4.0-linux-x86_64.AppImage
 gh attestation verify SHA256SUMS --repo "$repo"
 gh attestation verify "$asset" --repo "$repo"
 sha256sum --check --ignore-missing --strict SHA256SUMS

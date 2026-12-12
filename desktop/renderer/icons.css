@@ -9,6 +9,15 @@
 .i-alert-circle {
   --icon: url('assets/icons/alert-circle.svg');
 }
+.i-sliders {
+  --icon: url('assets/icons/sliders.svg');
+}
+.i-download {
+  --icon: url('assets/icons/download.svg');
+}
+.i-keyboard {
+  --icon: url('assets/icons/keyboard.svg');
+}
 .i-archive {
   --icon: url('assets/icons/archive.svg');
 }

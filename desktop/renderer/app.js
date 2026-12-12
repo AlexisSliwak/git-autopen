@@ -5,9 +5,11 @@ const content = document.querySelector('#content')
 const modal = document.querySelector('#modal')
 const pages = {
   workspace: 'Overview',
+  history: 'History',
   profile: 'Signing profile',
   backups: 'Backups',
-  guide: 'Signing guide',
+  guide: 'History guide',
+  settings: 'Settings',
 }
 const model = {
   page: 'workspace',
@@ -17,11 +19,20 @@ const model = {
   result: null,
   backups: null,
   pending: null,
+  reversal: null,
   draft: null,
   keys: null,
   busy: '',
   error: '',
   version: '',
+  preferences: null,
+  update: null,
+  section: 'general',
+  collapsed: false,
+  recording: null,
+  diagnostics: '',
+  logWarning: '',
+  sessionWarning: '',
 }
 let recovery, toastTimer
 
@@ -51,6 +62,75 @@ const empty = (graphic, heading, copy, action = '') =>
 const openButton = () =>
   button('pick', 'Open repository', 'folder-open', 'primary')
 const shortBranch = (ref) => ref?.replace(/^refs\/heads\//, '')
+function formatBackupDate(date) {
+  return model.preferences?.effective.dates === 'utc'
+    ? date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
+    : date.toLocaleString()
+}
+function currentLayout() {
+  return {
+    page: model.page,
+    section: model.section,
+    collapsed: model.collapsed,
+  }
+}
+function readSettings(state) {
+  if (!state) return
+  const { preferences, update, sessionWarning, logWarning, diagnostics } = state
+  Object.assign(model, {
+    preferences,
+    update,
+    sessionWarning,
+    logWarning,
+    diagnostics,
+  })
+  if (!model.repo?.profile && !model.draft?.dirty && model.draft)
+    model.draft.match = preferences.effective.match
+}
+function updateNotice() {
+  const update = model.update
+  const notice = document.querySelector('#updateNotice')
+  const show =
+    update?.announce &&
+    update.available &&
+    model.dismissed !== update.available.version &&
+    !(model.page === 'settings' && model.section === 'updates')
+  document.querySelector('#updateDot').hidden = !show
+  notice.hidden = !show
+  notice.innerHTML = show
+    ? `${icon('download')}<span>${labelChannel(update.channel)} v${escape(update.available.version)} is available.</span><button class="link" data-section="updates">View update</button><button class="icon-button" aria-label="Dismiss update" data-action="dismissUpdate">${icon('x')}</button>`
+    : ''
+}
+function editSettings(method, ...args) {
+  return run('Saving preferences…', async () => {
+    try {
+      const result = await api[method](...args)
+      if (!result) return
+      readSettings(result)
+      if (method === 'reset')
+        toast(
+          'Defaults restored. Your repositories and profiles are unchanged.',
+        )
+      if (method === 'importPreferences') toast('Preferences imported.')
+    } catch (error) {
+      readSettings(await api.settings())
+      throw error
+    }
+  })
+}
+function saveFile(method, label) {
+  return run('Choosing export location…', async () => {
+    if (await api[method]()) toast(label + ' exported.')
+  })
+}
+function openLink(kind) {
+  return run('Opening GitHub in your browser…', () => api.feedback(kind))
+}
+function updateCommand(method) {
+  return run('Updating release status…', async () => {
+    readSettings(await api[method]())
+  })
+}
 function announce(message) {
   document.querySelector('#live').textContent = message
 }
@@ -69,6 +149,9 @@ function adopt(state) {
   model.repo = state.repo
   model.recent = state.recent
   model.pending = state.pending
+  model.reversal = state.reversal
+  if (state.preferences) readSettings(state)
+  if (changed) historyWorkspace.savedProfileChanged()
   if (changed && model.draft?.dirty) model.draft.conflict = true
   else if (changed) resetDraft()
 }
@@ -76,19 +159,44 @@ function resetPlan() {
   model.review = null
   model.result = null
 }
+function markDraftEdited() {
+  model.proof = ''
+  if (!model.draft.dirty) {
+    model.draft.dirty = true
+    historyWorkspace.changedDraft()
+  }
+}
 function resetDraft() {
   const p = model.repo?.profile
   model.draft = {
     name: p?.name || '',
     email: p?.email || '',
     fingerprint: p?.fingerprint || '',
-    match: p?.match || 'author',
-    mode: p ? 'keep' : 'auto',
+    match: p?.match || model.preferences?.effective.match || 'author',
+    mode: p
+      ? p.fingerprint.startsWith('SHA256:')
+        ? 'ssh-keep'
+        : 'keep'
+      : 'auto',
     picked: '',
   }
   model.keys = null
+  model.proof = ''
+  historyWorkspace.changedDraft()
 }
 function sidebar() {
+  document.body.classList.toggle('rail-hidden', model.collapsed)
+  document.body.classList.toggle(
+    'compact',
+    model.preferences?.effective.density === 'compact',
+  )
+  document
+    .querySelector('#toggleRail')
+    .setAttribute('aria-expanded', String(!model.collapsed))
+  const shortcut = document.querySelector('#shortcut')
+  const openKey = model.preferences?.global.shortcuts.pick
+  shortcut.textContent = shortcutLabel(openKey)
+  shortcut.hidden = !openKey
   const recent = document.querySelector('#recent')
   recent.innerHTML = model.recent.length
     ? model.recent
@@ -104,26 +212,23 @@ function sidebar() {
   })
   document.querySelector('#crumb').textContent = pages[model.page]
   const version = document.querySelector('#version')
-  const nightly = model.version.includes('-nightly.')
-  version.title = model.version
-  version.textContent = nightly
-    ? 'Nightly'
-    : model.version
-      ? 'v' + model.version
-      : ''
-  document.title = nightly ? 'Git Autopen Nightly' : 'Git Autopen'
+  const channel = labelChannel(model.update?.running)
+  document.querySelector('#runningChannel').textContent = channel
+  version.textContent = model.version ? 'v' + model.version : ''
+  document.title = 'Git Autopen · ' + channel + ' ' + version.textContent
+  updateNotice()
 }
 function workspaceView() {
   const repo = model.repo
-  const hero = `<section class="hero"><div class="hero-text"><div class="eyebrow">${icon('folder-git-2')}${repo ? 'Current repository' : 'Repository'}</div><h2>${escape(repo?.name || 'Open a Git repository')}</h2><p class="${repo ? 'mono' : ''}">${escape(repo ? repo.dir : 'Choose a local repository to review its commit history and prepare it for signing.')}</p>${!repo ? openButton() : repo.profile ? button('preview', model.review || model.result ? 'Refresh preview' : 'Preview history', 'scan-line', 'primary') : button('profile', 'Set up signing profile', 'key-round', 'primary')}</div><div class="hero-art" aria-hidden="true"><img src="assets/commit-stack.png" alt=""></div></section>`
-  const workflow = `<section class="panel">${panelHead('Signing workflow', 'list-checks')}${row('Signing profile', repo?.profile ? repo.profile.name + ' · ' + repo.profile.email : 'Choose your identity and OpenPGP key.', 'key-round', 'profile')}${row('History preview', 'Review matching commits and affected descendants.', 'git-branch', 'preview')}${row('Backup history', 'Inspect original tips and create recovery branches.', 'archive', 'backups')}</section>`
+  const hero = `<section class="hero"><div class="hero-text"><div class="eyebrow">${icon('folder-git-2')}${repo ? 'Current repository' : 'Repository'}</div><h2>${escape(repo?.name || 'Open a Git repository')}</h2><p class="${repo ? 'mono' : ''}">${escape(repo ? repo.dir : 'Choose a local repository to explore branches, compare files, edit commits and sign history.')}</p><div class="hero-actions">${!repo ? openButton() : button('history', 'Explore history', 'git-branch', 'primary') + (repo.profile ? button('preview', model.review || model.result ? 'Refresh preview' : 'Preview history', 'scan-line') : button('profile', 'Set up signing profile', 'key-round'))}</div></div><div class="hero-art" aria-hidden="true"><img src="assets/commit-stack.png" alt=""></div></section>`
+  const workflow = `<section class="panel">${panelHead(repo ? 'Signing workspace' : 'In this workspace', 'list-checks')}${row('Commit graph', 'Explore branches, compare files and edit selected commits.', 'git-branch', 'history')}${row('Signing profile', repo?.profile ? repo.profile.name + ' · ' + repo.profile.email : 'Find a local OpenPGP or SSH signing key.', 'key-round', 'profile')}${row('History preview', 'Review matching commits and affected descendants.', 'git-branch', 'preview')}${row('Backup history', 'Inspect original tips and create recovery branches.', 'archive', 'backups')}</section>`
   const context = repo
     ? `<section class="panel">${panelHead('Repository details', 'folder-git-2')}<dl class="details pad">${detail('Branch', repo.branch || 'Detached HEAD', true)}${detail('Match identity', repo.profile?.match || 'Unconfigured')}${detail('Signing key', repo.profile?.fingerprint.slice(-16) || 'Unconfigured', true)}</dl></section>`
     : `<section class="panel">${panelHead('Built-in safeguards', 'shield-check')}${guard('Read-only preview', 'Inspect the plan before writing any changes.')}${guard('Signature verification', 'Every new signature is checked locally.')}${guard('Automatic backup', 'The original branch tip is saved on apply.')}</section>`
   return (
     title(
-      'Signing workspace',
-      'Manage OpenPGP signatures for your existing Git history.',
+      'Git history workspace',
+      'Explore the graph, review changes and rewrite commits safely.',
     ) +
     hero +
     (model.result || model.review
@@ -159,7 +264,7 @@ function planView(s) {
   ${detail('Branch', shortBranch(s.branch), true)}
   ${detail(done ? 'Original tip' : 'Reviewed tip', s.tip, true)}
   ${detail('Signing identity', s.name + ' <' + s.email + '> · ' + s.match)}
-  ${detail('Primary fingerprint', s.fingerprint, true)}
+  ${detail(s.fingerprint.startsWith('SHA256:') ? 'SSH fingerprint' : 'Primary fingerprint', s.fingerprint, true)}
   ${detail('Verified and unchanged', String(s.verified - s.resignatures))}
   ${detail('First signatures', String(s.toSign - s.replacements - s.resignatures))}
   ${s.resignatures ? detail('Re-signed after parent changes', String(s.resignatures)) : ''}
@@ -169,7 +274,7 @@ function planView(s) {
 function profileView() {
   const heading = title(
     'Signing profile',
-    'Match historical commits to an identity and a local OpenPGP key.',
+    'Match an identity to a local OpenPGP or SSH key. This profile stays in the repository.',
   )
   if (!model.repo)
     return (
@@ -190,20 +295,6 @@ function profileView() {
           `<option value="${escape(value)}" ${selected === value ? 'selected' : ''}>${escape(label)}</option>`,
       )
       .join('')
-  const keys =
-    model.keys === null
-      ? ''
-      : model.keys.length
-        ? `<label for="localKey">Available signing keys</label><select id="localKey"><option value="">Select a primary fingerprint…</option>${options(
-            model.keys.map((k) => [k, k]),
-            '',
-          )}</select>`
-        : '<p class="hint">No usable secret signing keys were found in this keyring. Generate or import a signing key in GnuPG, then try again.</p>'
-  const programOptions = [
-    ...(model.repo.profile ? [['keep', 'Keep configured executable']] : []),
-    ['auto', 'Discover automatically'],
-    ...(d.picked ? [['pick', 'Use chosen executable']] : []),
-  ]
   return (
     heading +
     (d.conflict
@@ -212,27 +303,31 @@ function profileView() {
     (model.repo.profileError
       ? `<div class="notice">${icon('alert-circle')}<span>The saved profile needs attention. ${escape(model.repo.profileError)}</span></div>`
       : '') +
-    `<form class="panel" id="profileForm">${panelHead(model.repo.name, 'folder-git-2')}<div class="pad form-grid">
+    (d.importedProgram
+      ? `<div class="notice">${icon('shield-check')}<span>Imported draft. Review the identity and key before saving. The original program was ${escape(d.importedProgram)}. Only a trusted local selection can run.</span></div>`
+      : '') +
+    `<form class="panel" id="profileForm">${panelHead(model.repo.name, 'folder-git-2', identityPicker())}<div class="pad form-grid">
     <div><label for="identityName">Identity name</label><input id="identityName" name="name" maxlength="4096" required placeholder="Name on historical commits" value="${escape(d.name)}"></div>
     <div><label for="identityEmail">Email address</label><input id="identityEmail" name="email" maxlength="4096" required placeholder="you@example.com" value="${escape(d.email)}"></div>
-    <div class="wide"><label for="matchField">Match commits by</label><select id="matchField" name="match">${options(
+    <div class="match-rule"><label for="matchField">Match commits by</label><select id="matchField" name="match">${options(
       [
         ['author', 'Author'],
         ['committer', 'Committer'],
         ['either', 'Author or committer'],
       ],
       d.match,
-    )}</select><p class="hint">Both the name and email must match the selected field exactly.</p></div>
-    <div class="wide"><div class="field-head"><label for="fingerprint">Primary key fingerprint</label><button type="button" class="link" data-action="keys">Find local keys</button></div><input class="mono" id="fingerprint" name="fingerprint" required maxlength="256" placeholder="40 or 64 hexadecimal characters" value="${escape(d.fingerprint)}"></div>
-    ${keys ? '<div class="wide">' + keys + '</div>' : ''}
-    <div class="wide"><label for="programMode">GnuPG executable</label><div class="keyline"><select id="programMode" name="mode">${options(programOptions, d.mode)}</select>${button('program', 'Browse…', null)}</div><p class="hint">${escape(d.mode === 'keep' ? model.repo.profile?.program : d.mode === 'pick' ? d.picked : 'Use your global Git settings or a GnuPG installation on PATH.')}</p></div></div>
-    <div class="form-foot"><button class="button primary" type="submit">${icon('check')}Save signing profile</button></div></form>`
+    )}</select></div>
+    <p class="wide hint" id="identityMatches">${identityMatches()}</p>
+    ${signingFields()}</div>
+    <div class="form-foot signing-actions">${button('testSign', 'Test signing', 'shield-check')}<button class="button primary" type="submit">${icon('check')}Save signing profile</button></div></form>
+    <div class="transfer-row">${button('importProfile', 'Import profile…', 'folder-open', 'mini')}${model.repo.profile ? button('exportProfile', 'Export saved profile', 'download', 'mini') : ''}
+    <p>Exports include the identity, fingerprint and match rule. GPG profiles include a program hint. Private keys stay with your signing tool.</p></div>`
   )
 }
 function backupView() {
   const heading = title(
     'Backups',
-    'Inspect original branch tips saved before signing.',
+    'Inspect original branch tips saved before a rewrite.',
   )
   if (!model.repo)
     return (
@@ -240,10 +335,20 @@ function backupView() {
       empty(
         'archive',
         'Choose a repository first',
-        'Backup history is stored in the repository that was signed.',
+        'Each repository has its own backup history.',
         openButton(),
       )
     )
+  const last = model.reversal
+  const canReverse =
+    last &&
+    !model.pending &&
+    !historyWorkspace.hasEditor() &&
+    model.backups?.some((b) => b.ref === last.backup && b.tip === last.tip)
+  const action = last?.redo ? 'Redo rewrite' : 'Undo rewrite'
+  const reversible = canReverse
+    ? `<section class="notice good">${icon('history')}<span><strong>${escape(shortBranch(last.branch))}</strong> · Restore <code>${escape(last.tip.slice(0, 12))}</code> from <code>${escape(last.newTip.slice(0, 12))}</code>\nOnly the last rewrite in this session can be reversed. The current tip will be backed up.</span>${button('reverse', action + '…', 'history', 'mini')}</section>`
+    : ''
   const rows =
     model.backups === null
       ? '<div class="list-empty"><h2>Backup history unavailable</h2><p>Refresh to try reading the backup refs again.</p></div>'
@@ -254,40 +359,71 @@ function backupView() {
               .split('/')
             const nanos = stamp.split('-')[0]
             const date = /^\d{16,20}$/.test(nanos)
-              ? new Date(Number(BigInt(nanos) / 1000000n)).toLocaleString()
+              ? formatBackupDate(new Date(Number(BigInt(nanos) / 1000000n)))
               : ''
-            return `<article class="backup-item"><div class="backup-meta"><h3>${icon('git-branch')} ${escape(segments.join('/') || b.ref)}</h3><p>${escape(date)}</p></div><code>${escape(b.ref)}</code><code>${escape(b.tip)}</code><div class="actions"><button class="button mini" data-action="recover" data-index="${i}">${icon('git-branch')}Create recovery branch</button><button class="button quiet mini" data-action="copy" data-index="${i}">${icon('copy')}Copy ref</button></div></article>`
+            return `<article class="backup-item"><div class="backup-meta"><h3>${icon('git-branch')} ${escape(segments.join('/') || b.ref)}</h3><p>${escape(date)}</p></div><code>${escape(b.ref)}</code><code>${escape(b.tip)}</code><div class="actions"><button class="button mini" data-action="historyAt" data-index="${i}">${icon('history')}Browse</button><button class="button mini" data-action="recover" data-index="${i}">${icon('git-branch')}Create recovery branch</button><button class="button quiet mini" data-action="copy" data-index="${i}">${icon('copy')}Copy ref</button></div></article>`
           })
           .join('')
   return (
     heading +
-    `<section class="panel">${panelHead(model.repo.name, 'archive', button('backups', 'Refresh', 'refresh-cw', 'mini quiet'))}${rows || '<div class="list-empty"><span class="tile">' + icon('archive') + '</span><h2>No backups yet</h2><p>Applying a signing plan saves the original branch tip here.</p></div>'}</section>`
+    reversible +
+    `<section class="panel">${panelHead(model.repo.name, 'archive', button('backups', 'Refresh', 'refresh-cw', 'mini quiet'))}${rows || '<div class="list-empty"><span class="tile">' + icon('archive') + '</span><h2>No backups yet</h2><p>Applying an edit or a signing plan saves the original tip here.</p></div>'}</section>`
   )
 }
 function guideView() {
-  const block = (label, copy) =>
-    `<section class="guide-block"><h3>${label}</h3><p>${copy}</p></section>`
+  const block = (label, copy, open = false) =>
+    `<details class="guide-block" ${open ? 'open' : ''}><summary>${label}${glyph('fold')}</summary><p>${copy}</p></details>`
   return (
     title(
-      'Signing guide',
-      'How Git Autopen changes history and keeps the original tip recoverable.',
+      'History guide',
+      'Browse a repository, change selected commits and recover an original tip.',
     ) +
-    '<div class="panel">' +
+    '<div class="panel guide-list">' +
     block(
       'Before you begin',
-      'Open a trusted local repository. Selecting a subfolder opens its containing worktree. If a folder moves, select it again. Install Git 2.45 or newer and GnuPG with a usable signing key. If set, GIT_AUTOPEN_GIT must be the absolute path to Git. Unset it for automatic discovery.',
+      'Open a trusted local repository with Git 2.45 or newer. Selecting a subfolder opens its containing worktree. Git may use local configuration and hooks. If a folder moves, select it again. Set GIT_AUTOPEN_GIT to the absolute path to Git or leave it unset for automatic discovery. Browsing and unsigned edits need no signing key.',
+      true,
     ) +
     block(
-      'Choose an identity',
-      'Use the exact historical name and email. Select author, committer, or either. Find local keys lists primary fingerprints with available signing material. The private key stays with GnuPG. The repository profile is shared across worktrees and app channels. If another edit conflicts with your draft, reload the saved profile and reapply your edits.',
+      'Follow a branch or file',
+      'Use the source menu to browse branches, tags and backups without switching checkouts. Diamonds are merges. Dashed edges leave the visible graph. Search the loaded rows or select a field and press Enter to search Git. Code changes finds additions or removals of exact, case-sensitive text. With renames follows one path across detected renames. Go to opens refs, stashes, the local HEAD reflog and committed files. Select Files in Details to follow a path or use Blame to trace a line. Changes compares parent trees, including individual merge parents. Back and Forward revisit graph views. Selections return only when the history snapshot still matches.',
+      true,
     ) +
     block(
-      'Review the preview',
-      'Preview scans the current branch. Check the repository path, branch, tip and fingerprint. Matching commits may get a first signature, a replacement for a signature that did not verify with this key, or a new signature because a parent changed. A different key’s signature may still be valid. Decline the plan to preserve it. Commit contents and parent order are preserved.',
+      'Choose commits',
+      'Click a row to inspect it. Toggle the checkboxes or Shift-click for a visible range. Right-click or press Shift+F10 for actions on a single commit or the selected group. Pin for comparison keeps the starting commit while you change branches or search. Select… can match the author, committer or your unsigned commits. With two endpoints, follow a first-parent range or all connecting paths, or choose Compare. Check the count of hidden selections before editing. Use the keyboard icon in History for shortcuts.',
+    ) +
+    block(
+      'Edit messages, people and dates',
+      'Choose Edit commit or Edit selection. Add a trailer, reword a message, replace text or change names, emails and timestamps. Use an explicit UTC offset for a new date. In a batch, changing a field for one commit under Apply to creates an individual override. Review changes checks all affected descendants without writing Git objects or refs. A local filter limits the view, while the engine checks the complete current branch.',
+    ) +
+    block(
+      'Reorganize a series',
+      'Select consecutive unsigned commits without merges or dependent side children. Squash joins the messages. Fix up keeps the oldest message. Reorder independent path changes, split one commit by file, or remove empty commits after the root. Run these operations separately from signing. The final file tree stays identical.',
+    ) +
+    block(
+      'Choose a signing identity',
+      'Signing profile looks for GnuPG and SSH keys automatically. Fill identity from… offers Git settings, history and OpenPGP user IDs. The name and email must both match the chosen author or committer. Check the full fingerprint, then choose Test signing. This signs and verifies a fixed message locally. Save signing profile updates this repository only. Its worktrees and app channels share the profile. Reload a conflicting draft before saving.',
+    ) +
+    block(
+      'Find a missing key',
+      'For OpenPGP, choose the primary fingerprint. A usable signing subkey can sign with an offline primary. Browse for another GnuPG installation and check graphical pinentry if the prompt is missing. For SSH, choose a .pub file that matches an agent key or a local pair. OpenSSH and agent status shows the selected client. If a timed-out key listing leaves keys missing, check the desktop agent connection and unlock the agent. Choose Find local keys to refresh. Private key operations stay with the signing tool.',
+    ) +
+    block(
+      'Verify and register a public key',
+      'An icon means a signature is present. Verify checks it against the saved key. Copy public key copies the public block or SSH line to register with your Git host. GitHub requires SSH signing registration even for an authentication key. For GPG, check the committer email against the key and your verified GitHub addresses. Local verification does not guarantee a host badge.',
+    ) +
+    block(
+      'Move a signing profile',
+      'Export saved profile writes the identity, fingerprint and matching rule to JSON. Treat the file as private. A GPG export includes a program hint. An SSH export omits paths and key bytes. Import profile opens a draft. Choose a trusted local signer, test it and review the settings before saving. Existing v1 and v2 OpenPGP profiles are supported. Older app builds may not read v3 SSH profiles.',
+    ) +
+    block(
+      'Review signatures',
+      'Verify checks a signature against the saved key. Use Select… to verify visible or selected signatures. Verified shows matches and Needs review shows checked signatures that did not verify with this key. Use Sign on a commit or choose a signature action in the editor. Preview history signing covers the entire current branch. Inspect the fingerprint, replacements and renewals. A signature from a different key may still be valid. Leave the plan unapplied to preserve it. Removing a signature requires a matching identity and verification with the saved key.',
     ) +
     block(
       'Apply the reviewed plan',
-      'Adding a signature changes commit IDs. Coordinate before rewriting a shared branch. Keep the app open while it works and check for a graphical GnuPG prompt. Git Autopen verifies new signatures and creates the backup in the same transaction that moves the branch. Publishing is a separate action.',
+      'Editing a commit changes its ID and affected descendant IDs. Coordinate before rewriting a shared branch. Keep the app open and check for a signing prompt. Git Autopen uses the reviewed signing profile and verifies new signatures. If the saved profile changes, review a fresh preview. The backup and branch update happen in one transaction. Pushing is a separate action.',
     ) +
     block(
       'When a preview is blocked',
@@ -295,7 +431,23 @@ function guideView() {
     ) +
     block(
       'Recover an original tip',
-      'Open Backups and create a recovery branch to inspect the original history. If backup history is unavailable, use Refresh to retry. After an interruption, reopen the same folder in the same app channel and choose Inspect outcome. Compare the current branch and backup with both expected tips. Keep the local record until you have checked the result. Dismissing it leaves Git history untouched.',
+      'Backups offers Undo rewrite and Redo rewrite for the most recent confirmed rewrite in the open repository. Both require an unchanged branch tip and file tree, verify the source backup, and save another backup. Reopening the repository clears that option. Create a recovery branch to inspect older history. If backup history is unavailable, use Refresh to retry. After an interruption, reopen the same folder in the same app channel and choose Inspect outcome. Compare the current branch and backup with both expected tips. Keep the local record until you have checked the result. Dismissing it leaves Git history untouched.',
+    ) +
+    block(
+      'Resume a workspace',
+      'Settings → General controls whether to reopen the last trusted worktree and view. Reopening checks the folder and Git directories. Each channel remembers its own window, sidebar and up to eight recent folders. Clearing the list prevents automatic reopening. Always run a fresh preview before signing.',
+    ) +
+    block(
+      'Customize the app',
+      'Set spacing, backup dates and defaults for new profiles globally or for this worktree. Choose Use global to remove an override. Edit keyboard shortcuts in Settings → Shortcuts. Both channels share preferences. If another window changed them, reopen Settings before retrying. Export or import them in General. Restore defaults keeps recent folders, signing profiles, Git history and recovery records.',
+    ) +
+    block(
+      'Get updates',
+      'Settings → Updates shows the running build and the selected channel. Stable is the default. Choose Stable or Nightly, check for updates, then download and verify the selected release. Open the installer or disk image after confirmation. For an AppImage or portable app, show the file in its folder, quit and launch the new file. A switch takes effect when you open the new build. Optional automatic checks contact GitHub at startup and every six hours. In-app notices have a separate switch. Manual checks always work independently of those switches.',
+    ) +
+    block(
+      'Get help',
+      'Use Settings → Support to report a bug or suggest an improvement on GitHub. The local diagnostic log contains only times, actions and outcomes for the last 80 events. Review the log before sharing. Nothing is attached automatically.',
     ) +
     '</div>' +
     (model.recent.length
@@ -309,38 +461,54 @@ function recoveryNotice() {
   const r = model.pending
   if (!r) return ''
   const message = r.incomplete
-    ? 'The previous signing record is incomplete. Check the branch and Backups before retrying.'
-    : `Signing was interrupted. Check both refs before retrying.\n${r.branch}\nOriginal tip  ${r.tip}\nPlanned tip  ${r.newTip}\n${r.backup}`
+    ? 'The previous rewrite record is incomplete. Check the branch and Backups before retrying.'
+    : `A history update was interrupted. Check both refs before retrying.\n${r.branch}\nOriginal tip  ${r.tip}\nPlanned tip  ${r.newTip}\n${r.backup}`
   return `<section class="notice recovery-notice">${icon('alert-circle')}<span>${escape(message)}</span>${button('acknowledge', 'Inspect outcome', 'scan-line', 'mini')}</section>`
 }
 function render() {
   sidebar()
+  content.classList.toggle(
+    'show-history',
+    model.page === 'history' && !!model.repo,
+  )
   const views = {
     workspace: workspaceView,
+    history: historyWorkspace.render,
     profile: profileView,
     backups: backupView,
     guide: guideView,
+    settings: settingsView,
   }
   const progress = document.querySelector('.busy-line')
   progress.hidden = !model.busy
   progress.querySelector('span').textContent = model.busy
-  content.innerHTML = `<div class="page">${model.error ? '<div class="notice" role="alert" tabindex="-1">' + icon('alert-circle') + '<span>' + escape(model.error) + '</span></div>' : ''}${recoveryNotice()}${views[model.page]()}</div>`
-  document.querySelectorAll('button, input, select').forEach((el) => {
-    el.disabled = !!model.busy
+  const issue =
+    model.error || model.sessionWarning || model.preferences?.warning
+  content.innerHTML = `<div class="page">${issue ? '<div class="notice" role="alert" tabindex="-1">' + icon('alert-circle') + '<span>' + escape(issue) + '</span></div>' : ''}${recoveryNotice()}${views[model.page]()}</div>`
+  if (model.page === 'history') historyWorkspace.mount()
+  document.querySelectorAll('button, input, select,textarea').forEach((el) => {
+    el.disabled = !!model.busy || el.hasAttribute('data-block')
   })
   content.setAttribute('aria-busy', String(!!model.busy))
 }
 async function run(label, work, { signing = false, focusPlan = false } = {}) {
   if (model.busy) return
+  clearTimeout(toastTimer)
+  document.querySelector('#toast').hidden = true
   const previousPage = model.page
+  const previousLayout = currentLayout()
   const previousFolder = model.repo?.dir
-  const action = document.activeElement?.dataset.action
+  const focus = document.activeElement?.dataset
+  const action = focus?.action
+  model.recording = null
   model.signing = signing
   model.busy = label
   model.error = ''
   render()
   try {
     await work()
+    if (JSON.stringify(previousLayout) !== JSON.stringify(currentLayout()))
+      model.sessionWarning = await api.layout(currentLayout())
   } catch (error) {
     if (modal.open)
       modal.querySelector('.modal-error').textContent = error.message
@@ -361,7 +529,20 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
     )
       target = content.querySelector('h1')
     if (!target && action)
-      target = content.querySelector('[data-action="' + action + '"]')
+      target =
+        content.querySelector('[data-action="' + action + '"]') ||
+        document.querySelector('#updateStatus button')
+    if (!target && focus) {
+      for (const key of ['section', 'channel', 'switch', 'binding', 'option']) {
+        if (focus[key]) {
+          const scope = focus.scope ? '[data-scope="' + focus.scope + '"]' : ''
+          target = content.querySelector(
+            '[data-' + key + '="' + focus[key] + '"]' + scope,
+          )
+          break
+        }
+      }
+    }
     if (target && !modal.open) {
       target.focus({ preventScroll: true })
       target.scrollIntoView({ block: 'nearest' })
@@ -371,6 +552,17 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
 async function page(name) {
   model.page = name
   content.scrollTop = 0
+  if (name === 'settings') readSettings(await api.settings())
+  if (name === 'history') await historyWorkspace.open()
+  if (
+    name === 'profile' &&
+    model.repo &&
+    !model.keys &&
+    !model.draft?.importedProgram
+  ) {
+    if (!model.draft) resetDraft()
+    await discoverKeys({ automatic: true })
+  }
   if (name === 'backups' && model.repo) {
     model.backups = null
     model.backups = await api.backups()
@@ -378,27 +570,100 @@ async function page(name) {
   announce(pages[name])
 }
 async function selectRepository(method, arg) {
+  if (model.draft?.dirty && !(await api.discardDraft())) return
+  if (!(await historyWorkspace.discard())) return
   const state = await api[method](...(arg === undefined ? [] : [arg]))
   if (!state) return
+  historyWorkspace.reset()
   adopt(state)
   resetPlan()
   resetDraft()
   model.backups = null
-  await page(model.page === 'guide' ? 'workspace' : model.page)
-  toast('Opened ' + state.repo.name)
+  await page(
+    ['profile', 'backups'].includes(model.page) ? model.page : 'history',
+  )
+  announce('Opened ' + state.repo.name)
 }
 const actions = {
+  workspace: () => run('Opening overview…', () => page('workspace')),
+  history: () => run('Reading local history…', () => page('history')),
+  historyAt: (index) =>
+    run('Opening original history…', async () => {
+      if (!(await historyWorkspace.discard())) return
+      await historyWorkspace.showAt(model.backups[index].tip)
+      await page('history')
+    }),
+  settings: () => run('Opening settings…', () => page('settings')),
+  guide: () => run('Opening history guide…', () => page('guide')),
+  toggleRail: () =>
+    run('Saving layout…', () => {
+      model.collapsed = !model.collapsed
+    }),
+  check: () => updateCommand('check'),
+  download: () => updateCommand('download'),
+  cancelUpdate: () => updateCommand('cancelUpdate'),
+  install: () => run('Verifying the installer…', () => api.install(false)),
+  reveal: () => run('Verifying the download…', () => api.install(true)),
+  dismissUpdate: () => {
+    model.dismissed = model.update.available.version
+    updateNotice()
+  },
+  bug: () => openLink('bug'),
+  idea: () => openLink('idea'),
+  releases: () => openLink('releases'),
+  refreshLog: () =>
+    run('Reading diagnostics…', async () => readSettings(await api.settings())),
+  copyLog: () =>
+    run('Copying diagnostics…', async () => {
+      await api.copy(model.diagnostics)
+      toast('Diagnostics copied.')
+    }),
+  reset: () => editSettings('reset'),
+  exportPreferences: () => saveFile('exportPreferences', 'Preferences'),
+  importPreferences: () => editSettings('importPreferences'),
+  exportProfile: () => saveFile('exportProfile', 'Signing profile'),
+  importProfile: () =>
+    run('Reading signing profile…', async () => {
+      if (model.draft?.dirty && !(await api.discardDraft())) return
+      const draft = await api.importProfile()
+      if (!draft) return
+      resetPlan()
+      historyWorkspace.clearReview()
+      model.keys = null
+      model.draft = { ...draft, picked: '' }
+      markDraftEdited()
+      if (draft.mode === 'ssh-select') await discoverKeys({ automatic: true })
+      toast('Profile loaded for review. Save to apply it.')
+    }),
   pick: () => run('Choosing a repository…', () => selectRepository('pick')),
   recent: (index) =>
     run('Opening repository…', () =>
       selectRepository('recent', model.recent[index].dir),
     ),
   profile: () => run('Opening profile…', () => page('profile')),
-  reloadDraft: () => {
-    resetDraft()
-    render()
-  },
+  reloadDraft: () =>
+    run('Reloading profile…', async () => {
+      if (model.draft?.dirty && !(await api.discardDraft())) return
+      resetDraft()
+      await discoverKeys({ automatic: true })
+    }),
   backups: () => run('Reading backups…', () => page('backups')),
+  reverse: () =>
+    run('Checking the current tip and its backup…', async () => {
+      try {
+        const state = await api.reverse()
+        if (!state) return
+        adopt(state)
+        historyWorkspace.reset()
+        resetPlan()
+        await page('backups')
+        toast('History restored. The previous tip is backed up.')
+      } catch (error) {
+        resetPlan()
+        adopt(await api.state())
+        throw error
+      }
+    }),
   preview: () =>
     run(
       'Inspecting commit history…',
@@ -412,6 +677,7 @@ const actions = {
           return
         }
         resetPlan()
+        historyWorkspace.clearReview()
         const result = await api.preview()
         adopt(result)
         model.review = result.summary
@@ -424,11 +690,14 @@ const actions = {
     ),
   apply: () =>
     run(
-      'Reviewing and signing history. Check for a GnuPG prompt…',
+      'Reviewing and signing history. Check for a GnuPG or SSH prompt…',
       async () => {
         try {
+          if (!(await historyWorkspace.discard())) return
           const result = await api.apply()
           if (result) {
+            adopt(await api.state())
+            historyWorkspace.reset()
             model.review = null
             model.result = result
             toast('History signed and backup created.')
@@ -450,23 +719,51 @@ const actions = {
         toast('Record dismissed. History unchanged.')
       }
     }),
-  keys: () =>
-    run('Reading local signing keys…', async () => {
-      model.keys = await api.keys(model.draft.mode)
+  keys: () => run('Reading local signing keys…', () => discoverKeys()),
+  publicKey: () =>
+    run('Choosing an SSH public key…', () => discoverKeys({ picked: true })),
+  useDiscovered: () => {
+    useSigningKey(currentKey())
+    render()
+  },
+  copyPublicKey: () =>
+    run('Reading the public key…', async () => {
+      await api.copyPublicKey(model.draft)
+      toast(
+        'Public key copied. Register it as a signing key with your Git host.',
+      )
+    }),
+  keyIdentity: () => {
+    const identity = signingKeys.uid(currentKey(), model.draft.email)
+    if (identity) {
+      Object.assign(model.draft, identity)
+      markDraftEdited()
+      render()
+    }
+  },
+  testSign: () =>
+    run('Testing your key. Check for a GnuPG or SSH prompt…', async () => {
+      model.proof = ''
+      await api.testSign(model.draft)
+      model.proof = JSON.stringify(model.draft)
+      announce('Test signature verified. No repository changes.')
     }),
   program: () =>
     run('Choosing GnuPG…', async () => {
       const program = await api.program()
       if (program) {
-        model.draft.dirty = true
+        markDraftEdited()
         model.draft.mode = 'pick'
         model.draft.picked = program
         model.keys = null
+        await discoverKeys()
       }
     }),
   clearRecent: () =>
     run('Clearing recent repositories…', async () => {
-      adopt(await api.clearRecent())
+      const result = await api.clearRecent()
+      if (!result) return
+      adopt(result)
       toast('Recent list cleared.')
     }),
   copy: (index) =>
@@ -486,8 +783,43 @@ const actions = {
   cancel: () => modal.close(),
 }
 document.addEventListener('click', (event) => {
+  if (model.busy) return
+  if (model.page === 'history' && historyWorkspace.click(event)) return
   const el = event.target.closest('button')
   if (!el || model.busy) return
+  if (el.dataset.keytype) return selectKeyType(el.dataset.keytype)
+  const { section, channel, binding } = el.dataset
+  if (binding) {
+    model.recording = model.recording === binding ? null : binding
+    model.error = ''
+    render()
+    content.querySelector('[data-binding="' + binding + '"]').focus()
+    if (model.recording)
+      announce(
+        'Press a shortcut for ' +
+          commandNames[binding] +
+          ', or Escape to cancel.',
+      )
+    return
+  }
+  if (section) {
+    run('Opening settings…', async () => {
+      model.section = section
+      await page('settings')
+      if (section === 'updates' && model.update.available)
+        model.dismissed = model.update.available.version
+    })
+    return
+  }
+  if (channel) {
+    editSettings('preferences', 'global', 'channel', channel)
+    return
+  }
+  if (el.dataset.switch) {
+    const key = el.dataset.switch
+    editSettings('preferences', 'global', key, !model.preferences.global[key])
+    return
+  }
   if (el.dataset.page) {
     run('Opening ' + pages[el.dataset.page] + '…', () => page(el.dataset.page))
     return
@@ -495,16 +827,36 @@ document.addEventListener('click', (event) => {
   if (el.dataset.action) actions[el.dataset.action]?.(Number(el.dataset.index))
 })
 document.addEventListener('input', (event) => {
+  if (model.page === 'history') historyWorkspace.input(event.target)
   if (event.target.form?.id === 'profileForm' && event.target.name) {
     model.draft[event.target.name] = event.target.value
-    model.draft.dirty = true
+    markDraftEdited()
+    const keyInfo = content.querySelector('#keyInfo')
+    if (keyInfo) keyInfo.innerHTML = keyInformation()
+    const count = content.querySelector('#identityMatches')
+    if (count) count.innerHTML = identityMatches()
   }
 })
 document.addEventListener('change', (event) => {
+  if (model.page === 'history') historyWorkspace.change(event.target)
+  if (event.target.id === 'identityPicker' && event.target.value !== '')
+    return chooseIdentity(Number(event.target.value))
+  if (event.target.id === 'matchField') {
+    render()
+    document.querySelector('#matchField')?.focus()
+    return
+  }
+  const { scope, option } = event.target.dataset
+  if (option) {
+    editSettings('preferences', scope, option, event.target.value || null)
+    return
+  }
   if (event.target.id === 'localKey' && event.target.value) {
-    model.draft.dirty = true
-    model.draft.fingerprint = event.target.value
-    document.querySelector('#fingerprint').value = event.target.value
+    useSigningKey(
+      model.keys.keys.find((key) => key.fingerprint === event.target.value),
+    )
+    render()
+    document.querySelector('#localKey').focus()
   }
   if (event.target.id === 'programMode') {
     model.keys = null
@@ -514,14 +866,17 @@ document.addEventListener('change', (event) => {
 })
 document.addEventListener('submit', (event) => {
   event.preventDefault()
+  if (model.page === 'history') historyWorkspace.submit(event.target)
   if (event.target.id === 'profileForm')
     run('Validating the key and saving the profile…', async () => {
       if (model.draft.conflict)
         throw new Error('Reload the changed profile before saving.')
       resetPlan()
-      adopt(await api.save(model.draft))
+      const saved = await api.save(model.draft)
+      if (!saved) return
+      adopt(saved)
       resetDraft()
-      await page('workspace')
+      await page(historyWorkspace.hasEditor() ? 'history' : 'workspace')
       toast('Signing profile saved.')
     })
   if (event.target.id === 'recoveryForm') {
@@ -534,19 +889,106 @@ document.addEventListener('submit', (event) => {
   }
 })
 const mac = /Mac/.test(navigator.platform)
-document.querySelector('#shortcut').textContent = mac ? '⌘ O' : 'Ctrl O'
-document.addEventListener('keydown', (event) => {
+api.onUpdate((update) => {
+  model.update = update
+  if (model.busy) return
+  updateNotice()
+  const status = document.querySelector('#updateStatus')
+  if (status) {
+    const focused =
+      status.contains(document.activeElement) &&
+      document.activeElement.dataset.action
+    if (update.phase === 'downloading' && status.querySelector('progress')) {
+      status.querySelector('progress').value = update.percent
+      status.querySelector('h3').textContent =
+        'Downloading ' + update.available.name + ' · ' + update.percent + '%'
+    } else {
+      status.innerHTML = updateStatus()
+      if (focused)
+        (
+          status.querySelector('[data-action="' + focused + '"]') ||
+          status.querySelector('button')
+        )?.focus({ preventScroll: true })
+    }
+  }
+})
+document.addEventListener('focusout', (event) => {
   if (
-    event.key.toLowerCase() === 'o' &&
-    (mac ? event.metaKey : event.ctrlKey) &&
-    !modal.open
+    !model.recording ||
+    event.target.dataset?.binding !== model.recording ||
+    event.target.getAttribute('aria-pressed') !== 'true'
+  )
+    return
+  const binding = model.recording
+  model.recording = null
+  event.target.setAttribute('aria-pressed', 'false')
+  event.target.querySelector('kbd').textContent = shortcutLabel(
+    model.preferences.global.shortcuts[binding],
+  )
+})
+document.addEventListener('keydown', (event) => {
+  if (historyFinder.isOpen()) return
+  if (
+    !model.busy &&
+    model.page === 'history' &&
+    !modal.open &&
+    historyWorkspace.key(event)
   ) {
     event.preventDefault()
-    actions.pick()
+    return
   }
+  if (
+    modal.open ||
+    model.busy ||
+    event.repeat ||
+    event.isComposing ||
+    !model.preferences
+  )
+    return
+  const recording = model.recording
+  if (recording && event.key === 'Escape') {
+    event.preventDefault()
+    model.recording = null
+    render()
+    content.querySelector('[data-binding="' + recording + '"]').focus()
+    return
+  }
+  if (recording && ['Backspace', 'Delete'].includes(event.key)) {
+    event.preventDefault()
+    editSettings('preferences', 'shortcut', recording, '')
+    return
+  }
+  if (
+    event.altKey ||
+    !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+  )
+    return
+  const key =
+    event.code === 'Comma'
+      ? ','
+      : event.code.startsWith('Digit')
+        ? event.code.slice(5)
+        : event.key.toUpperCase()
+  if (!/^[A-Z0-9,]$/.test(key)) return
+  const combination = (event.shiftKey ? 'Shift+' : '') + key
+  const action = Object.keys(commandNames).find(
+    (name) => model.preferences.global.shortcuts[name] === combination,
+  )
+  if (!action && !recording) return
+  event.preventDefault()
+  if (recording) editSettings('preferences', 'shortcut', recording, combination)
+  else actions[action]()
 })
 run('Loading workspace…', async () => {
   const state = await api.state()
   adopt(state)
   model.version = state.version
+  Object.assign(model, state.layout)
+  if (model.page === 'history') await historyWorkspace.open()
+  if (model.page === 'profile' && model.repo) {
+    if (!model.draft) resetDraft()
+    await discoverKeys({ automatic: true })
+  }
+  if (model.page === 'backups' && model.repo)
+    model.backups = await api.backups()
 })

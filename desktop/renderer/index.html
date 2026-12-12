@@ -10,6 +10,16 @@
     <title>Git Autopen</title>
     <link rel="stylesheet" href="icons.css" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="settings.css" />
+    <link rel="stylesheet" href="history.css" />
+    <script src="settings.js" defer></script>
+    <script src="signing.js" defer></script>
+    <script src="graph.js" defer></script>
+    <script src="diff.js" defer></script>
+    <script src="editor.js" defer></script>
+    <script src="finder.js" defer></script>
+    <script src="commit-menu.js" defer></script>
+    <script src="history.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -24,6 +34,9 @@
         <nav aria-label="Workspace">
           <button data-page="workspace">
             <i class="icon i-panels-top-left"></i>Overview
+          </button>
+          <button data-page="history">
+            <i class="icon i-git-branch"></i>History
           </button>
           <button data-page="profile">
             <i class="icon i-key-round"></i>Signing profile
@@ -48,25 +61,43 @@
       <div class="rail-bottom">
         <nav aria-label="Help">
           <button data-page="guide">
-            <i class="icon i-book-open"></i>Signing guide
+            <i class="icon i-book-open"></i>History guide
+          </button>
+          <button data-page="settings">
+            <i class="icon i-sliders"></i>Settings<span
+              id="updateDot"
+              class="dot"
+              hidden
+              aria-label="Update available"
+            ></span>
           </button>
         </nav>
         <div class="local-status">
-          <span class="dot"></span>Local workspace <span id="version"></span>
+          <span class="dot"></span><span id="runningChannel">Stable</span
+          ><span id="version"></span>
         </div>
       </div>
     </aside>
     <div id="shell">
       <header class="topbar">
         <div class="crumb">
-          <i class="icon i-panel-left"></i><span>Workspace</span><b>/</b
-          ><strong id="crumb">Overview</strong>
+          <button
+            class="icon-button"
+            id="toggleRail"
+            data-action="toggleRail"
+            aria-label="Toggle sidebar"
+            aria-controls="rail"
+            aria-expanded="true"
+          >
+            <i class="icon i-panel-left"></i></button
+          ><span>Workspace</span><b>/</b><strong id="crumb">Overview</strong>
         </div>
         <button class="header-open" data-action="pick" title="Open repository">
           <i class="icon i-folder-open"></i>Open repository
           <kbd id="shortcut">Ctrl O</kbd>
         </button>
       </header>
+      <div id="updateNotice" role="status" hidden></div>
       <div class="busy-line" role="status" hidden>
         <i class="icon i-loader-circle" aria-hidden="true"></i><span></span>
       </div>
@@ -74,6 +105,7 @@
     </div>
     <div id="live" class="sr-only" role="status" aria-live="polite"></div>
     <div id="toast" role="status" hidden></div>
+    <dialog id="finder" aria-label="Navigate history"></dialog>
     <dialog id="modal">
       <form id="recoveryForm">
         <div class="modal-head">

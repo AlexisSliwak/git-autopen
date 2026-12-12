@@ -1,0 +1,205 @@
+'use strict'
+
+const sections = {
+  general: 'General',
+  updates: 'Updates',
+  shortcuts: 'Shortcuts',
+  support: 'Support',
+}
+const commandNames = {
+  pick: 'Open repository',
+  workspace: 'Show overview',
+  history: 'Browse history',
+  profile: 'Edit signing profile',
+  backups: 'View backups',
+  preview: 'Preview history',
+  settings: 'Open settings',
+  guide: 'Open history guide',
+  toggleRail: 'Toggle sidebar',
+}
+const optionNames = {
+  match: [
+    'New profile default',
+    { author: 'Author', committer: 'Committer', either: 'Author or committer' },
+  ],
+  density: [
+    'Interface density',
+    { comfortable: 'Comfortable', compact: 'Compact' },
+  ],
+  dates: ['History and backup dates', { local: 'Local time', utc: 'UTC' }],
+}
+const labelChannel = (value) => (value === 'nightly' ? 'Nightly' : 'Stable')
+const shortcutLabel = (value) =>
+  value
+    ? (mac ? '⌘ ' : 'Ctrl ') + value.replace('Shift+', mac ? '⇧ ' : 'Shift ')
+    : 'Unassigned'
+
+function settingRow(label, hint, control) {
+  return `<div class="setting-row"><div><h3>${escape(label)}</h3>${hint ? '<p>' + escape(hint) + '</p>' : ''}</div>${control}</div>`
+}
+function switchRow(key, label, hint) {
+  const on = model.preferences.global[key]
+  return settingRow(
+    label,
+    hint,
+    `<button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${escape(label)}" data-switch="${key}"><span></span></button>`,
+  )
+}
+function selectRow(key, hint, local = false) {
+  const { global, overrides } = model.preferences
+  const [label, options] = optionNames[key]
+  const value = local ? overrides[key] : global[key]
+  const inherit = local
+    ? `<option value="">Use global · ${options[global[key]]}</option>`
+    : ''
+  return settingRow(
+    label,
+    hint,
+    `<select aria-label="${local ? 'Project' : 'Global'} ${label.toLowerCase()}" data-option="${key}" data-scope="${local ? 'project' : 'global'}">${inherit}${Object.entries(
+      options,
+    )
+      .map(
+        ([id, name]) =>
+          `<option value="${id}" ${value === id ? 'selected' : ''}>${name}</option>`,
+      )
+      .join('')}</select>`,
+  )
+}
+function generalSettings() {
+  const project = model.repo
+    ? `<div class="project-name">${escape(model.repo.name)}</div>
+      ${selectRow('density', '', true)}${selectRow('dates', '', true)}${selectRow('match', '', true)}
+      <p class="settings-note">These choices apply only to this worktree. They never change a saved profile.</p>`
+    : `<div class="list-empty"><span class="tile">${icon('folder-git-2')}</span><h3>No repository open</h3><p>Open a workspace to override its display and signing defaults.</p>${button('pick', 'Open repository', 'folder-open', 'mini')}</div>`
+  return `<div class="preference-grid">
+    <section class="panel">${panelHead('Workspace', 'panels-top-left')}
+      ${switchRow('restore', 'Reopen last workspace', 'Resume the last trusted repository and view. Signing always needs a new preview.')}
+      ${selectRow('density', 'Adjust spacing in the workspace.')}
+      ${selectRow('dates', 'Time zone for backup history.')}
+      ${selectRow('match', 'Used for new signing profiles only.')}
+    </section>
+    <section class="panel project-options">${panelHead('Project overrides', 'folder-git-2')}${project}</section>
+  </div><section class="panel section">${panelHead('Manage preferences', 'sliders')}
+    <div class="settings-foot"><p>Both channels use these preferences. Exports include shortcuts and worktree overrides. Signing profiles are separate.</p>
+    <div class="actions">${button('exportPreferences', 'Export', 'download', 'mini')}${button('importPreferences', 'Import…', null, 'mini')}${button('reset', 'Restore defaults', null, 'quiet mini')}</div></div>
+  </section>`
+}
+
+function updateStatus() {
+  const { phase, checked, available, error, percent, channel } = model.update
+  const name = labelChannel(channel)
+  const check = button('check', 'Check for updates', 'refresh-cw', 'mini')
+  let message = 'Check GitHub for the newest ' + name + ' release.'
+  let actions = check
+  let detail = ''
+  if (phase === 'checking' || phase === 'downloading') {
+    message =
+      phase === 'checking'
+        ? 'Checking ' + name + ' releases…'
+        : 'Downloading ' + available.name + ' · ' + percent + '%'
+    actions = button('cancelUpdate', 'Cancel', null, 'mini')
+    if (phase === 'downloading')
+      detail = `<progress value="${percent}" max="100" aria-label="Download progress"></progress>`
+  } else if (phase === 'current') {
+    message = 'You’re up to date on ' + name + '.'
+    detail = `<p>Checked ${escape(new Date(checked).toLocaleString())}</p>`
+  } else if (phase === 'failed') {
+    message = 'Couldn’t check for updates'
+    actions = button('check', 'Try again', 'refresh-cw', 'mini')
+  } else if (available) {
+    message =
+      name +
+      ' v' +
+      available.version +
+      (phase === 'ready' ? ' is verified' : ' is available')
+    if (phase === 'ready') {
+      const portable = ['portable', 'AppImage'].includes(available.kind)
+      detail = `<p>${portable ? 'Show the verified file in Downloads. Quit this app and open the new ' + (available.kind === 'portable' ? 'portable executable' : 'AppImage') + '. Keep the old copy until the new one starts.' : available.kind === 'disk image' ? 'Open the disk image and drag Git Autopen into Applications.' : 'Open the installer and follow the Windows prompts.'}</p>
+      <details><summary>Verified SHA-256</summary><code>${escape(available.sha256)}</code></details>`
+      actions =
+        (portable
+          ? ''
+          : button(
+              'install',
+              'Open ' + available.kind,
+              'check',
+              'primary mini',
+            )) +
+        button('reveal', 'Show in folder', 'folder-open', 'mini') +
+        check
+    } else {
+      detail = `<p>${escape(available.name)} · ${(available.size / 1048576).toFixed(1)} MB</p>`
+      actions =
+        button(
+          'download',
+          error ? 'Retry download' : 'Download and verify',
+          'download',
+          'primary mini',
+        ) + check
+    }
+  }
+  return `<div class="setting-row release-state"><div role="status"><h3>${escape(message)}</h3>${detail}${error ? '<p class="issue" role="alert">' + escape(error) + '</p>' : ''}</div><div class="actions">${actions}</div></div>`
+}
+function updateSettings() {
+  const { running, version, channel } = model.update
+  const selected = labelChannel(channel)
+  const channelButton = (id) =>
+    `<button data-channel="${id}" aria-pressed="${channel === id}">${labelChannel(id)}</button>`
+  return `<section class="panel release-panel">
+    <div class="release-head"><img src="icon.png" width="48" height="48" alt=""><div><h2>Git Autopen <span class="channel-chip">${labelChannel(running)}</span></h2><p>Running v${escape(version)}</p></div>
+    ${button('releases', 'All releases', 'chevron-right', 'quiet mini')}</div>
+    <div class="setting-row"><div><h3>Release channel</h3><p>Stable is recommended. Nightly offers early builds for testing.</p></div><div class="channel-picker" role="group" aria-label="Release channel">${channelButton('stable')}${channelButton('nightly')}</div></div>
+    ${running === channel ? '' : `<div class="switch-pending">${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}. Download and open ${selected} to finish switching.</span></div>`}
+    <div id="updateStatus">${updateStatus()}</div>
+  </section>
+  <section class="panel section">${panelHead('Update preferences', 'refresh-cw')}
+    ${switchRow('autoCheck', 'Check automatically', 'Contact GitHub at startup and every six hours while open. Downloads always wait for you.')}
+    ${switchRow('notify', 'Update notifications', 'Show an in-app notice when an automatic check finds a release. Manual results are always visible here.')}
+  </section>
+  <p class="settings-note">${icon('lock-keyhole')}Only release metadata and the package you choose are requested. Your repository and key data stay on this device.</p>`
+}
+function shortcutSettings() {
+  const items = Object.entries(commandNames).map(([action, name]) => {
+    const active = model.recording === action
+    const label = active
+      ? 'Press a shortcut…'
+      : shortcutLabel(model.preferences.global.shortcuts[action])
+    return settingRow(
+      name,
+      '',
+      `<button class="shortcut-edit" aria-label="Change shortcut for ${escape(name)}" aria-pressed="${active}" data-binding="${action}"><kbd>${escape(label)}</kbd></button>`,
+    )
+  })
+  return `<section class="panel">${panelHead('Keyboard shortcuts', 'keyboard')}<p class="settings-note" id="recordHint">Select a shortcut, then press ${mac ? '⌘' : 'Ctrl'} with a letter, number or comma. Add Shift if you like. Backspace removes the shortcut. Escape cancels.</p>${items.join('')}</section>`
+}
+function supportSettings() {
+  return `<section class="panel">${panelHead('Help and feedback', 'book-open')}
+    <div class="settings-foot"><p>Open a GitHub issue in your browser. Review what you share before posting. No diagnostics are attached automatically.</p>
+      <div class="actions">${button('bug', 'Report a bug', 'alert-circle', 'mini')}${button('idea', 'Suggest an improvement', 'plus', 'mini')}</div></div></section>
+    <section class="panel section">${panelHead('Diagnostic log', 'history', button('refreshLog', 'Refresh', 'refresh-cw', 'mini quiet'))}
+      <p class="settings-note">Last 80 events in UTC. Only the time, action and outcome are recorded. Paths, identities, keys, Git output and error text are excluded.</p>
+      ${model.logWarning ? '<p class="settings-note issue">' + escape(model.logWarning) + '</p>' : ''}
+      <pre class="diagnostic-log" tabindex="0" aria-label="Diagnostic events">${escape(model.diagnostics || 'No events yet.')}</pre>
+      <div class="form-foot">${button('copyLog', 'Copy diagnostics', 'copy', 'mini')}</div>
+    </section>`
+}
+function settingsView() {
+  if (!model.preferences) return title('Settings', 'Loading preferences…')
+  const tabs = Object.entries(sections)
+    .map(
+      ([id, label]) =>
+        `<button data-section="${id}" ${id === model.section ? 'aria-current="page"' : ''}>${label}</button>`,
+    )
+    .join('')
+  const renderSection = {
+    general: generalSettings,
+    updates: updateSettings,
+    shortcuts: shortcutSettings,
+    support: supportSettings,
+  }
+  return (
+    title('Settings', 'Manage Git Autopen on this device.') +
+    `<nav class="settings-nav" aria-label="Settings sections">${tabs}</nav>` +
+    renderSection[model.section]()
+  )
+}

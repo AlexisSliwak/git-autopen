@@ -8,6 +8,26 @@ for (const name of [
   'clearRecent',
   'program',
   'keys',
+  'discover',
+  'publicKey',
+  'testSign',
+  'copyPublicKey',
+  'graph',
+  'resolve',
+  'reflog',
+  'stashes',
+  'relation',
+  'tree',
+  'blob',
+  'blame',
+  'detail',
+  'diff',
+  'verify',
+  'branch',
+  'discardHistory',
+  'previewEdits',
+  'applyEdits',
+  'reverse',
   'save',
   'preview',
   'apply',
@@ -15,11 +35,35 @@ for (const name of [
   'backups',
   'recover',
   'copy',
+  'layout',
+  'settings',
+  'preferences',
+  'reset',
+  'exportPreferences',
+  'importPreferences',
+  'exportProfile',
+  'importProfile',
+  'discardDraft',
+  'feedback',
+  'check',
+  'download',
+  'cancelUpdate',
+  'install',
 ]) {
   methods[name] = async (...args) => {
     const result = await ipcRenderer.invoke('autopen:' + name, ...args)
     if (result.error) throw new Error(result.error)
     return result.value
   }
+}
+methods.onUpdate = (receive) => {
+  ipcRenderer.on('autopen:update', (_event, update) => receive(update))
+}
+methods.draftChanged = (edited, editingHistory) => {
+  ipcRenderer.send(
+    'autopen:draftChanged',
+    edited === true,
+    editingHistory === true,
+  )
 }
 contextBridge.exposeInMainWorld('autopen', methods)

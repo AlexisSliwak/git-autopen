@@ -103,6 +103,29 @@ impl BatchCatFile {
         Ok(&self.commit_headers)
     }
 
+    /// A maliciously large message must not consume a graph page's entire
+    /// memory budget. Drain the full record to preserve batch framing.
+    pub(crate) fn read_prefix(
+        &mut self,
+        oid: &str,
+        limit: usize,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let size = self.read_size(oid)?;
+        let mut content = vec![0; size.min(limit)];
+        self.stdout
+            .read_exact(&mut content)
+            .map_err(|error| format!("Could not read commit {oid}: {error}"))?;
+        let rest = (size - content.len()) as u64;
+        if std::io::copy(&mut self.stdout.by_ref().take(rest), &mut std::io::sink())
+            .map_err(|error| format!("Could not read commit {oid}: {error}"))?
+            != rest
+        {
+            return Err(format!("Unexpected end of commit {oid}."));
+        }
+        self.finish_content(oid)?;
+        Ok((content, size > limit))
+    }
+
     fn read_size(&mut self, oid: &str) -> Result<usize, String> {
         validate_oid(oid)?;
         if self.pending == 0 {

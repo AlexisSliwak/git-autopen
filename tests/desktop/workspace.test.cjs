@@ -42,8 +42,10 @@ async function workspace(t, graph = {}) {
       calls.push({ dir, action, args })
       if (action === 'inspect' && !args.length)
         await fs.mkdir(dir, { recursive: true })
-      if (action === 'apply' && graph.record)
+      if ((action === 'apply' || action === 'edit-apply') && graph.record)
         await fs.writeFile(args[2], graph.record)
+      if (action === 'reverse-apply' && graph.reverseRecord)
+        await fs.writeFile(args.at(-1), graph.reverseRecord)
       const response = { inspect, preview, ...graph }[action]
       if (response instanceof Error) throw response
       return action === 'inspect'
@@ -54,6 +56,246 @@ async function workspace(t, graph = {}) {
   )
   return { instance, root, calls }
 }
+
+const editHeader = [
+  'd'.repeat(40),
+  'refs/heads/main',
+  tip,
+  'edit',
+  fingerprint,
+  '5',
+  '1',
+  '1',
+  '0',
+  '1',
+  '0',
+  '0',
+  '0',
+  '1',
+]
+const editImpact = [
+  tip,
+  'edit',
+  'sign',
+  'Reviewed',
+  '',
+  '',
+  'Original',
+  'Reviewed',
+  '',
+  '',
+]
+function edits() {
+  return {
+    branch: 'refs/heads/main',
+    tip,
+    operation: 'edit',
+    edits: [{ id: tip, mode: 'reword', message: 'Reviewed', sign: 'sign' }],
+  }
+}
+function reviewed(overrides = {}) {
+  return {
+    'edit-preview': [...editHeader, ...editImpact],
+    'edit-apply': [...editHeader, newTip, backup],
+    record: receipt,
+    ...overrides,
+  }
+}
+test('edit apply can consume only the immutable reviewed bytes once, with a matching publication record', async (t) => {
+  const { instance, root, calls } = await workspace(t, reviewed())
+  await instance.open(root)
+  const change = edits()
+  const { summary } = await instance.previewEdits(change)
+  const input = calls.find((call) => call.action === 'edit-preview').args[1]
+  assert.equal(summary.impacts[0].newMessage, 'Reviewed')
+  change.edits[0].message = 'After preview'
+  await assert.rejects(
+    instance.apply(() => true),
+    /fresh preview/,
+  )
+  assert.equal(await instance.applyEdits(() => false), null)
+  assert.equal(
+    calls.some((c) => c.action === 'edit-apply'),
+    false,
+  )
+  const result = await instance.applyEdits((s) => s.token === editHeader[0])
+  assert.equal(result.newTip, newTip)
+  assert.deepEqual(calls.at(-1).args, [
+    binding,
+    editHeader[0],
+    instance.receipt,
+    input,
+  ])
+  assert.ok(input.includes(Buffer.from('Reviewed').toString('hex')))
+  await assert.rejects(fs.stat(instance.receipt), { code: 'ENOENT' })
+  await assert.rejects(
+    instance.applyEdits(() => true),
+    /fresh edit preview/,
+  )
+  await instance.preview()
+  await assert.rejects(
+    instance.applyEdits(() => true),
+    /fresh edit preview/,
+  )
+})
+test('a reviewed edit rejects changed branch, profile, tip, count and operation labels', async (t) => {
+  for (const [slot, value] of [
+    [1, 'refs/heads/other'],
+    [2, newTip],
+    [3, 'fixup'],
+    [4, 'F'.repeat(40)],
+    [6, '2'],
+  ]) {
+    const { instance, root, calls } = await workspace(
+      t,
+      reviewed({
+        'edit-preview': [...editHeader.with(slot, value), ...editImpact],
+      }),
+    )
+    await instance.open(root)
+    await assert.rejects(instance.previewEdits(edits()), /changed/)
+    await assert.rejects(
+      instance.applyEdits(() => true),
+      /fresh edit preview/,
+    )
+    assert.ok(!calls.some((c) => c.action === 'edit-apply'))
+  }
+})
+test('an interrupted edit or mismatched response keeps its recovery record across restarts', async (t) => {
+  for (const response of [
+    new Error('acknowledgement lost'),
+    [...editHeader, tip, backup],
+    [...editHeader.with(5, '6'), newTip, backup],
+  ]) {
+    const { instance, root } = await workspace(
+      t,
+      reviewed({ 'edit-apply': response, outcome: [newTip, tip] }),
+    )
+    await instance.open(root)
+    await instance.previewEdits(edits())
+    await assert.rejects(
+      instance.applyEdits(() => true),
+      /lost|did not confirm/,
+    )
+    assert.equal(instance.state().pending.newTip, newTip)
+    assert.equal(await fs.readFile(instance.receipt, 'utf8'), receipt)
+    const restarted = new Workspace(instance.engine, instance.storage)
+    await restarted.open(root)
+    assert.equal(restarted.state().pending.tip, tip)
+    await restarted.previewEdits(edits())
+    await assert.rejects(
+      restarted.applyEdits(() => true),
+      /previous outcome/,
+    )
+    assert.equal(await restarted.acknowledge(() => false), null)
+    await restarted.acknowledge(
+      (p, actual, old) =>
+        p.backup === backup && actual === newTip && old === tip,
+    )
+    assert.equal(restarted.state().pending, null)
+  }
+})
+test('a record appearing between preview and apply blocks confirmation and a folder switch cancels an edit', async (t) => {
+  const { instance, root, calls } = await workspace(t, reviewed())
+  await instance.open(root)
+  await instance.previewEdits(edits())
+  await fs.writeFile(instance.receipt, receipt)
+  await assert.rejects(
+    instance.applyEdits(() => assert.fail('must not confirm')),
+    /previous outcome/,
+  )
+  await instance.open(path.join(root, 'another'))
+  await assert.rejects(
+    instance.applyEdits(() => true),
+    /fresh edit preview/,
+  )
+  assert.ok(!calls.some((c) => c.action === 'edit-apply'))
+})
+
+test('reversal is session-only and only the last confirmed publication can provide its target', async (t) => {
+  const reversed = 'refs/git-autopen/backups/next/main'
+  const undo = ['refs/heads/main', newTip, backup, tip]
+  const graph = reviewed({
+    'reverse-preview': undo,
+    'reverse-apply': [...undo, reversed],
+    reverseRecord: ['refs/heads/main', newTip, tip, reversed, ''].join('\0'),
+  })
+  const { instance, root, calls } = await workspace(t, graph)
+  await instance.open(root)
+  await instance.previewEdits(edits())
+  await assert.rejects(
+    instance.reverse(() => true),
+    /no confirmed rewrite/,
+  )
+  await instance.applyEdits(() => true)
+  assert.equal(await instance.reverse(() => false), null)
+  assert.equal(
+    calls.some((c) => c.action === 'reverse-apply'),
+    false,
+  )
+  graph['reverse-preview'] = undo.with(3, 'f'.repeat(40))
+  await assert.rejects(
+    instance.reverse(() => assert.fail('must not confirm')),
+    /branch changed/,
+  )
+  graph['reverse-preview'] = undo
+  const state = await instance.reverse((previous) => {
+    assert.equal(previous.redo, false)
+    previous.tip = 'f'.repeat(40)
+    return true
+  })
+  assert.deepEqual(calls.at(-1).args, [binding, ...undo, instance.receipt])
+  assert.deepEqual(state.reversal, {
+    branch: undo[0],
+    tip: newTip,
+    newTip: tip,
+    backup: reversed,
+    redo: true,
+  })
+  await assert.rejects(fs.stat(instance.receipt), { code: 'ENOENT' })
+  await instance.open(root)
+  assert.equal(instance.state().reversal, null)
+  await assert.rejects(
+    instance.reverse(() => true),
+    /no confirmed rewrite/,
+  )
+})
+
+test('an interrupted reversal keeps its receipt and cannot be replayed or reused in a different worktree', async (t) => {
+  const undo = ['refs/heads/main', newTip, backup, tip]
+  const other = 'refs/git-autopen/backups/another/main'
+  for (const reply of [new Error('no acknowledgement'), [...undo, backup]]) {
+    const graph = {
+      record: receipt,
+      apply: [...preview, newTip, backup],
+      'reverse-preview': undo,
+      'reverse-apply': reply,
+      reverseRecord: [undo[0], newTip, tip, other, ''].join('\0'),
+    }
+    const { instance, root } = await workspace(t, graph)
+    await instance.open(root)
+    await instance.preview()
+    await instance.apply(() => true)
+    await assert.rejects(
+      instance.reverse(() => true),
+      /acknowledgement|confirm restoration/,
+    )
+    assert.equal(instance.state().pending.backup, other)
+    assert.equal(instance.state().reversal, null)
+    await assert.rejects(
+      instance.reverse(() => true),
+      /no confirmed/,
+    )
+    assert.equal(
+      await fs.readFile(instance.receipt, 'utf8'),
+      graph.reverseRecord,
+    )
+    await instance.open(path.join(root, 'another'))
+    assert.equal(instance.state().pending, null)
+    assert.equal(instance.state().reversal, null)
+    assert.equal((await instance.open(root)).pending.newTip, tip)
+  }
+})
 
 test('cancel preserves the reviewed plan and confirmation consumes it once', async (t) => {
   const { instance, root, calls } = await workspace(t, {
@@ -158,6 +400,52 @@ test('recent repositories survive restart, deduplicate and clear without changin
   await reopened.load()
   assert.deepEqual(reopened.recent, [])
   assert.equal(instance.directory(), root)
+})
+
+test('reopening a session verifies the worktree binding and never reuses approval', async (t) => {
+  const { instance, root, calls } = await workspace(t)
+  await instance.open(root)
+  await instance.preview()
+  const saved = instance.session()
+  const next = new Workspace(instance.engine, instance.storage)
+  await next.load()
+  const state = await next.restore(saved)
+  assert.equal(state.repo.dir, root)
+  assert.deepEqual(calls.at(-1), {
+    dir: root,
+    action: 'inspect',
+    args: [binding],
+  })
+  assert.equal(next.projectKey(), instance.projectKey())
+  await assert.rejects(next.apply(assert.fail), /fresh preview/)
+  assert.equal(next.review, null)
+  await next.remember([])
+  assert.equal(next.session(), null)
+  const previousCalls = calls.length
+  await assert.rejects(next.restore(saved), /workspace changed/)
+  assert.equal(calls.length, previousCalls)
+})
+
+test('automatic restore rejects a replaced folder before discovery, or altered Git directories during inspect', async (t) => {
+  const { instance, root, calls } = await workspace(t)
+  const dir = path.join(root, 'nested')
+  await instance.open(dir)
+  const saved = instance.session()
+  const next = new Workspace(instance.engine, instance.storage)
+  await next.load()
+  await assert.rejects(
+    next.restore({ ...saved, binding: 'other' }),
+    /repository changed/,
+  )
+  assert.equal(next.repo, null)
+  await fs.rename(dir, path.join(root, 'moved'))
+  await fs.mkdir(dir)
+  const count = calls.length
+  await assert.rejects(next.restore(saved), /workspace changed/)
+  assert.equal(calls.length, count)
+  assert.equal(next.repo, null)
+  await instance.open(dir)
+  assert.notEqual(instance.session().folderId, saved.folderId)
 })
 
 test('recent selection refuses parent discovery while a new picker can resolve a subfolder', async (t) => {

@@ -5,10 +5,11 @@ use std::ops::Range;
 use std::path::Path;
 
 use crate::git::{BatchCatFile, Git};
-use crate::gpg;
 use crate::profile::Profile;
 
-mod commit;
+pub(crate) mod commit;
+pub mod edit;
+mod structure;
 use commit::{embed_signature, parse_metadata, rewrite_commit, signature_header_for_oid};
 
 #[derive(Debug)]
@@ -176,9 +177,9 @@ pub fn run_checked(
             let unsigned = rewrite_commit(raw, new_parents)
                 .map_err(|error| format!("could not rewrite commit {}: {error}", entry.oid))?;
             let rewritten = if entry.identity_matches {
-                let signature =
-                    gpg::sign_payload(&profile.gpg_program, &profile.fingerprint, &unsigned)
-                        .map_err(|error| format!("could not sign commit {}: {error}", entry.oid))?;
+                let signature = profile
+                    .sign(&unsigned)
+                    .map_err(|error| format!("could not sign commit {}: {error}", entry.oid))?;
                 embed_signature(unsigned, &signature, signature_header).map_err(|error| {
                     format!(
                         "could not embed signature for commit {}: {error}",
@@ -199,31 +200,14 @@ pub fn run_checked(
             .filter(|(entry, _)| entry.identity_matches)
             .map(|(_, oid)| oid.as_str())
             .collect();
-        let verified = git.signatures_match_profile(&signed, profile)?;
-        for (oid, matches) in signed.into_iter().zip(verified) {
-            if !matches {
-                return Err(format!(
-                    "rewritten commit {oid} did not verify with the configured fingerprint"
-                ));
-            }
-        }
+        verify_signed(git, &signed, profile)?;
     }
     drop(batch);
     writer.finish()?;
 
-    let (current_branch, current_tip) = git
-        .prepare_history_rewrite()
-        .map_err(|error| format!("repository became unsafe during the rewrite: {error}"))?;
-    if current_branch != plan.summary.branch || current_tip != plan.summary.original_tip {
-        return Err(format!(
-            "repository history changed during the rewrite (expected {} at {}, found {} at {})",
-            plan.summary.branch, plan.summary.original_tip, current_branch, current_tip
-        ));
-    }
-
+    recheck_tip(git, &plan.summary.branch, &plan.summary.original_tip)?;
     if reviewed.is_some() {
-        let mut current_profile = git.load_profile()?;
-        current_profile.gpg_program = gpg::compatible_program_path(current_profile.gpg_program)?;
+        let current_profile = git.load_profile()?.ready()?;
         if &current_profile != profile {
             return Err("The signing profile changed during signing. Preview again.".to_owned());
         }
@@ -245,6 +229,83 @@ pub fn run_checked(
     )?;
     plan.summary.publication = Some(Publication { new_tip, backup });
     Ok(plan.summary)
+}
+
+fn verify_signed(git: &Git, signed: &[&str], profile: &Profile) -> Result<(), String> {
+    let verified = git.signatures_match_profile(signed, profile)?;
+    for (oid, matches) in signed.iter().zip(verified) {
+        if !matches {
+            return Err(format!(
+                "rewritten commit {oid} did not verify with the configured fingerprint"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reverse a confirmed publication from this desktop session. The original
+/// object bytes (including signatures) are reused, never reconstructed.
+pub fn reverse(
+    git: &Git,
+    branch: &str,
+    current: &str,
+    source: &str,
+    target: &str,
+    receipt: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let (actual_branch, actual_tip) = git.prepare_history_rewrite()?;
+    if branch != actual_branch || current != actual_tip {
+        return Err("The branch or tip changed since the last rewrite. Inspect Backups and create a recovery branch instead.".into());
+    }
+    let base = source
+        .strip_prefix("refs/git-autopen/backups/")
+        .and_then(|name| name.split_once('/'));
+    if !base.is_some_and(|(stamp, name)| {
+        branch.strip_prefix("refs/heads/") == Some(name)
+            && stamp.split_once('-').is_some_and(|(time, pid)| {
+                [time, pid]
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+    }) || current == target
+        || current.len() != target.len()
+    {
+        return Err("This backup does not match the previous rewrite.".into());
+    }
+    crate::git::validate_oid(target)?;
+    let found = git.capture(&["show-ref", "--verify", "--hash", source])?;
+    if !found.status.success() || found.stdout.trim_ascii_end() != target.as_bytes() {
+        return Err("The backup changed or is no longer available. Refresh Backups.".into());
+    }
+    let mut reader = git.cat_file_batch()?;
+    let tree = commit::tree(reader.read_commit_headers(current)?)?;
+    if tree != commit::tree(reader.read_commit_headers(target)?)? {
+        return Err(
+            "Restoring this backup would change the file tree. Create a recovery branch instead."
+                .into(),
+        );
+    }
+    let mut fields = vec![branch.into(), current.into(), source.into(), target.into()];
+    if let Some(receipt) = receipt {
+        recheck_tip(git, branch, current)?;
+        let backup = git.publish_tip(branch, current, target, Some(receipt), Some(source))?;
+        fields.push(backup);
+    }
+    Ok(fields)
+}
+
+fn recheck_tip(git: &Git, branch: &str, tip: &str) -> Result<(), String> {
+    let (current_branch, current_tip) = git
+        .prepare_history_rewrite()
+        .map_err(|error| format!("repository became unsafe during the rewrite: {error}"))?;
+    if current_branch != branch || current_tip != tip {
+        return Err(format!(
+            "repository history changed during the rewrite (expected {} at {}, found {} at {})",
+            branch, tip, current_branch, current_tip
+        ));
+    }
+
+    Ok(())
 }
 
 fn build_plan(
@@ -424,7 +485,7 @@ mod tests {
             email: "example@example.com".into(),
             fingerprint: "A".repeat(40),
             match_field: crate::profile::MatchField::Author,
-            gpg_program: "gpg".into(),
+            signer: crate::profile::Signer::OpenPgp("gpg".into()),
         };
         let mut result = published_history();
         let mut output = Vec::new();

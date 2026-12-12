@@ -1,6 +1,6 @@
 # Git Autopen
 
-Electron desktop app backed by a dependency-free Rust history-signing engine. Prioritize lossless
+Electron Git history editor backed by a dependency-free Rust engine. Prioritize lossless
 rewrites, recoverable failures, and predictable behavior on Windows and Unix.
 
 ## Working principles
@@ -23,10 +23,13 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   and propagate actionable errors with `Result`; avoid panics in production paths.
   Respect the toolchain in `rust-toolchain.toml`, the minimum Rust version in
   `Cargo.toml`, and the existing prohibition on unsafe code.
-- Keep byte transformations separate from Git/GnuPG process handling. Preserve
+- Keep byte transformations separate from Git, GnuPG and OpenSSH processes. Preserve
   the parent-first walk and persistent batch reader; measure before adding work
   inside a loop over history. Keep raw commit operations in `src/history/commit.rs`
-  and planning/apply orchestration in `src/history.rs`.
+  and orchestration in `src/history.rs` and `src/history/edit.rs`.
+- Keep graph and snapshot queries bounded in `src/git/browse.rs` and
+  `src/git/navigate.rs`. Treat history text as untrusted display data. Accept
+  only validated IDs and literal paths. Never run a repository helper to render a diff.
 - Keep persistent object-reader framing/lifetime in `src/git/batch.rs` and pure
   GnuPG key metadata validation in `src/gpg/key.rs`, with their tests alongside.
 - Treat these as defaults that yield to explicit developer instructions. Resolve
@@ -41,21 +44,35 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   the Electron main process. Expose narrow operations through the sandboxed
   preload. Keep the public workflow in the desktop app. The historical command
   driver under `tests/support/driver/` exists for regression tests only.
+- Restore a session only after checking the recent folder and its worktree
+  binding. Never restore approval of a rewrite. Imported profiles are drafts.
+  A path in a file cannot authorize running a program.
+- Keep global preferences separate from repository profiles and recovery data.
+  Resetting preferences must preserve both. Record only known action and outcome
+  codes with timestamps in diagnostics. Never log IPC values or tool output.
+- Keep update checks optional. Bind downloads to the chosen channel, published
+  GitHub asset and native target. Verify the digest before offering a package and
+  before opening it. Require user action for installation. Keep repository and
+  key data out of network requests.
 
 ## History guarantees
 
 - Identity means the exact configured name and email, matched against the selected
-  author/committer field. Verify against the configured primary fingerprint;
-  usable signing subkeys remain supported.
+  author/committer field. Verify OpenPGP signatures against the configured
+  primary fingerprint, including valid signing subkeys. Verify SSH signatures
+  against the pinned public key and case-sensitive fingerprint. Keep private
+  key access in GnuPG or OpenSSH. See [signing](docs/signing.md).
 - Preview writes no objects or refs. Bind each desktop operation to the chosen
   worktree and Git directories. Apply must match the reviewed branch, tip, profile
   and counts, including replacements and re-signing. Disable lazy fetching
   on every Git subprocess; Git 2.45+ is required. Apply changes only the
   checked-out branch and creates its backup. Keep setup repository-local; leave
   other branches, tags, remotes, and future commit-signing behavior alone.
-- Treat commit contents as bytes. Preserve trees, messages, identities, timestamps,
-  parent order, and unknown headers; only change the required parent references
-  and signature headers. Preserve non-UTF-8 content and native OS paths losslessly.
+- Preserve commit bytes outside reviewed fields and required parent and signature
+  updates. Keep unknown headers, non-UTF-8 content and native paths lossless.
+  For [selective edits](docs/history.md), bind the exact request and affected
+  commits to the preview. Only a reviewed structural change can alter intermediate
+  trees or topology. Verify the final tree, and refuse accidental commit collapse.
 - Verify newly signed commits before moving refs. Recheck repository safety and
   refuse unfinished Git operations even with a clean index/worktree. Recheck
   the original branch/tip, then create the backup and update the branch in one
@@ -65,7 +82,11 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   a lost commit acknowledgement must report an uncertain outcome and identify
   branch, backup, and tips for inspection. Preserve the desktop recovery record
   until the result is confirmed or explicitly dismissed. Unreachable objects are acceptable.
-- Keep repeat runs idempotent. Refuse rewrites that invalidate a nonmatching
+- Undo and redo reuse exact objects from the last confirmed publication in the
+  open workspace. Keep reversal authority in memory in the main process. Recheck
+  safety, branch, both tips and tree equality. Lock the source backup with the
+  HEAD update and a new backup. Never restore reversal authority from disk.
+- Keep repeat signing idempotent. Refuse rewrites that invalidate a nonmatching
   commit's signature or an embedded signed merge tag. Preserve the refusals in
   [README.md](README.md#safety-rules); never silently discard someone else's signature.
 
@@ -76,7 +97,8 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   fixes and demonstrate they catch the original defect when feasible. Assert
   observable behavior, not implementation details.
 - Use the isolation helpers in [tests/support/mod.rs](tests/support/mod.rs) for
-  real Git/GnuPG tests: temporary repositories, Git configuration, and keyrings.
+  real Git, GnuPG and SSH tests. Isolate repositories, configuration, homes,
+  keyrings, keys and agents. Use a disposable agent socket in agent tests.
   Never test a rewrite against the developer's checkout or use personal keys.
   Run integration tests serially and consider both Windows and Unix behavior.
   Group scenarios under `tests/integration/`, retaining one `tests/integration.rs`
@@ -108,7 +130,7 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   their authoritative source. Completion requires consistent implementation and
   guidance. Leave genuinely unaffected artifacts alone.
 - When commands, configuration, guarantees, or recovery change, update
-  [README.md](README.md) and the signing guide in [desktop/renderer/app.js](desktop/renderer/app.js) together. Keep
+  [README.md](README.md) and the History guide in [desktop/renderer/app.js](desktop/renderer/app.js) together. Keep
   terminology consistent. Explain durable constraints and their reasons; link to
   existing sources instead of duplicating them. Keep this file concise.
 

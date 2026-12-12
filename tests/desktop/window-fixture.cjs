@@ -1,20 +1,45 @@
 // Native pickers and modal responses are substituted. The sandboxed page,
 // preload, IPC, engine, temporary repository and keyring are real.
-const { app, dialog } = require('electron')
+const { app, dialog, shell, clipboard } = require('electron')
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const { execFileSync } = require('node:child_process')
 const path = require('node:path')
 const fault = process.env.AUTOPEN_TEST_FAULT
+const historyTest = process.env.AUTOPEN_TEST_HISTORY
+let pasted = ''
+clipboard.writeText = async (value) => {
+  pasted = value
+}
+const stage = process.env.AUTOPEN_TEST_SESSION
+const testData = process.env.AUTOPEN_TEST_DATA
+let settingsFixture
 app.setVersion(require('../../package.json').version)
-app.setPath('userData', process.env.AUTOPEN_TEST_DATA)
+app.setPath('userData', testData)
+app.setPath('downloads', testData)
+if (stage)
+  settingsFixture = require('./settings-window.cjs').install(testData, shell)
+else
+  global.fetch = async () => {
+    throw new Error('Unexpected network request in a signing test.')
+  }
 let confirmations = 0
+dialog.showSaveDialog = async (_win, options) => ({
+  canceled: false,
+  filePath: path.join(testData, options.defaultPath),
+})
 dialog.showOpenDialog = async (_win, options) => ({
   canceled: false,
   filePaths: [
     options.properties.includes('openDirectory')
       ? process.env.AUTOPEN_TEST_REPO
-      : process.env.AUTOPEN_TEST_GPG,
+      : options.title === 'Import signing profile'
+        ? path.join(testData, 'git-autopen-signing-profile.json')
+        : options.title === 'Import preferences'
+          ? path.join(testData, 'git-autopen-preferences.json')
+          : options.title === 'Choose an SSH public key'
+            ? process.env.AUTOPEN_TEST_SSH_PUB
+            : process.env.AUTOPEN_TEST_GPG,
   ],
 })
 const dialogs = []
@@ -22,6 +47,45 @@ dialog.showMessageBox = async (win, options) => {
   dialogs.push(options)
   assert.equal(options.defaultId, 0)
   assert.equal(options.cancelId, 0)
+  if (historyTest) {
+    assert.ok(
+      [
+        'Create branch',
+        'Apply history edits',
+        'Undo history rewrite',
+        'Redo history rewrite',
+        'Unsaved history edits',
+        'Close Git Autopen',
+        'Update signing profile',
+      ].includes(options.title),
+      options.title,
+    )
+    if (options.title === 'Apply history edits') {
+      confirmations++
+      return { response: confirmations === 1 ? 0 : 1 }
+    }
+    if (options.title === 'Close Git Autopen') return { response: 0 }
+    return { response: 1 }
+  }
+  if (stage) {
+    if (options.title === 'Close Git Autopen') {
+      if (options.detail.includes('Unsaved signing profile'))
+        return { response: 0 }
+      assert.match(options.detail, /download will be canceled/)
+      return { response: 1 }
+    }
+    assert.ok(
+      [
+        'Import preferences',
+        'Restore defaults',
+        'Update signing profile',
+        'Clear recent repositories',
+        'Unsaved signing profile',
+      ].includes(options.title),
+      options.title,
+    )
+    return { response: 1 }
+  }
   if (options.title === 'Inspect signing outcome') return { response: 1 }
   const progressVisible = await win.webContents.executeJavaScript(`(() => {
     const line = document.querySelector('.busy-line')
@@ -45,7 +109,8 @@ app.once('browser-window-created', (_event, win) => {
     exercise(win).then(
       () => {
         console.log('Desktop workflow passed')
-        app.exit(0)
+        if (stage) win.close()
+        else app.exit(0)
       },
       (error) => {
         console.error(error)
@@ -54,6 +119,7 @@ app.once('browser-window-created', (_event, win) => {
     ),
   )
 })
+if (stage) app.on('window-all-closed', () => app.quit())
 require('../../desktop/main.cjs')
 
 async function capture(win, file) {
@@ -76,7 +142,7 @@ async function capture(win, file) {
       continue
     }
     if (image.isEmpty()) continue
-    const pixels = image.resize({ width: 96 }).getBitmap()
+    const pixels = image.resize({ width: 96 }).toBitmap()
     if (new Set(pixels).size > 20) return fs.writeFile(file, image.toPNG())
   }
   throw new Error('The window did not produce a painted frame.')
@@ -111,6 +177,30 @@ async function exercise(win) {
     js(
       `{const input = document.querySelector(${JSON.stringify(selector)}); input.value = ${JSON.stringify(value)}; input.dispatchEvent(new Event('input', {bubbles:true}))}`,
     )
+  if (historyTest)
+    return require('./history-window.cjs').exercise({
+      win,
+      js,
+      text,
+      click,
+      fill,
+      waitFor,
+      capture,
+      dialogs,
+      clipboardText: () => pasted,
+    })
+  if (stage)
+    return settingsFixture.exercise({
+      win,
+      js,
+      click,
+      fill,
+      text,
+      waitFor,
+      capture,
+      stage,
+      dialogs,
+    })
   await text('Open a Git repository')
   assert.equal(await js('typeof require'), 'undefined')
   assert.equal(await js('document.activeElement.matches("h1")'), false)

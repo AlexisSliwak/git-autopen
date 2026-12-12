@@ -6,7 +6,7 @@ use std::ffi::OsString;
 
 use super::{Git, parse_signature_verification, validate_oid};
 use crate::process::check_status;
-use crate::profile::Profile;
+use crate::profile::{Profile, Signer};
 
 const BATCH_SIZE: usize = 128;
 const PARALLEL_THRESHOLD: usize = 32;
@@ -100,12 +100,30 @@ fn inspect_batch(git: &Git, oids: &[&str], profile: &Profile) -> Result<Vec<bool
     // Temporary signatures may live beyond MAX_PATH on Windows.
     #[cfg(windows)]
     command.args(["-c", "core.longpaths=true"]);
-    command.args(["-c", "gpg.format=openpgp"]);
-    for prefix in ["gpg.program=", "gpg.openpgp.program="] {
+    let allowed;
+    // Git infers signature type from the object, even with gpg.format set.
+    // A different format cannot match and must not select a repository tool.
+    command.args(["-c", "gpg.x509.program="]);
+    let mut set_path = |prefix: &str, path: &std::path::Path| {
         let mut assignment = OsString::from(prefix);
-        assignment.push(&profile.gpg_program);
+        assignment.push(path);
         command.arg("-c").arg(assignment);
-    }
+    };
+    let format = match &profile.signer {
+        Signer::OpenPgp(program) => {
+            set_path("gpg.program=", program);
+            set_path("gpg.openpgp.program=", program);
+            command.args(["-c", "gpg.format=openpgp", "-c", "gpg.ssh.program="]);
+            "--format=%H%x00%G?%x00%GP"
+        }
+        Signer::Ssh(key) => {
+            allowed = key.allowed_signers()?;
+            set_path("gpg.ssh.allowedSignersFile=", &allowed.0);
+            set_path("gpg.ssh.program=", crate::ssh::keygen()?);
+            command.args(["-c", "gpg.format=ssh", "-c", "gpg.openpgp.program="]);
+            "--format=%H%x00%G?%x00%GF"
+        }
+    };
     command.args([
         "show",
         "--no-patch",
@@ -114,7 +132,7 @@ fn inspect_batch(git: &Git, oids: &[&str], profile: &Profile) -> Result<Vec<bool
         "--no-decorate",
         "--no-color",
         "--encoding=UTF-8",
-        "--format=%H%x00%G?%x00%GP",
+        format,
         "--no-walk=unsorted",
         "--stdin",
         "--",
@@ -170,8 +188,15 @@ fn parse_batch(output: &[u8], expected: &[&str], fingerprint: &str) -> Result<Ve
         }
         let signer = parse_signature_verification(&record[separator + 1..])
             .map_err(|error| format!("could not inspect the signature on commit {oid}: {error}"))?;
-        results
-            .push(signer.is_some_and(|value| value.eq_ignore_ascii_case(fingerprint.as_bytes())));
+        results.push(signer.is_some_and(|value| {
+            if fingerprint.starts_with("SHA256:") {
+                // SSH uses case-sensitive base64. A valid signature with an
+                // unknown principal does not satisfy the pinned allowed list.
+                record[separator + 1] == b'G' && value == fingerprint.as_bytes()
+            } else {
+                value.eq_ignore_ascii_case(fingerprint.as_bytes())
+            }
+        }));
     }
     if records.next().is_some() {
         return Err("Git returned extra signature verification results".to_owned());
@@ -189,6 +214,28 @@ mod tests {
     const FINGERPRINT: &str = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
 
     #[test]
+    fn ssh_requires_exact_base64_and_a_verified_principal() {
+        let fingerprint = format!("SHA256:{}a", "A".repeat(42));
+        let check = |status: char, value: &str| {
+            parse_batch(
+                format!("{FIRST}\0{status}\0{value}\n").as_bytes(),
+                &[FIRST],
+                &fingerprint,
+            )
+        };
+        assert_eq!(check('G', &fingerprint).unwrap(), [true]);
+        assert_eq!(check('U', &fingerprint).unwrap(), [false]);
+        assert_eq!(check('B', &fingerprint).unwrap(), [false]);
+        assert_eq!(
+            check('G', &fingerprint.to_ascii_uppercase()).unwrap(),
+            [false]
+        );
+        assert_eq!(check('G', FINGERPRINT).unwrap(), [false]);
+        assert!(check('G', "SHA256:short").is_err());
+    }
+
+    #[test]
+
     fn parallelism_is_bounded_and_small_batches_remain_serial() {
         assert_eq!(worker_count(0, 8), 1);
         assert_eq!(worker_count(31, 8), 1);
@@ -301,7 +348,7 @@ mod tests {
             email: "probe@example.test".into(),
             fingerprint: FINGERPRINT.into(),
             match_field: MatchField::Author,
-            gpg_program: "nonexistent-gpg-for-empty-verification".into(),
+            signer: Signer::OpenPgp("nonexistent-gpg-for-empty-verification".into()),
         };
         assert_eq!(git.signatures_match_profile(&[], &profile).unwrap(), []);
     }

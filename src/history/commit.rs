@@ -17,7 +17,98 @@ struct HeaderBlock<'a> {
     raw: &'a [u8],
 }
 
+/// Display is deliberately more tolerant than rewriting. A legacy encoding,
+/// incomplete identity or unknown signature must not hide the rest of a DAG.
+/// These strings never serve as the source bytes for a rewrite.
+pub(crate) fn display_fields(oid: &str, raw: &[u8], truncated: bool, detail: bool) -> Vec<String> {
+    fn display(bytes: &[u8], max: usize) -> String {
+        String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).replace('\0', "�")
+    }
+    let separator = raw.windows(2).position(|pair| pair == b"\n\n");
+    let headers = &raw[..separator.unwrap_or(raw.len())];
+    let message = separator.map_or(&[][..], |offset| &raw[offset + 2..]);
+    let mut fields = vec![String::new(); 13];
+    fields[0] = oid.to_owned();
+    let mut flags = Vec::new();
+    let mut parents = Vec::new();
+    let mut identities = [false; 2];
+    for line in headers.split(|byte| *byte == b'\n') {
+        let Some(space) = line.iter().position(|byte| *byte == b' ') else {
+            continue;
+        };
+        let name = &line[..space];
+        let value = &line[space + 1..];
+        let valid_oid = || value.len() == oid.len() && value.iter().all(u8::is_ascii_hexdigit);
+        match name {
+            b"tree" if valid_oid() => fields[2] = display(value, 64).to_ascii_lowercase(),
+            b"parent" if valid_oid() => parents.push(display(value, 64).to_ascii_lowercase()),
+            b"author" | b"committer" => {
+                let slot = usize::from(name == b"committer");
+                let index = 3 + 3 * slot;
+                if let Ok((name, email)) = parse_identity(value, "identity") {
+                    identities[slot] = true;
+                    fields[index] = display(name, 1024);
+                    fields[index + 1] = display(email, 1024);
+                    fields[index + 2] = display(&value[name.len() + email.len() + 4..], 40);
+                } else {
+                    fields[index] = display(value, 1024);
+                    flags.push("malformed");
+                }
+            }
+            b"gpgsig" | b"gpgsig-sha256" => {
+                fields[9] = if !fields[9].is_empty() {
+                    "Multiple"
+                } else if value.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
+                    "SSH"
+                } else if value.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
+                    "OpenPGP"
+                } else if value.starts_with(b"-----BEGIN SIGNED MESSAGE-----")
+                    || value.starts_with(b"-----BEGIN CMS-----")
+                {
+                    "X.509"
+                } else {
+                    "Unknown"
+                }
+                .into();
+            }
+            b"encoding" => fields[10] = display(value, 80),
+            b"mergetag" => flags.push("mergetag"),
+            _ => {}
+        }
+    }
+    if fields[2].is_empty() || identities.contains(&false) {
+        flags.push("malformed");
+    }
+    if truncated {
+        flags.push("truncated");
+    }
+    if message.contains(&0) || std::str::from_utf8(message).is_err() {
+        flags.push("lossy");
+    }
+    if !fields[10].is_empty()
+        && !matches!(fields[10].to_ascii_lowercase().as_str(), "utf8" | "utf-8")
+    {
+        flags.push("legacy");
+    }
+    fields[1] = parents.join(" ");
+    fields[11] = flags.join(" ");
+    fields[12] = if detail {
+        display(message, message.len())
+    } else {
+        let subject = message
+            .split(|byte| *byte == b'\n')
+            .find(|line| !line.trim_ascii().is_empty())
+            .unwrap_or_default();
+        display(subject.trim_ascii(), 1024)
+    };
+    fields
+}
+
 pub(super) fn parse_metadata(raw: &[u8], profile: &Profile) -> Result<CommitMetadata, String> {
+    inspect(raw, Some(profile))
+}
+
+pub(super) fn inspect(raw: &[u8], profile: Option<&Profile>) -> Result<CommitMetadata, String> {
     let headers = &raw[..header_end(raw)?];
     let mut parents = Vec::new();
     let mut author = None;
@@ -46,7 +137,8 @@ pub(super) fn parse_metadata(raw: &[u8], profile: &Profile) -> Result<CommitMeta
                 };
                 reject_continuation(&header, label)?;
                 let identity = parse_identity(header.value, label)?;
-                let matches = identity == (profile.name.as_bytes(), profile.email.as_bytes());
+                let matches =
+                    profile.is_some_and(|p| identity == (p.name.as_bytes(), p.email.as_bytes()));
                 if slot.replace(matches).is_some() {
                     return Err(format!("commit contains multiple {label} headers"));
                 }
@@ -77,14 +169,293 @@ pub(super) fn parse_metadata(raw: &[u8], profile: &Profile) -> Result<CommitMeta
     let committer = committer.ok_or("commit has no committer header")?;
     Ok(CommitMetadata {
         parents,
-        identity_matches: match profile.match_field {
-            MatchField::Author => author,
-            MatchField::Committer => committer,
-            MatchField::Either => author || committer,
+        identity_matches: match profile.map(|p| p.match_field) {
+            Some(MatchField::Author) => author,
+            Some(MatchField::Committer) => committer,
+            Some(MatchField::Either) => author || committer,
+            None => false,
         },
         has_signature,
         mergetag_targets,
     })
+}
+
+#[derive(Clone, Default, Debug)]
+pub(super) enum MessageChange {
+    #[default]
+    Keep,
+    Reword(String),
+    Prefix(String),
+    Append(String),
+    Replace {
+        needle: String,
+        replacement: String,
+    },
+}
+
+#[derive(Clone, Default, Debug)]
+pub(super) struct PersonChange {
+    pub identity: Option<(String, String)>,
+    pub timestamp: Option<DateChange>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum DateChange {
+    Absolute(String),
+    Shift(i64),
+}
+
+impl DateChange {
+    pub fn parse(value: &str) -> Result<Option<Self>, String> {
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if let Some(seconds) = value.strip_prefix('~') {
+            return seconds
+                .parse()
+                .map(|n| Some(Self::Shift(n)))
+                .map_err(|_| "Enter a valid date offset.".into());
+        }
+        let invalid = "Enter a valid Git timestamp and UTC offset.";
+        let (_, zone) = value.split_once(' ').ok_or(invalid)?;
+        parse_identity(format!("A <a@b> {value}").as_bytes(), "date").map_err(|_| invalid)?;
+        let hours: u8 = zone[1..3].parse().map_err(|_| invalid)?;
+        let minutes: u8 = zone[3..].parse().map_err(|_| invalid)?;
+        if hours > 14 || minutes > 59 || (hours == 14 && minutes != 0) {
+            return Err(invalid.into());
+        }
+        Ok(Some(Self::Absolute(value.into())))
+    }
+
+    fn apply(&self, original: &[u8]) -> Result<String, String> {
+        match self {
+            Self::Absolute(value) => Ok(value.clone()),
+            Self::Shift(change) => {
+                let (epoch, zone) = std::str::from_utf8(original)
+                    .ok()
+                    .and_then(|value| value.split_once(' '))
+                    .ok_or("Invalid original date.")?;
+                let epoch = epoch
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_add_signed(*change))
+                    .ok_or("This offset would move a commit outside Git’s date range.")?;
+                Ok(format!("{epoch} {zone}"))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub(super) struct Changes {
+    pub message: MessageChange,
+    pub trailer: Option<String>,
+    pub author: PersonChange,
+    pub committer: PersonChange,
+    pub tree: Option<String>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        matches!(self.message, MessageChange::Keep)
+            && self.trailer.is_none()
+            && self.tree.is_none()
+            && self.author.identity.is_none()
+            && self.committer.identity.is_none()
+            && self.author.timestamp.is_none()
+            && self.committer.timestamp.is_none()
+    }
+}
+
+pub(super) fn tree(raw: &[u8]) -> Result<String, String> {
+    for header in parse_headers(&raw[..header_end(raw)?]) {
+        let header = header?;
+        if header.name == Some(b"tree") {
+            return parse_oid_for_lookup(header.value, "tree");
+        }
+    }
+    Err("Commit has no tree.".into())
+}
+
+pub(super) fn message_text(raw: &[u8]) -> Result<&str, String> {
+    let end = header_end(raw)?;
+    for header in parse_headers(&raw[..end]) {
+        let header = header?;
+        if header.name == Some(b"encoding")
+            && !header.value.eq_ignore_ascii_case(b"utf-8")
+            && !header.value.eq_ignore_ascii_case(b"utf8")
+        {
+            return Err("Rewording a legacy-encoded commit could corrupt its message. Leave the message unchanged.".into());
+        }
+    }
+    let message = raw.get(end + 1..).unwrap_or_default();
+    std::str::from_utf8(message)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+        .ok_or_else(|| {
+            "This message contains non-UTF-8 or NUL bytes. Leave the message unchanged.".into()
+        })
+}
+
+pub(super) fn ensure_plain_commit(raw: &[u8]) -> Result<(), String> {
+    for header in parse_headers(&raw[..header_end(raw)?]) {
+        match header?.name {
+            Some(b"tree" | b"parent" | b"author" | b"committer") => {}
+            _ => return Err("Cannot combine or remove a commit carrying signatures, merge tags or extra headers.".into()),
+        }
+    }
+    Ok(())
+}
+
+// Recognize a conventional final trailer paragraph without consulting
+// repository trailer commands. A subject such as "fix: selection" is never a
+// trailer. Preserve the original block, including indented continuation lines.
+fn trailer_start(text: &str) -> Option<usize> {
+    let mut start = text.len();
+    let mut token = false;
+    for line in text.split_inclusive('\n').rev() {
+        if line.trim().is_empty() {
+            return (token && !text[..start].trim().is_empty()).then_some(start);
+        }
+        if line.starts_with([' ', '\t']) {
+            token = false;
+        } else {
+            let (key, _) = line.split_once(':')?;
+            if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                return None;
+            }
+            token = true;
+        }
+        start -= line.len();
+    }
+    None
+}
+
+fn edit_message(original: &str, changes: &Changes) -> Result<String, String> {
+    let mut text = match &changes.message {
+        MessageChange::Keep => original.to_owned(),
+        MessageChange::Reword(value) => {
+            let mut value = value.clone();
+            if !value.ends_with('\n') {
+                value.push('\n');
+            }
+            value
+        }
+        MessageChange::Prefix(value) => format!("{value}{original}"),
+        MessageChange::Append(value) => {
+            let original = original.trim_end_matches(['\n', '\r']);
+            let value = value.trim_end_matches(['\n', '\r']);
+            if let Some(start) = trailer_start(original) {
+                format!("{}{value}\n\n{}\n", &original[..start], &original[start..])
+            } else {
+                format!("{original}\n\n{value}\n")
+            }
+        }
+        MessageChange::Replace {
+            needle,
+            replacement,
+        } => {
+            let count = original.matches(needle).count();
+            let added = replacement
+                .len()
+                .saturating_sub(needle.len())
+                .saturating_mul(count);
+            if added.saturating_add(original.len()) > 4 * 1024 * 1024 {
+                return Err("Replacement would create a message larger than 4 MiB.".into());
+            }
+            original.replace(needle, replacement)
+        }
+    };
+    if let Some(trailer) = &changes.trailer {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let block = trailer_start(trimmed).map(|start| &trimmed[start..]);
+        if !block.is_some_and(|block| block.lines().any(|line| line == trailer)) {
+            let join = if block.is_some() { "\n" } else { "\n\n" };
+            text = format!("{trimmed}{join}{trailer}\n");
+        }
+    }
+    if text != original && text.trim().is_empty() {
+        return Err("The edited commit message would be empty.".into());
+    }
+    Ok(text)
+}
+
+/// Change only requested fields. Retain the original signature blocks here;
+/// rewrite_commit removes them *after* the planner authorizes a replacement.
+pub(super) fn transform(raw: &[u8], changes: &Changes) -> Result<Vec<u8>, String> {
+    let end = header_end(raw)?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    for header in parse_headers(&raw[..end]) {
+        let header = header?;
+        let name = header.name.unwrap_or_default();
+        if name == b"tree" {
+            if let Some(tree) = &changes.tree {
+                validate_oid_bytes(tree.as_bytes(), "tree")?;
+                bytes.extend_from_slice(format!("tree {tree}\n").as_bytes());
+                continue;
+            }
+        }
+        if matches!(name, b"author" | b"committer") {
+            let person = if name == b"author" {
+                &changes.author
+            } else {
+                &changes.committer
+            };
+            if person.identity.is_some() || person.timestamp.is_some() {
+                let (old_name, old_email) = parse_identity(header.value, "identity")?;
+                let offset = old_name.len() + old_email.len() + 4;
+                bytes.extend_from_slice(name);
+                bytes.push(b' ');
+                if let Some((name, email)) = &person.identity {
+                    crate::profile::validate_identity(name, email)?;
+                    bytes.extend_from_slice(format!("{name} <{email}> ").as_bytes());
+                } else {
+                    bytes.extend_from_slice(&header.value[..offset]);
+                }
+                let stamp = &header.value[offset..];
+                if let Some(date) = &person.timestamp {
+                    bytes.extend_from_slice(date.apply(stamp)?.as_bytes());
+                } else {
+                    bytes.extend_from_slice(stamp);
+                }
+                bytes.push(b'\n');
+                continue;
+            }
+        }
+        bytes.extend_from_slice(header.raw);
+    }
+    if matches!(changes.message, MessageChange::Keep) && changes.trailer.is_none() {
+        bytes.extend_from_slice(&raw[end..]);
+    } else {
+        let message = edit_message(message_text(raw)?, changes)?;
+        bytes.push(b'\n');
+        bytes.extend_from_slice(message.as_bytes());
+    }
+    Ok(bytes)
+}
+
+/// Structural edits may move the root or add a second half after a split.
+pub(super) fn linear_parent(raw: &[u8], parent: Option<&str>) -> Result<Vec<u8>, String> {
+    let end = header_end(raw)?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    for header in parse_headers(&raw[..end]) {
+        let header = header?;
+        match header.name {
+            Some(b"parent") => continue,
+            Some(b"gpgsig" | b"gpgsig-sha256" | b"mergetag") => {
+                return Err("Cannot move a signed commit or merge tag.".into());
+            }
+            _ => bytes.extend_from_slice(header.raw),
+        }
+        if header.name == Some(b"tree") {
+            if let Some(parent) = parent {
+                validate_oid_bytes(parent.as_bytes(), "parent")?;
+                bytes.extend_from_slice(format!("parent {parent}\n").as_bytes());
+            }
+        }
+    }
+    bytes.extend_from_slice(&raw[end..]);
+    Ok(bytes)
 }
 
 pub(super) fn rewrite_commit<'a>(
@@ -149,7 +520,7 @@ pub(super) fn embed_signature(
 ) -> Result<Vec<u8>, String> {
     let insert_at = header_end(&unsigned)?;
     if signature.is_empty() || signature.contains(&0) {
-        return Err("GnuPG returned an invalid empty or NUL-containing signature".to_owned());
+        return Err("The signer returned an invalid empty or NUL-containing signature".to_owned());
     }
 
     // Each armor continuation adds a space. Omitting these bytes from the
@@ -346,12 +717,46 @@ mod tests {
             email: "match@example.test".to_owned(),
             fingerprint: "A".repeat(40),
             match_field,
-            gpg_program: PathBuf::from("gpg"),
+            signer: crate::profile::Signer::OpenPgp(PathBuf::from("gpg")),
         }
     }
 
     fn inspect(raw: &[u8]) -> Result<CommitMetadata, String> {
         parse_metadata(raw, &profile(MatchField::Author))
+    }
+
+    #[test]
+    fn trailer_paragraphs_preserve_continuations_and_ignore_colons_in_subjects_and_prose() {
+        let author = "Co-authored-by: Test User <test@example.org>";
+        let patch = Changes {
+            trailer: Some(author.into()),
+            ..Default::default()
+        };
+        for message in [
+            "fix: subject",
+            "Subject\n\nSome body\nNote: explanation",
+            "Subject\n\nsubject line without footer\n",
+        ] {
+            assert_eq!(
+                edit_message(message, &patch).unwrap(),
+                format!("{}\n\n{author}\n", message.trim_end())
+            );
+        }
+        let credit = format!("Subject\n\nReviewed-by: A\n   and B\n{author}\n");
+        assert_eq!(edit_message(&credit, &patch).unwrap(), credit);
+        let body = format!("Subject\n\n{author}\n\nBody again\n");
+        assert_eq!(
+            edit_message(&body, &patch).unwrap(),
+            format!("{body}\n{author}\n")
+        );
+        let change = Changes {
+            message: MessageChange::Append("More".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            edit_message("Title\r\n\r\nFixes: #15\r\n continued\r\n", &change).unwrap(),
+            "Title\r\n\r\nMore\n\nFixes: #15\r\n continued\n"
+        );
     }
 
     #[test]

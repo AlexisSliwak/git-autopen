@@ -3,6 +3,13 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+#[path = "desktop/edits.rs"]
+mod edits;
+#[path = "desktop/graph.rs"]
+mod graph;
+#[path = "desktop/keys.rs"]
+mod keys;
+
 fn desktop(context: &TestContext, directory: &Path) -> Command {
     context.base_command(env!("CARGO_BIN_EXE_autopen-engine"), directory)
 }
@@ -142,6 +149,8 @@ fn desktop_profile_setup_lists_keys_and_repairs_invalid_local_profiles() {
         &profile[4..8],
         [MATCH_NAME, MATCH_EMAIL, &context.fingerprint, "either"]
     );
+    let stored = stdout_text(&context.git_ok(["config", "--local", "--get", "autopen.profile"]));
+    assert_eq!(profile[9], stored.trim_end().splitn(6, ':').nth(5).unwrap());
     assert_eq!(
         fields(engine(&context, &["keys", "keep", ""])),
         [context.fingerprint.as_str()]
@@ -156,12 +165,160 @@ fn window(context: &TestContext) -> Command {
         .arg("tests/desktop/launch-window.cjs")
         .env_remove("GIT_AUTOPEN_GIT")
         .env_remove("AUTOPEN_TEST_FAULT")
+        .env_remove("AUTOPEN_TEST_SESSION")
         .env("AUTOPEN_TEST_REPO", &context.repository)
         .env("AUTOPEN_TEST_DATA", context.root.join("desktop-data"))
         .env("AUTOPEN_TEST_GPG", &context.gpg_program)
         .env("AUTOPEN_TEST_NAME", MATCH_NAME)
         .env("AUTOPEN_TEST_EMAIL", MATCH_EMAIL);
     command
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_pages_history_and_reverses_only_the_confirmed_rewrite() {
+    let c = TestContext::new();
+    let root = c.commit("Start the archive", MATCHING, MATCHING);
+    let tree = c.rev_parse("HEAD^{tree}");
+    let mut tip = root;
+    for n in 1..=246 {
+        tip = graph::fixture(&c, &tree, &[&tip], &format!("Archive revision {n}"));
+    }
+    c.git_ok(["update-ref", "refs/heads/main", &tip]);
+    window(&c)
+        .env("AUTOPEN_TEST_HISTORY", "restore")
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("exercise paged history, undo and redo");
+    let edited = c.rev_parse("HEAD");
+    assert_ne!(tip, edited);
+    assert_eq!(c.rev_parse("HEAD^{tree}"), tree);
+    assert!(c.raw_commit("HEAD").ends_with("\n\nReviewed archive\n"));
+    assert_eq!(c.rev_parse("HEAD^"), c.rev_parse(&format!("{tip}^")));
+    let backups = c.backup_refs();
+    assert_eq!(backups.len(), 3);
+    assert_eq!(backups.iter().filter(|item| item.1 == tip).count(), 2);
+    assert_eq!(backups.iter().filter(|item| item.1 == edited).count(), 1);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_history_explores_compares_edits_and_verifies_ssh() {
+    let mut c = TestContext::new();
+    let project = c.root.join("cadence");
+    std::fs::rename(&c.repository, &project).unwrap();
+    c.repository = project;
+    keys::generate_ssh(&c, "cadence");
+    let external = keys::generate_ssh(&c, "external");
+    let picked = c.root.join("team key");
+    fs::rename(&external, &picked).unwrap();
+    fs::rename(external.with_extension("pub"), picked.with_extension("pub")).unwrap();
+    c.git_ok(["config", "--local", "user.name", "Mira Chen"]);
+    c.git_ok(["config", "--local", "user.email", "mira@example.test"]);
+    c.git_ok(["config", "--local", "user.signingkey", "~/.ssh/cadence.pub"]);
+    c.git_ok(["config", "--local", "gpg.format", "ssh"]);
+    let root=edits::commit_file(&c, "timeline.ts", b"export function ticks(start: number, end: number) {\n  const values = []\n  for (let n = start; n < end; n++) {\n    values.push(n)\n  }\n  return values\n}\n", "Initialize the desktop workspace");
+    let tree = c.rev_parse("HEAD^{tree}");
+    let build = |parents: &[&str], name: &str, day: u64, message: &str| {
+        let person = format!(
+            "{name} <{}@example.test>",
+            name.split_whitespace().next().unwrap().to_ascii_lowercase()
+        );
+        let time = 1_795_800_000 + day * 36_000;
+        let parents = parents
+            .iter()
+            .map(|id| format!("parent {id}\n"))
+            .collect::<String>();
+        c.write_commit_object(format!("tree {tree}\n{parents}author {person} {time} +0000\ncommitter {person} {time} +0000\n\n{message}\n").as_bytes())
+    };
+    let a = build(
+        &[&root],
+        "Mira Chen",
+        1,
+        "Load local audio sources on demand",
+    );
+    let b = build(&[&a], "Teo Martin", 2, "Use shared playback controls");
+    let c1 = build(
+        &[&a],
+        "Nadia Iqbal",
+        3,
+        "Make the playhead keyboard accessible",
+    );
+    let d = build(&[&c1], "Nadia Iqbal", 4, "Add labels to playback controls");
+    let e = build(
+        &[&b, &d],
+        "Mira Chen",
+        5,
+        "Merge accessibility improvements",
+    );
+    let f = build(&[&e], "Mira Chen", 6, "Restore the last open session");
+    let g = build(&[&e], "Jules Kim", 7, "Draw a waveform for each track");
+    let h = build(&[&f], "Teo Martin", 8, "Keep the selection while zooming");
+    let i = build(&[&g], "Jules Kim", 9, "Cache waveform peaks between frames");
+    let j = build(&[&g], "Anika Patel", 10, "Adjust contrast for muted tracks");
+    let k = build(&[&i, &j], "Jules Kim", 11, "Merge waveform color tokens");
+    let m = build(&[&h, &k], "Mira Chen", 12, "Merge the waveform renderer");
+    let n = build(&[&m], "Nadia Iqbal", 13, "Preserve loop points on export");
+    c.git_ok(["update-ref", "refs/heads/main", &n]);
+    for (reference, oid) in [
+        ("refs/heads/feature/waveforms", &k),
+        ("refs/remotes/origin/main", &m),
+        ("refs/heads/contrast", &j),
+        ("refs/tags/v1.4.0", &f),
+        ("refs/heads/keyboard", &d),
+    ] {
+        c.git_ok(["update-ref", reference, oid]);
+    }
+    fs::write(c.repository.join("timeline.ts"), b"export function ticks(start: number, end: number, step = 1) {\n  const values = []\n  if (step <= 0) return values\n\n  const first = Math.ceil(start / step) * step\n  for (let n = first; n <= end; n += step) {\n    values.push(n)\n  }\n  return values\n}\n").unwrap();
+    fs::write(
+        c.repository.join("timeline.test.ts"),
+        b"expect(ticks(1, 8, 2)).toEqual([2, 4, 6, 8])\n",
+    )
+    .unwrap();
+    c.git_ok(["add", "."]);
+    c.git(["commit","-m","Snap timeline ticks to the beat grid","-m","Keep markers aligned with the start of each bar, even when a selection begins between beats.\n\nRefs: #148"])
+        .env("GIT_AUTHOR_DATE","1796304000 +0000").env("GIT_COMMITTER_DATE","1796304000 +0000")
+        .checked("add timeline grid");
+    let tip = c.rev_parse("HEAD");
+    let final_tree = c.rev_parse("HEAD^{tree}");
+    window(&c)
+        .env("AUTOPEN_TEST_HISTORY", "1")
+        .env("AUTOPEN_TEST_SSH_PUB", picked.with_extension("pub"))
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("run the history and SSH window workflow");
+    c.assert_single_backup(&tip);
+    assert_eq!(c.rev_parse("HEAD^{tree}"), final_tree);
+    assert!(
+        c.raw_commit("HEAD")
+            .ends_with("Align beat markers with the timeline\n\nPreserve partial bars.\n")
+    );
+    assert_eq!(
+        fields(engine(&c, &["verify", &c.rev_parse("HEAD")]))[0],
+        "verified"
+    );
+    assert_eq!(c.rev_parse("review/starting-point"), tip);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_settings_and_profile_round_trip_across_restarts() {
+    let context = TestContext::configured("author");
+    let original = context.commit("Check session restoration", MATCHING, MATCHING);
+    let saved_profile = || {
+        context
+            .git_ok(["config", "--local", "--get", "autopen.profile"])
+            .stdout
+    };
+    let profile = saved_profile();
+    for stage in ["configure", "reopen", "cleared"] {
+        let output = window(&context)
+            .env_remove("AUTOPEN_TEST_SCREENSHOT")
+            .env("AUTOPEN_TEST_SESSION", stage)
+            .checked("settings and workspace restoration in Electron");
+        assert!(stdout_text(&output).contains("Desktop workflow passed"));
+        assert_eq!(context.rev_parse("HEAD"), original);
+        assert!(context.backup_refs().is_empty());
+        assert_eq!(saved_profile(), profile);
+    }
 }
 
 #[cfg(feature = "desktop-smoke")]
@@ -275,6 +432,14 @@ fn desktop_selection_supports_linked_worktrees_and_bare_repositories() {
         .checked("configure bare clone");
     for (directory, branch) in [(&linked, "side"), (&bare, "main")] {
         let id = &open(&context, directory)[0];
+        let listing = fields(
+            desktop(&context, directory)
+                .args(["graph", id, "head", "topo", "", "", "0", ""])
+                .run(),
+        );
+        assert_eq!(listing[0], tip);
+        assert_eq!(listing[1], format!("refs/heads/{branch}"));
+        assert_eq!(listing[3], (directory == &bare).to_string());
         let plan = fields(desktop(&context, directory).args(["preview", id]).run());
         assert_eq!(plan[0], format!("refs/heads/{branch}"));
         assert_eq!(plan[1], tip);

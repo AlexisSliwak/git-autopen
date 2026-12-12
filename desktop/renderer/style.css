@@ -73,6 +73,9 @@ h1 {
   letter-spacing: -1.55px;
   font-weight: 650;
 }
+.page-title h1:focus {
+  outline: none;
+}
 h2 {
   font-size: 20px;
   letter-spacing: -0.65px;
@@ -770,14 +773,42 @@ input.mono {
   margin-bottom: 12px;
 }
 .guide-block {
-  padding: 20px 22px;
+  padding: 0 22px;
+}
+.guide-block summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 17px 0;
+  list-style: none;
+  cursor: pointer;
+  font-weight: 550;
+  font-size: 14px;
+}
+.guide-block summary .glyph {
+  color: var(--muted);
+}
+.guide-block summary:hover,
+.guide-block[open] summary .glyph {
+  color: var(--gold);
+}
+.guide-block[open] summary .glyph {
+  transform: rotate(180deg);
+}
+.guide-block[open] {
+  background: #1d1f21;
+}
+.guide-block summary:focus-visible {
+  outline-offset: 1px;
+}
+.guide-block p {
+  padding: 0 0 20px;
+  max-width: 80ch;
+  line-height: 1.7;
+  font-size: 13px;
 }
 .guide-block + .guide-block {
   border-top: 1px solid var(--edge);
-}
-.guide-block p {
-  margin-top: 6px;
-  font-size: 13px;
 }
 dialog {
   width: min(440px, 90vw);
@@ -812,6 +843,7 @@ dialog .actions {
   display: none;
 }
 #toast {
+  pointer-events: none;
   position: fixed;
   bottom: 20px;
   right: 22px;

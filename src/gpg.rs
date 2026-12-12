@@ -1,4 +1,4 @@
-use crate::process::background_command;
+use crate::process::{background_command, probe_output};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
@@ -40,8 +40,11 @@ pub fn discover(git: &Git, explicit: Option<&Path>) -> Result<PathBuf, String> {
     // depend on later configuration queries or Git-for-Windows discovery.
     for key in ["gpg.openpgp.program", "gpg.program"] {
         if let Some(configured) = git.global_config_value(key)? {
-            if let Some(program) = try_candidate(resolve_candidate(Path::new(&configured))) {
-                return Ok(program);
+            let candidate = resolve_candidate(Path::new(&configured));
+            if candidate.is_absolute() {
+                if let Some(program) = try_candidate(candidate) {
+                    return Ok(program);
+                }
             }
         }
     }
@@ -50,7 +53,7 @@ pub fn discover(git: &Git, explicit: Option<&Path>) -> Result<PathBuf, String> {
             return Ok(program);
         }
     }
-    for candidate in git_for_windows_candidates(git)? {
+    for candidate in installed_candidates(git)? {
         if let Some(program) = try_candidate(candidate) {
             return Ok(program);
         }
@@ -103,7 +106,15 @@ pub fn sign_payload(program: &Path, fingerprint: &str, payload: &[u8]) -> Result
         payload,
         "GnuPG",
     )?;
-    check_status(&output, "GnuPG failed to sign commit data")?;
+    check_status(&output, "GnuPG failed to sign commit data").map_err(|error| {
+        let lower = error.to_ascii_lowercase();
+        let help = if ["pinentry", "inappropriate ioctl", "no tty", "passphrase", "operation cancelled"].iter().any(|phrase| lower.contains(phrase)) {
+            "\nUnlock the key and check that gpg-agent uses a graphical pinentry. Desktop windows have no terminal for a passphrase prompt."
+        } else if lower.contains("no secret key") || lower.contains("unusable secret") {
+            "\nCheck the selected GnuPG installation and keyring. Connect your smart card if the signing key lives on one."
+        } else { "" };
+        format!("{error}{help}")
+    })?;
     validate_signature_status(&output.stderr)?;
     if !has_signature_armor(&output.stdout) {
         return Err("GnuPG returned a malformed OpenPGP signature".to_owned());
@@ -145,10 +156,11 @@ fn usable_program(path: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn validate_program(program: &Path) -> Result<(), String> {
-    let output = background_command(program)
-        .arg("--version")
-        .output()
-        .map_err(|error| error.to_string())?;
+    let output = probe_output(
+        background_command(program).arg("--version"),
+        "GnuPG version check",
+        2,
+    )?;
     if !output.status.success() {
         return Err(format!("exited with {}", output.status));
     }
@@ -258,6 +270,9 @@ fn find_on_path(
     };
 
     for directory in env::split_paths(&path) {
+        if !directory.is_absolute() {
+            continue;
+        }
         #[cfg(windows)]
         for extension in &extensions {
             let mut name = program.to_os_string();
@@ -286,7 +301,18 @@ fn find_on_path(
     None
 }
 
-fn git_for_windows_candidates(git: &Git) -> Result<Vec<PathBuf>, String> {
+fn installed_candidates(git: &Git) -> Result<Vec<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    if cfg!(target_os = "macos") {
+        return Ok([
+            "/opt/homebrew/bin/gpg",
+            "/usr/local/bin/gpg",
+            "/usr/local/MacGPG2/bin/gpg",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect());
+    }
     if !cfg!(windows) {
         return Ok(Vec::new());
     }
@@ -301,6 +327,17 @@ fn git_for_windows_candidates(git: &Git) -> Result<Vec<PathBuf>, String> {
     }
 
     let mut candidates = Vec::new();
+    for folder in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(root) = env::var_os(folder) {
+            let path = PathBuf::from(root)
+                .join("GnuPG")
+                .join("bin")
+                .join("gpg.exe");
+            if path.is_absolute() {
+                candidates.push(path);
+            }
+        }
+    }
     for root in roots {
         let starting_point = if root.is_file() {
             root.parent().unwrap_or(&root)
@@ -314,23 +351,91 @@ fn git_for_windows_candidates(git: &Git) -> Result<Vec<PathBuf>, String> {
     Ok(candidates)
 }
 
+/// A desktop launcher can expose a different keyring than a terminal.
+/// Keep a usable first result, then try other installed GnuPG programs only
+/// when no usable signing identity (or the requested key) was found.
+pub(crate) fn keyring(
+    git: &Git,
+    explicit: Option<&Path>,
+    requested: Option<&str>,
+) -> Result<(PathBuf, Vec<Description>), String> {
+    let program = discover(git, explicit)?;
+    let first = descriptions(&program);
+    let matches = |keys: &[Description]| {
+        keys.iter().any(|key| {
+            key.issue.is_empty() && requested.is_none_or(|value| value == key.fingerprint)
+        })
+    };
+    if explicit.is_some() || first.as_ref().is_ok_and(|keys| matches(keys)) {
+        return first.map(|keys| (program, keys));
+    }
+    let mut seen = HashSet::from([program.clone()]);
+    let mut candidates = Vec::new();
+    // A valid preferred installation may expose an empty keyring. A
+    // separately configured legacy program need not appear on PATH.
+    for key in ["gpg.openpgp.program", "gpg.program"] {
+        if let Ok(Some(value)) = git.global_config_value(key) {
+            let path = resolve_candidate(Path::new(&value));
+            if path.is_absolute() {
+                candidates.push(path);
+            }
+        }
+    }
+    for name in ["gpg", "gpg2"] {
+        find_on_path(OsStr::new(name), |path| {
+            candidates.push(path);
+            None
+        });
+    }
+    candidates.extend(installed_candidates(git).unwrap_or_default());
+    for path in candidates {
+        if !seen.insert(path.clone()) || !path.is_file() {
+            continue;
+        }
+        if let Ok(other) = usable_program(path) {
+            if let Ok(keys) = descriptions(&other) {
+                if matches(&keys) {
+                    return Ok((other, keys));
+                }
+            }
+        }
+    }
+    first.map(|keys| (program, keys))
+}
+
 /// Discover from user-level settings or the native picker. Opening a repo never
 /// launches the GnuPG path stored in its profile just to enumerate keys.
 pub fn signing_fingerprints(git: &Git, explicit: Option<&Path>) -> Result<Vec<String>, String> {
     let program = discover(git, explicit)?;
-    let output = background_command(program)
-        .args([
+    key::usable_fingerprints(&listing(&program)?)
+}
+
+pub(crate) struct Description {
+    pub fingerprint: String,
+    pub identities: Vec<String>,
+    pub signing_subkeys: Vec<String>,
+    pub issue: &'static str,
+}
+
+pub(crate) fn descriptions(program: &Path) -> Result<Vec<Description>, String> {
+    key::descriptions(&listing(program)?)
+}
+
+fn listing(program: &Path) -> Result<Vec<u8>, String> {
+    let output = probe_output(
+        background_command(program).args([
             "--batch",
             "--no-tty",
             "--with-colons",
             "--with-fingerprint",
             "--with-subkey-fingerprint",
             "--list-secret-keys",
-        ])
-        .output()
-        .map_err(|error| format!("Could not read local signing keys: {error}"))?;
+        ]),
+        "GnuPG key listing",
+        5,
+    )?;
     check_status(&output, "Could not read local signing keys")?;
-    key::usable_fingerprints(&output.stdout)
+    Ok(output.stdout)
 }
 
 #[cfg(test)]

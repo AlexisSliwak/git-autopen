@@ -1,0 +1,279 @@
+'use strict'
+
+// A lane names the next ancestor expected on that track. Reusing a free
+// slot leaves all unrelated branches vertical. Each edge ends at the exact
+// parent, including shared parents and merges with more than two parents.
+const commitGraph = (() => {
+  // Store only view coordinates and object IDs. Re-read Git on navigation
+  // and never resurrect an editor, verification result or reviewed request.
+  function bookmark(state) {
+    const {
+      scope,
+      order,
+      filter,
+      query,
+      data,
+      focus,
+      anchor,
+      scroll,
+      laneStart,
+    } = state
+    const local = state.searchMode === 'loaded' && !query
+    return {
+      request: { scope, order, filter, query },
+      snapshot: data.snapshot,
+      count: data.rows.length,
+      position: {
+        focus,
+        anchor,
+        scroll,
+        laneStart,
+        searchMode: local ? 'loaded' : filter || 'loaded',
+        search: local ? state.search : query,
+        type: ['verified', 'unverified'].includes(state.type)
+          ? 'all'
+          : state.type,
+        selected: new Set(state.selected),
+      },
+    }
+  }
+  async function restorePages(saved, data, read) {
+    if (data.snapshot !== saved.snapshot) return false
+    while (data.more && data.rows.length < saved.count) {
+      const page = await read({
+        ...saved.request,
+        offset: data.rows.length,
+        snapshot: saved.snapshot,
+      })
+      if (!page.rows.length || page.snapshot !== saved.snapshot)
+        throw new Error(
+          'History changed while restoring the previous view. Refresh the graph.',
+        )
+      data.rows.push(...page.rows)
+      data.more = page.more
+    }
+    const present = new Set(data.rows.map((row) => row.id))
+    return (
+      data.rows.length === saved.count &&
+      [...saved.position.selected].every((id) => present.has(id))
+    )
+  }
+  function layout(
+    rows,
+    {
+      more = false,
+      first = false,
+      filtered = false,
+      laneStart = 0,
+      laneSpan = 9,
+    } = {},
+  ) {
+    const lanes = [],
+      waiting = new Map()
+    const visible = new Set(rows.map((row) => row.id))
+    let colors = 0,
+      width = 1
+    const nextColor = () => colors++ % 8
+    const vacant = () => {
+      const i = lanes.indexOf(null)
+      return i < 0 ? lanes.length : i
+    }
+    const entries = rows.map((row, index) => {
+      // First-parent tracks can converge. Join them at the ancestor itself
+      // so a side branch cannot steal the main line several rows early.
+      const sources = waiting.get(row.id) || []
+      const incoming = !!sources.length
+      const column = incoming
+        ? sources.reduce((a, b) => Math.min(a, b))
+        : vacant()
+      const color = incoming ? lanes[column].color : nextColor()
+      const arrivals = sources.map((i) => ({
+        column: i,
+        color: lanes[i].color,
+      }))
+      waiting.delete(row.id)
+      for (const i of sources) lanes[i] = null
+      lanes[column] = null
+      const through = []
+      for (
+        let i = laneStart;
+        i < Math.min(lanes.length, laneStart + laneSpan);
+        i++
+      ) {
+        if (lanes[i]) through.push({ column: i, color: lanes[i].color })
+      }
+      const links = []
+      const distinct = new Set(row.parents)
+      let parentIndex = 0,
+        hidden = 0
+      for (const id of distinct) {
+        const primary = parentIndex++ === 0
+        if (
+          row.flags?.includes('shallow') ||
+          (!primary && first) ||
+          (!visible.has(id) && (!more || filtered))
+        ) {
+          hidden++
+          continue
+        }
+        let target = primary ? undefined : waiting.get(id)?.[0]
+        if (target === undefined) {
+          target = primary ? column : vacant()
+          lanes[target] = { id, color: primary ? color : nextColor() }
+          if (!waiting.has(id)) waiting.set(id, [])
+          waiting.get(id).push(target)
+        }
+        links.push({ id, column: target, color: lanes[target].color })
+      }
+      while (lanes.at(-1) === null) lanes.pop()
+      width = Math.max(width, column + 1, lanes.length)
+      return {
+        row,
+        index,
+        incoming,
+        column,
+        color,
+        arrivals,
+        through,
+        links,
+        hidden,
+      }
+    })
+    return { width, entries }
+  }
+
+  function filter(rows, query, kind, refs, profile, checks) {
+    const text = query.trim().toLocaleLowerCase()
+    const match = (item, who) =>
+      profile &&
+      item[who] === profile.name &&
+      item[who === 'author' ? 'email' : 'committerEmail'] === profile.email
+    const byId = new Map(rows.map((r) => [r.id, r]))
+    return rows.filter((row) => {
+      if (kind === 'merges' && row.parents.length < 2) return false
+      if (kind === 'roots' && row.parents.length) return false
+      if (kind === 'signed' && !row.signature) return false
+      if (kind === 'verified' && checks?.get(row.id) !== true) return false
+      if (kind === 'unverified' && checks?.get(row.id) !== false) return false
+      if (kind === 'unsigned' && row.signature) return false
+      if (
+        kind === 'empty' &&
+        (row.parents.length !== 1 ||
+          row.tree !== byId.get(row.parents[0])?.tree)
+      )
+        return false
+      if (kind === 'refs' && !refs.get(row.id)?.length) return false
+      if (
+        kind === 'mine' &&
+        !(
+          profile &&
+          ((profile.match !== 'committer' && match(row, 'author')) ||
+            (profile.match !== 'author' && match(row, 'committer')))
+        )
+      )
+        return false
+      if (!text) return true
+      return [
+        row.id,
+        row.message,
+        row.author,
+        row.email,
+        row.committer,
+        row.committerEmail,
+        ...(refs.get(row.id) || []).map((ref) => ref.name),
+      ].some((value) => value?.toLocaleLowerCase().includes(text))
+    })
+  }
+
+  function toggle(selection, rows, id, anchor, range = false) {
+    const result = new Set(selection)
+    const a = rows.findIndex((row) => row.id === anchor),
+      b = rows.findIndex((row) => row.id === id)
+    if (b < 0) return result
+    if (range && a >= 0) {
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++)
+        result.add(rows[i].id)
+    } else if (result.has(id)) result.delete(id)
+    else result.add(id)
+    return result
+  }
+
+  function timestamp(value) {
+    const [seconds, zone] = String(value).split(' ')
+    if (!/^\d+$/.test(seconds) || !/^[+-]\d{4}$/.test(zone)) return null
+    const date = new Date(Number(seconds) * 1000)
+    return Number.isFinite(+date) ? date : null
+  }
+  // Git's topological and date-order walks visit every child before its
+  // parents. First mark descendants of the lower endpoint in reverse,
+  // then follow only those edges from the upper endpoint. This avoids
+  // swallowing unrelated rows interleaved by the graph walk.
+  function ancestry(rows, selected, first = false) {
+    const endpoints = rows.filter((row) => selected.has(row.id))
+    if (endpoints.length !== 2)
+      throw new Error('Select the two endpoints of a commit range.')
+    const [tip, base] = endpoints
+    const connects = new Set([base.id])
+    const parents = (row) => (first ? row.parents.slice(0, 1) : row.parents)
+    for (let i = rows.indexOf(base) - 1; i >= 0; i--) {
+      const row = rows[i]
+      if (
+        !row.flags?.includes('shallow') &&
+        parents(row).some((parent) => connects.has(parent))
+      )
+        connects.add(row.id)
+      if (row === tip) break
+    }
+    if (!connects.has(tip.id))
+      throw new Error(
+        first
+          ? 'These commits do not share a loaded first-parent path.'
+          : 'There is no loaded ancestry path between those commits. Clear filters or choose different endpoints.',
+      )
+    const result = new Set([tip.id])
+    for (const row of rows) {
+      if (row === base) break
+      if (result.has(row.id))
+        for (const id of parents(row)) if (connects.has(id)) result.add(id)
+    }
+    return result
+  }
+  function localDate(value) {
+    const date = timestamp(value)
+    if (!date) return ''
+    const zone = value.split(' ')[1]
+    const offset =
+      (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(3))) *
+      (zone[0] === '-' ? -1 : 1)
+    const local = new Date(+date + offset * 60000)
+    if (!Number.isFinite(+local)) return ''
+    return local.toISOString().slice(0, 19)
+  }
+  function gitDate(value, zone) {
+    if (!/^(?:[+-](?:0\d|1[0-3])[0-5]\d|[+-]1400)$/.test(zone))
+      throw new Error('Use a UTC offset such as +0530 or -0800.')
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?$/.test(value))
+      throw new Error('Choose a full date and time.')
+    const date = new Date(value + zone.slice(0, 3) + ':' + zone.slice(3))
+    const result = Math.floor(+date / 1000) + ' ' + zone
+    if (
+      !Number.isFinite(+date) ||
+      +date < 0 ||
+      localDate(result) !== (value.length === 16 ? value + ':00' : value)
+    )
+      throw new Error('Choose a valid date after the Unix epoch.')
+    return result
+  }
+  return {
+    layout,
+    filter,
+    toggle,
+    ancestry,
+    timestamp,
+    localDate,
+    gitDate,
+    bookmark,
+    restorePages,
+  }
+})()
+if (typeof module !== 'undefined') module.exports = commitGraph

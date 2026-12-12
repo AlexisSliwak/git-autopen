@@ -1,5 +1,12 @@
+use crate::ssh::SshKey;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Signer {
+    OpenPgp(PathBuf),
+    Ssh(SshKey),
+}
 
 pub const CONFIG_KEY: &str = "autopen.profile";
 
@@ -35,20 +42,83 @@ pub struct Profile {
     pub email: String,
     pub fingerprint: String,
     pub match_field: MatchField,
-    pub gpg_program: PathBuf,
+    pub signer: Signer,
 }
 
 impl Profile {
+    pub fn gpg_program(&self) -> Result<&std::path::Path, String> {
+        match &self.signer {
+            Signer::OpenPgp(program) => Ok(program),
+            Signer::Ssh(_) => Err("Choose a GnuPG executable or use automatic discovery.".into()),
+        }
+    }
+
+    pub fn ready(mut self) -> Result<Self, String> {
+        match self.signer {
+            Signer::OpenPgp(program) => {
+                self.signer = Signer::OpenPgp(crate::gpg::compatible_program_path(program)?);
+            }
+            Signer::Ssh(ref key) => key.validate(&self.fingerprint)?,
+        }
+        Ok(self)
+    }
+
+    pub fn display_program(&self) -> String {
+        match &self.signer {
+            Signer::OpenPgp(program) => program.display().to_string(),
+            Signer::Ssh(key) => key.label(),
+        }
+    }
+
+    pub fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        match &self.signer {
+            Signer::OpenPgp(program) => {
+                crate::gpg::sign_payload(program, &self.fingerprint, payload)
+            }
+            Signer::Ssh(key) => key.sign(payload),
+        }
+    }
+
+    /// A lossless hint for profile transfers. The display path may contain
+    /// replacement characters, so it must never be used to select a program.
+    pub fn encoded_program(&self) -> Result<String, String> {
+        if let Signer::Ssh(key) = &self.signer {
+            return Ok(format!("ssh:{}", key.mode()));
+        }
+        let (path_encoding, path) = encode_os_path(self.gpg_program()?.as_os_str())?;
+        Ok(format!("{path_encoding}:{path}"))
+    }
+
     pub fn encode(&self) -> Result<String, String> {
-        let (path_encoding, path) = encode_os_path(self.gpg_program.as_os_str())?;
+        if let Signer::Ssh(key) = &self.signer {
+            let source = match &key.file {
+                None => "agent".to_string(),
+                Some(path) => {
+                    let (encoding, bytes) = encode_os_path(path.as_os_str())?;
+                    format!("{encoding}:{bytes}")
+                }
+            };
+            let fingerprint = self
+                .fingerprint
+                .strip_prefix("SHA256:")
+                .ok_or("Invalid SSH fingerprint")?;
+            return Ok(format!(
+                "v3:{}:{}:{}:{}:{}:{}",
+                encode_hex(self.name.as_bytes()),
+                encode_hex(self.email.as_bytes()),
+                fingerprint,
+                self.match_field.as_str(),
+                encode_hex(key.public.as_bytes()),
+                source
+            ));
+        }
         Ok(format!(
-            "v2:{}:{}:{}:{}:{}:{}",
+            "v2:{}:{}:{}:{}:{}",
             encode_hex(self.name.as_bytes()),
             encode_hex(self.email.as_bytes()),
             self.fingerprint,
             self.match_field.as_str(),
-            path_encoding,
-            path
+            self.encoded_program()?
         ))
     }
 
@@ -58,6 +128,31 @@ impl Profile {
         let [version, name, email, fingerprint, rest @ ..] = fields.as_slice() else {
             return Err(malformed.to_owned());
         };
+        if *version == "v3" {
+            let [field, public, source @ ..] = rest else {
+                return Err(malformed.into());
+            };
+            let name = decode_utf8(name, "name")?;
+            let email = decode_utf8(email, "email")?;
+            validate_identity(&name, &email)?;
+            let file = match source {
+                ["agent"] => None,
+                [encoding, path] => Some(PathBuf::from(decode_os_path(encoding, path)?)),
+                _ => return Err(malformed.into()),
+            };
+            let key = SshKey::new(decode_utf8(public, "SSH public key")?, file)?;
+            let fingerprint = format!("SHA256:{fingerprint}");
+            if !crate::ssh::valid_fingerprint(fingerprint.as_bytes()) {
+                return Err("Invalid SSH fingerprint".into());
+            }
+            return Ok(Self {
+                name,
+                email,
+                fingerprint,
+                match_field: MatchField::parse(field)?,
+                signer: Signer::Ssh(key),
+            });
+        }
         let (match_field, encoding, path) = match (*version, rest) {
             ("v1", [encoding, path]) => (MatchField::Committer, encoding, path),
             ("v2", [field, encoding, path]) => (
@@ -81,7 +176,7 @@ impl Profile {
             email,
             fingerprint,
             match_field,
-            gpg_program,
+            signer: Signer::OpenPgp(gpg_program),
         })
     }
 }
@@ -132,7 +227,7 @@ pub fn normalize_fingerprint(value: &str) -> Result<String, String> {
     Ok(compact.to_ascii_uppercase())
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -142,12 +237,12 @@ fn encode_hex(bytes: &[u8]) -> String {
     encoded
 }
 
-fn decode_utf8(encoded: &str, label: &str) -> Result<String, String> {
+pub fn decode_utf8(encoded: &str, label: &str) -> Result<String, String> {
     String::from_utf8(decode_hex(encoded, label)?)
         .map_err(|_| format!("stored {label} is not valid UTF-8"))
 }
 
-fn decode_hex(encoded: &str, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_hex(encoded: &str, label: &str) -> Result<Vec<u8>, String> {
     if encoded.len() % 2 != 0 {
         return Err(format!("stored {label} has malformed hexadecimal encoding"));
     }
@@ -241,7 +336,36 @@ mod tests {
             email: "test+公開@example.test".to_owned(),
             fingerprint: "0123456789012345678901234567890123456789".to_owned(),
             match_field: MatchField::Author,
-            gpg_program: PathBuf::from("C:\\Program Files\\Git\\usr\\bin\\gpg.exe"),
+            signer: Signer::OpenPgp(PathBuf::from("C:\\Program Files\\Git\\usr\\bin\\gpg.exe")),
+        }
+    }
+
+    #[test]
+    fn ssh_profiles_preserve_case_and_require_a_public_line_and_unambiguous_source() {
+        let mut profile = sample_profile();
+        profile.fingerprint = format!("SHA256:{}", "Aa0/+".repeat(8) + "aBa");
+        let file = std::env::temp_dir()
+            .join("testing 部門")
+            .join("git identity.pub");
+        for source in [None, Some(file.clone())] {
+            let key = SshKey::new("ssh-ed25519 AQIDBA==".into(), source).unwrap();
+            profile.signer = Signer::Ssh(key);
+            let encoded = profile.encode().unwrap();
+            assert!(encoded.starts_with("v3:"));
+            assert_eq!(Profile::decode(&encoded).unwrap(), profile);
+            assert!(Profile::decode(&format!("{encoded}:agent")).is_err());
+            assert!(Profile::decode(&encoded.replace("aBa", "aB")).is_err());
+        }
+        for public in [
+            "ssh-ed25519 AQIDBA== comment",
+            "ssh-ed25519 abc\nssh-rsa abc",
+            "-----BEGIN PRIVATE KEY-----",
+            "ssh-rsa \\\"bad\\\"",
+        ] {
+            assert!(SshKey::new(public.into(), None).is_err());
+        }
+        for path in [file.with_extension(""), PathBuf::from("id_ed25519.pub")] {
+            assert!(SshKey::new("ssh-rsa AQIDBA==".into(), Some(path)).is_err());
         }
     }
 
@@ -298,9 +422,13 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let mut profile = sample_profile();
-        profile.gpg_program = PathBuf::from(OsString::from_vec(vec![
+        profile.signer = Signer::OpenPgp(PathBuf::from(OsString::from_vec(vec![
             b'/', b't', b'm', b'p', b'/', b'g', b'p', b'g', 0xff,
-        ]));
+        ])));
+        assert_eq!(
+            profile.encoded_program().unwrap(),
+            "unix:2F746D702F677067FF"
+        );
         assert_eq!(
             Profile::decode(&profile.encode().unwrap()).unwrap(),
             profile
@@ -313,7 +441,7 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
 
         let mut profile = sample_profile();
-        profile.gpg_program = PathBuf::from(OsString::from_wide(&[
+        profile.signer = Signer::OpenPgp(PathBuf::from(OsString::from_wide(&[
             b'C' as u16,
             b':' as u16,
             b'\\' as u16,
@@ -322,7 +450,11 @@ mod tests {
             b'e' as u16,
             b'x' as u16,
             b'e' as u16,
-        ]));
+        ])));
+        assert_eq!(
+            profile.encoded_program().unwrap(),
+            "windows:43003A005C0000D82E00650078006500"
+        );
         assert_eq!(
             Profile::decode(&profile.encode().unwrap()).unwrap(),
             profile
@@ -537,7 +669,7 @@ mod tests {
     #[test]
     fn legacy_profiles_retain_committer_matching() {
         let profile = sample_profile();
-        let (encoding, path) = encode_os_path(profile.gpg_program.as_os_str()).unwrap();
+        let (encoding, path) = encode_os_path(profile.gpg_program().unwrap().as_os_str()).unwrap();
         let encoded = format!(
             "v1:{}:{}:{}:{}:{}",
             encode_hex(profile.name.as_bytes()),

@@ -4,6 +4,54 @@ use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 
+/// Public keys, allowed-signers lists and detached signatures only. Never
+/// stage a private key, passphrase or commit payload in the temp directory.
+pub(crate) struct PublicFile(pub std::path::PathBuf);
+
+impl PublicFile {
+    pub(crate) fn create(bytes: &[u8]) -> Result<Self, String> {
+        use std::fs::OpenOptions;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "autopen-{}-{now}-{}.pub",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if !path.is_absolute() {
+            return Err(
+                "Select an absolute temporary directory for signature verification.".into(),
+            );
+        }
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|error| format!("Could not create a temporary verification file: {error}"))?;
+        let guard = Self(path);
+        let result = file.write_all(bytes);
+        drop(file);
+        result.map_err(|error| format!("Could not prepare signature verification: {error}"))?;
+        Ok(guard)
+    }
+}
+
+impl Drop for PublicFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Git and GnuPG run behind a desktop window. Graphical pinentry remains
 /// available, but console subprocesses should not open a terminal per commit.
 pub fn background_command(program: impl AsRef<OsStr>) -> Command {
@@ -42,6 +90,142 @@ pub fn bounded_line(reader: &mut impl BufRead, limit: u64) -> std::io::Result<Ve
     let mut line = Vec::new();
     reader.take(limit).read_until(b'\n', &mut line)?;
     Ok(line)
+}
+
+/// Only for noninteractive discovery. A stalled agent must not prevent the
+/// user from choosing a different key. Signing and device prompts never use
+/// this deadline. Kill and reap only the child we started.
+pub(crate) fn probe_output(
+    command: &mut Command,
+    label: &str,
+    seconds: u64,
+) -> Result<Output, String> {
+    use std::io;
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    fn collect(
+        stream: Option<impl Read + Send + 'static>,
+        limit: u64,
+    ) -> io::Result<Receiver<io::Result<Vec<u8>>>> {
+        let pipe = stream.ok_or_else(|| io::Error::other("missing discovery pipe"))?;
+        let (send, receive) = mpsc::sync_channel(1);
+        // Separate readers avoid a full stderr pipe blocking stdout. The
+        // deadline also covers pipes inherited by another process.
+        std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .and_then(|length| {
+                    if length as u64 > limit {
+                        Err(io::Error::other("discovery response is too large"))
+                    } else {
+                        Ok(bytes)
+                    }
+                });
+            let _ = send.send(result);
+        })?;
+        Ok(receive)
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{label}: {error}"))?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out. Check the agent and refresh local keys.",
+        )
+    };
+    let read = |pipe: Receiver<io::Result<Vec<u8>>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => timed_out(),
+                RecvTimeoutError::Disconnected => io::Error::other("discovery reader stopped"),
+            })?
+    };
+    let result = (|| -> io::Result<Output> {
+        let stdout = collect(child.stdout.take(), 8 * 1024 * 1024)?;
+        let stderr = collect(child.stderr.take(), 64 * 1024)?;
+        let stdout = read(stdout)?;
+        let stderr = read(stderr)?;
+        // A client may close its output streams before exiting.
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.map_err(|error| format!("{label}: {error}"))
+}
+
+/// Read at most one bounded page of a potentially very large local Git diff.
+/// Drain diagnostics at the same time, including on a truncated result.
+pub(crate) fn bounded_output(
+    command: &mut Command,
+    limit: usize,
+    label: &str,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{label}: {error}"))?;
+    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{label}: failed to open output pipes"));
+    };
+    let mut bytes = Vec::new();
+    let diagnostics = std::thread::Builder::new()
+        .spawn(move || {
+            let mut detail = Vec::new();
+            let _ = stderr.by_ref().take(8192).read_to_end(&mut detail);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            detail
+        })
+        .map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("{label}: {error}")
+        })?;
+    let read = stdout.take(limit as u64 + 1).read_to_end(&mut bytes);
+    let truncated = bytes.len() > limit;
+    if truncated || read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let detail = diagnostics
+        .join()
+        .map_err(|_| format!("{label}: could not collect diagnostics"))?;
+    read.map_err(|error| format!("{label}: {error}"))?;
+    let status = status.map_err(|error| format!("{label}: {error}"))?;
+    if !status.success() && !truncated {
+        return Err(format!(
+            "{label}: {}",
+            String::from_utf8_lossy(&detail).trim()
+        ));
+    }
+    bytes.truncate(limit);
+    Ok((bytes, truncated))
 }
 
 pub fn check_status(output: &Output, context: impl std::fmt::Display) -> Result<(), String> {

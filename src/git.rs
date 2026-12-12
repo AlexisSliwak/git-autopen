@@ -8,12 +8,17 @@ use crate::process::check_status;
 use crate::profile::{CONFIG_KEY, Profile};
 
 mod batch;
+mod browse;
+mod navigate;
 mod repository;
 mod transaction;
+mod trees;
+pub(crate) use trees::{PendingTrees, TreeBuilder};
 mod verify;
 mod walk;
 mod write;
 pub use batch::BatchCatFile;
+pub use browse::GraphQuery;
 use write::CommitWriter;
 
 #[derive(Clone, Debug)]
@@ -110,11 +115,15 @@ impl Git {
     }
 
     pub fn optional_profile(&self) -> Result<Option<Profile>, String> {
-        let Some(bytes) = self.profile_bytes()? else {
+        Self::decode_profile(self.profile_bytes()?.as_deref())
+    }
+
+    pub(crate) fn decode_profile(bytes: Option<&[u8]>) -> Result<Option<Profile>, String> {
+        let Some(bytes) = bytes else {
             return Ok(None);
         };
         let text =
-            String::from_utf8(bytes).map_err(|_| format!("{CONFIG_KEY} is not valid UTF-8"))?;
+            std::str::from_utf8(bytes).map_err(|_| format!("{CONFIG_KEY} is not valid UTF-8"))?;
         let values: Vec<_> = text.lines().collect();
         if values.len() != 1 {
             return Err(format!(
@@ -135,6 +144,18 @@ impl Git {
             format_args!("could not read global Git configuration {key}"),
         )?;
         parse_null_config_value(output.stdout, key).map(Some)
+    }
+
+    /// Identity and display hints only. Never use an effective (possibly
+    /// repository-local) setting as a program or a path to open.
+    pub(crate) fn config_hint(&self, key: &str) -> String {
+        self.capture_config(&["--null", "--get", key])
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| parse_null_config_value(output.stdout, key).ok())
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| value.len() <= 16_384 && !value.chars().any(char::is_control))
+            .unwrap_or_default()
     }
 
     pub fn exec_path(&self) -> Result<Option<OsString>, String> {
@@ -277,6 +298,17 @@ impl Git {
         new_tip: &str,
         receipt: Option<&Path>,
     ) -> Result<String, String> {
+        self.publish_tip(branch, old_tip, new_tip, receipt, None)
+    }
+
+    pub(crate) fn publish_tip(
+        &self,
+        branch: &str,
+        old_tip: &str,
+        new_tip: &str,
+        receipt: Option<&Path>,
+        source_backup: Option<&str>,
+    ) -> Result<String, String> {
         let branch_name = branch
             .strip_prefix("refs/heads/")
             .ok_or_else(|| format!("unsupported branch ref {branch:?}"))?;
@@ -288,7 +320,16 @@ impl Git {
             "refs/git-autopen/backups/{timestamp}-{}/{branch_name}",
             std::process::id()
         );
-        transaction::update(self, branch, old_tip, new_tip, &backup, receipt).map_err(|error| {
+        transaction::update(
+            self,
+            branch,
+            old_tip,
+            new_tip,
+            &backup,
+            receipt,
+            source_backup,
+        )
+        .map_err(|error| {
             format!("ref transaction for {branch} and backup {backup} failed: {error}")
         })?;
         Ok(backup)
@@ -315,6 +356,12 @@ impl Git {
         let output = self.capture(args)?;
         check_status(&output, "Git command failed")?;
         parse_one_line(output.stdout, "Git output")
+    }
+
+    pub(crate) fn digest(&self, input: &[u8]) -> Result<String, String> {
+        let output = self.capture_with_input(&["hash-object", "--no-filters", "--stdin"], input)?;
+        check_status(&output, "Could not identify the reviewed changes")?;
+        parse_oid_output(output.stdout)
     }
 
     fn capture_with_input(&self, args: &[&str], input: &[u8]) -> Result<Output, String> {
@@ -377,7 +424,7 @@ fn parse_oid_output(output: Vec<u8>) -> Result<String, String> {
     Ok(oid)
 }
 
-fn validate_oid(oid: &str) -> Result<(), String> {
+pub(crate) fn validate_oid(oid: &str) -> Result<(), String> {
     if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!("Git returned an invalid object ID {oid:?}"));
     }
@@ -454,8 +501,9 @@ fn parse_signature_verification(output: &[u8]) -> Result<Option<&[u8]>, String> 
     if fingerprint.is_empty() {
         return Err("Git returned a good signature status without a fingerprint".to_owned());
     }
-    if !matches!(fingerprint.len(), 40 | 64)
-        || !fingerprint.iter().all(|byte| byte.is_ascii_hexdigit())
+    if !crate::ssh::valid_fingerprint(fingerprint)
+        && (!matches!(fingerprint.len(), 40 | 64)
+            || !fingerprint.iter().all(|byte| byte.is_ascii_hexdigit()))
     {
         return Err("Git returned an invalid signing fingerprint".to_owned());
     }

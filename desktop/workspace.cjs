@@ -12,6 +12,7 @@ const {
 } = require('node:fs/promises')
 const { constants } = require('node:fs')
 const path = require('node:path')
+const history = require('./history.cjs')
 const exec = promisify(execFile)
 
 async function engineEnvironment() {
@@ -62,20 +63,40 @@ function nativeEngine(executable) {
     const env = await engineEnvironment()
     let stdout
     try {
-      const result = await exec(executable, [action, ...args], {
+      const editing = action === 'edit-preview' || action === 'edit-apply'
+      const input = editing ? args.pop() : null
+      const processResult = exec(executable, [action, ...args], {
         cwd,
         env,
         encoding: 'utf8',
         windowsHide: true,
         maxBuffer: 16 * 1024 * 1024,
+        ...(action === 'discover-keys' ? { timeout: 20000 } : {}),
       })
-      stdout = result.stdout
+      if (editing) {
+        // An early refusal can close the pipe. Prefer the engine's actionable
+        // error in that case. A short write can never count as a valid preview.
+        let pipeError
+        processResult.child.stdin.once('error', (error) => {
+          pipeError = error
+        })
+        processResult.child.stdin.end(input)
+        const result = await processResult
+        if (pipeError) throw pipeError
+        stdout = result.stdout
+      } else {
+        stdout = (await processResult).stdout
+      }
     } catch (error) {
       if (error.code === 2 && error.stderr?.trim())
         throw new Error(error.stderr.trim())
-      if (action === 'apply')
+      if (action === 'discover-keys' && error.killed)
         throw new Error(
-          'The signing engine stopped before confirming the result. Inspect the current branch and Backups before retrying.',
+          'Key discovery timed out. Check your GPG and SSH agents, then refresh. You can still enter a GPG fingerprint manually.',
+        )
+      if (['apply', 'edit-apply', 'reverse-apply'].includes(action))
+        throw new Error(
+          'The history engine stopped before confirming the result. Inspect the current branch and Backups before retrying.',
         )
       throw new Error(
         error.code === 'ENOENT'
@@ -144,6 +165,7 @@ class Workspace {
     this.repo = null
     this.review = null
     this.pending = null
+    this.reversal = null
   }
   async load() {
     try {
@@ -169,8 +191,42 @@ class Workspace {
     await rename(this.storage + '.tmp', this.storage)
     this.recent = recent
   }
-  async open(dir, { recent = false } = {}) {
-    const [binding, ...fields] = await this.engine(dir, 'inspect')
+  projectKey() {
+    if (!this.repo) return null
+    return createHash('sha256')
+      .update(this.folderId + '\0' + this.binding)
+      .digest('hex')
+  }
+  session() {
+    if (!this.repo || this.recent[0] !== this.repo.dir) return null
+    return {
+      dir: this.repo.dir,
+      binding: this.binding,
+      folderId: this.folderId,
+    }
+  }
+  async restore(saved) {
+    if (
+      !saved ||
+      typeof saved.dir !== 'string' ||
+      saved.dir !== this.recent[0] ||
+      typeof saved.binding !== 'string' ||
+      !saved.binding ||
+      saved.binding.length > 512 ||
+      saved.binding.includes('\0') ||
+      (await folderId(saved.dir)) !== saved.folderId
+    )
+      throw new Error(
+        'The last workspace changed. Choose the trusted folder again with Open repository.',
+      )
+    return this.open(saved.dir, { recent: true, saved })
+  }
+  async open(dir, { recent = false, saved } = {}) {
+    const [binding, ...fields] = await this.engine(
+      dir,
+      'inspect',
+      ...(saved ? [saved.binding] : []),
+    )
     const repo = repositoryFrom(fields)
     if (recent && repo.dir !== dir)
       throw new Error(
@@ -179,6 +235,10 @@ class Workspace {
     const receipt = recoveryPath(this.storage, repo.dir)
     const pending = await readRecovery(receipt)
     const id = await folderId(repo.dir)
+    if (saved && (id !== saved.folderId || binding !== saved.binding))
+      throw new Error(
+        'The last repository changed. Open it again from the folder picker.',
+      )
     await this.remember(
       [repo.dir, ...this.recent.filter((entry) => entry !== repo.dir)].slice(
         0,
@@ -191,6 +251,7 @@ class Workspace {
     this.receipt = receipt
     this.pending = pending
     this.review = null
+    this.reversal = null
     return this.state()
   }
   async request(action, ...args) {
@@ -216,6 +277,7 @@ class Workspace {
       })),
       repo: this.repo,
       pending: this.pending,
+      reversal: this.reversal,
     }
   }
   directory() {
@@ -239,7 +301,7 @@ class Workspace {
       data.fingerprint,
       data.match,
       data.mode,
-      data.mode === 'pick' ? program || '' : '',
+      ['pick', 'ssh-pick'].includes(data.mode) ? program || '' : '',
     )
     this.repo = await this.inspect()
     return this.state()
@@ -267,9 +329,9 @@ class Workspace {
   }
   async apply(confirm) {
     const review = this.review
-    if (!review || !review.summary.toSign)
+    if (!review || review.input || !review.summary.toSign)
       throw new Error('Run a fresh preview before signing.')
-    if (this.pending)
+    if (this.pending || (this.pending = await readRecovery(this.receipt)))
       throw new Error(
         'Inspect the previous signing outcome before signing again.',
       )
@@ -294,7 +356,105 @@ class Workspace {
       )
     await unlink(this.receipt)
     this.pending = null
+    this.reversal = { branch, tip, newTip, backup, redo: false }
     return summary
+  }
+  async previewEdits(change) {
+    this.review = null
+    const input = history.editInput(change)
+    const fields = await this.request('edit-preview', input)
+    const summary = history.summary(fields)
+    const repo = await this.inspect()
+    if (
+      summary.branch !== change.branch ||
+      summary.tip !== change.tip ||
+      'refs/heads/' + repo.branch !== summary.branch ||
+      summary.operation !== change.operation ||
+      summary.selected !== change.edits.length ||
+      (summary.signatures + summary.removals &&
+        summary.fingerprint !== repo.profile?.fingerprint)
+    )
+      throw new Error(
+        'The branch, profile or proposed changes changed. Refresh history and preview again.',
+      )
+    this.repo = repo
+    this.review = { summary, input, header: fields.slice(0, 14) }
+    return { summary, ...this.state() }
+  }
+  async applyEdits(confirm) {
+    const review = this.review
+    if (!review?.input || !review.summary.affected)
+      throw new Error('Run a fresh edit preview before rewriting history.')
+    if (this.pending || (this.pending = await readRecovery(this.receipt)))
+      throw new Error('Inspect the previous outcome before editing again.')
+    if (!(await confirm(review.summary))) return null
+    this.review = null
+    let fields
+    try {
+      fields = await this.request(
+        'edit-apply',
+        review.summary.token,
+        this.receipt,
+        review.input,
+      )
+    } finally {
+      this.pending = await readRecovery(this.receipt)
+    }
+    const [newTip, backup] = fields.slice(14)
+    const { branch, tip } = review.summary
+    if (
+      fields.length !== 16 ||
+      !isDeepStrictEqual(fields.slice(0, 14), review.header) ||
+      !isDeepStrictEqual(this.pending, { branch, tip, newTip, backup })
+    )
+      throw new Error(
+        'The engine did not confirm the edit. Inspect the branch and backups before retrying.',
+      )
+    await unlink(this.receipt)
+    this.pending = null
+    this.reversal = { branch, tip, newTip, backup, redo: false }
+    return { branch, tip, newTip, backup, affected: review.summary.affected }
+  }
+  // Only the last completely confirmed operation in this open folder is
+  // reversible. No ref name, target or direction comes from the renderer.
+  async reverse(confirm) {
+    const prior = this.reversal
+    if (!prior)
+      throw new Error('There is no confirmed rewrite to undo in this session.')
+    if (this.pending || (this.pending = await readRecovery(this.receipt)))
+      throw new Error('Inspect the previous outcome before restoring history.')
+    const { branch, newTip: tip, tip: newTip, backup: source, redo } = prior
+    const request = [branch, tip, source, newTip]
+    const checked = await this.request('reverse-preview', ...request)
+    if (!isDeepStrictEqual(checked, request))
+      throw new Error(
+        'The backup or branch changed. Inspect Backups before retrying.',
+      )
+    if (!(await confirm({ ...prior }))) return null
+    if (this.reversal !== prior)
+      throw new Error('The workspace changed during confirmation.')
+    this.review = null
+    let fields
+    try {
+      fields = await this.request('reverse-apply', ...request, this.receipt)
+    } finally {
+      this.pending = await readRecovery(this.receipt)
+      if (this.pending) this.reversal = null
+    }
+    const backup = fields[4]
+    if (
+      fields.length !== 5 ||
+      backup === source ||
+      !isDeepStrictEqual(fields.slice(0, 4), request) ||
+      !isDeepStrictEqual(this.pending, { branch, tip, newTip, backup })
+    )
+      throw new Error(
+        'The engine did not confirm restoration. Inspect the branch and backups before retrying.',
+      )
+    await unlink(this.receipt)
+    this.pending = null
+    this.reversal = { branch, tip, newTip, backup, redo: !redo }
+    return this.state()
   }
   async acknowledge(confirm) {
     const pending = this.pending
@@ -308,6 +468,7 @@ class Workspace {
     await unlink(this.receipt)
     this.pending = null
     this.review = null
+    this.reversal = null
     return this.state()
   }
 }
@@ -321,6 +482,7 @@ function repositoryFrom([
   fingerprint,
   match,
   program,
+  encodedProgram,
 ]) {
   if (!root || !path.isAbsolute(root) || profileError === undefined)
     throw new Error('Incomplete repository information.')
@@ -330,7 +492,9 @@ function repositoryFrom([
     name: path.basename(dir) || dir,
     branch,
     profileError,
-    profile: name ? { name, email, fingerprint, match, program } : null,
+    profile: name
+      ? { name, email, fingerprint, match, program, encodedProgram }
+      : null,
   }
 }
 
@@ -351,7 +515,8 @@ function summaryFrom(fields) {
     newTip,
     backup,
   ] = fields
-  const [, encodedName, encodedEmail, fingerprint, match] = profile.split(':')
+  const [version, encodedName, encodedEmail, key, match] = profile.split(':')
+  const fingerprint = version === 'v3' ? 'SHA256:' + key : key
   return {
     branch,
     tip,

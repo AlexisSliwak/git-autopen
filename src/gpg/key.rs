@@ -15,6 +15,61 @@ struct KeyRecord {
 struct KeyBundle {
     primary: KeyRecord,
     subkeys: Vec<KeyRecord>,
+    identities: Vec<String>,
+}
+
+pub(super) fn descriptions(listing: &[u8]) -> Result<Vec<super::Description>, String> {
+    let mut keys = Vec::new();
+    for bundle in parse_listing(listing)? {
+        let issue = if !bundle.primary.valid {
+            "Revoked, expired or disabled"
+        } else if !(bundle.primary.aggregate_signing || bundle.primary.signing) {
+            "No signing capability"
+        } else if !has_signing_material(&bundle) {
+            "Signing material unavailable"
+        } else {
+            ""
+        };
+        keys.push(super::Description {
+            fingerprint: bundle
+                .primary
+                .fingerprint
+                .ok_or("Missing primary fingerprint")?,
+            identities: bundle.identities,
+            signing_subkeys: bundle
+                .subkeys
+                .into_iter()
+                .filter(|key| key.signing && key.valid && key.secret_available)
+                .filter_map(|key| key.fingerprint)
+                .collect(),
+            issue,
+        });
+    }
+    Ok(keys)
+}
+
+fn uid(bytes: &[u8]) -> String {
+    let mut decoded = Vec::new();
+    let mut input = bytes;
+    while let Some((&byte, rest)) = input.split_first() {
+        input = rest;
+        if byte == b'\\' && input.starts_with(b"x") && input.len() >= 3 {
+            if let Some(value) = std::str::from_utf8(&input[1..3])
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())
+            {
+                decoded.push(value);
+                input = &input[3..];
+                continue;
+            }
+        }
+        decoded.push(byte);
+    }
+    String::from_utf8_lossy(&decoded)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect()
 }
 
 pub(super) fn validate_listing(listing: &[u8], requested: &str) -> Result<(), String> {
@@ -86,7 +141,20 @@ fn parse_listing(listing: &[u8]) -> Result<Vec<KeyBundle>, String> {
                 bundles.push(KeyBundle {
                     primary: parse_key_record(fields()?),
                     subkeys: Vec::new(),
+                    identities: Vec::new(),
                 });
+            }
+            b"uid" => {
+                let mut fields = raw_fields.split(|byte| *byte == b':');
+                if matches!(fields.next(), Some(b"r" | b"e" | b"d" | b"i")) {
+                    continue;
+                }
+                if let (Some(bundle), Some(raw)) = (bundles.last_mut(), fields.nth(7)) {
+                    let value = uid(raw);
+                    if !value.is_empty() && bundle.identities.len() < 32 {
+                        bundle.identities.push(value);
+                    }
+                }
             }
             b"ssb" => {
                 let bundle = bundles
@@ -191,6 +259,26 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_preserve_valid_aliases_and_skip_revoked_or_expired_user_ids() {
+        let listing = format!(
+            "{}uid:u::::::::Zo\\xc3\\xab\\x3a One <one@example.org>:\nuid:r::::::::Revoked:\nuid:e::::::::Old:\nuid:u::::::::Two\\x0a <two@example.org>:\n{}{}",
+            primary("u", "cSC", "#", PRIMARY),
+            subkey("u", "s", "+", SUBKEY),
+            primary("r", "sS", "+", OTHER_PRIMARY)
+        );
+        let keys = descriptions(listing.as_bytes()).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(
+            keys[0].identities,
+            ["Zoë: One <one@example.org>", "Two <two@example.org>"]
+        );
+        assert_eq!(keys[0].signing_subkeys, [SUBKEY]);
+        assert_eq!(keys[0].issue, "");
+        assert!(keys[1].issue.contains("Revoked"));
+    }
+
+    #[test]
+
     fn accepts_usable_primary_signing_key() {
         let listing = format!(
             "{}uid:u::::::::Autopen Test <autopen@example.test>:\n",

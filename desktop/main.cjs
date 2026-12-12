@@ -5,15 +5,24 @@ const {
   dialog,
   Menu,
   clipboard,
+  screen,
 } = require('electron')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { Workspace, nativeEngine } = require('./workspace.cjs')
+const { Controls, confirm } = require('./controls.cjs')
+const { windowBounds } = require('./session.cjs')
+const history = require('./history.cjs')
 
 const documentPath = path.join(__dirname, 'renderer', 'index.html')
 const documentUrl = pathToFileURL(documentPath).href
-let win, workspace, chosenProgram
+let win, workspace, chosenProgram, chosenPublic, controls
 let busy = false
+let closing = false
+let quitting = false
+let dirty = false
+let editingHistory = false
+let detailReads = 0
 const active = () => win && !win.isDestroyed()
 const engineName =
   'autopen-engine' + (process.platform === 'win32' ? '.exe' : '')
@@ -24,20 +33,28 @@ const executable = path.join(
 )
 const engine = nativeEngine(executable)
 
+function trusted(event) {
+  return (
+    active() &&
+    event.sender === win.webContents &&
+    event.senderFrame === win.webContents.mainFrame &&
+    event.senderFrame?.url === documentUrl
+  )
+}
+
 function handle(channel, action) {
   ipcMain.handle('autopen:' + channel, async (event, ...args) => {
-    if (
-      !active() ||
-      event.sender !== win.webContents ||
-      event.senderFrame !== win.webContents.mainFrame ||
-      event.senderFrame.url !== documentUrl
-    )
-      return { error: 'Unrecognized application window.' }
-    if (busy) return { error: 'Wait for the current operation to finish.' }
+    if (!trusted(event)) return { error: 'Unrecognized application window.' }
+    if (busy || closing)
+      return { error: 'Wait for the current operation to finish.' }
     busy = true
     try {
-      return { value: await action(...args) }
+      const value = await action(...args)
+      if (channel !== 'check' && channel !== 'download')
+        controls.log.record(channel, value === null ? 'canceled' : 'complete')
+      return { value }
     } catch (error) {
+      controls.log.record(channel, 'failed')
       return { error: error.message }
     } finally {
       busy = false
@@ -55,11 +72,64 @@ function nativePath(value) {
 async function open(dir, options) {
   const state = await workspace.open(nativePath(dir), options)
   chosenProgram = null
-  return state
+  chosenPublic = null
+  controls.session.warning = ''
+  await controls.saveSession()
+  return { ...state, ...controls.view() }
+}
+
+function selectionPath(data) {
+  if (
+    !data ||
+    !['name', 'email', 'fingerprint', 'match', 'mode'].every(
+      (k) =>
+        typeof data[k] === 'string' &&
+        data[k].length <= 4096 &&
+        data[k].isWellFormed() &&
+        !data[k].includes('\0'),
+    )
+  )
+    throw new Error('Invalid signing profile.')
+  if (data.mode === 'pick' && !chosenProgram)
+    throw new Error('Choose the GnuPG executable first.')
+  if (data.mode === 'ssh-pick' && !chosenPublic)
+    throw new Error('Choose an SSH public key first.')
+  if (data.mode === 'ssh-select')
+    throw new Error('Select the matching local SSH key before saving.')
+  if (
+    ![
+      'auto',
+      'pick',
+      'keep',
+      'ssh-pick',
+      'ssh-file',
+      'ssh-agent',
+      'ssh-keep',
+    ].includes(data.mode)
+  )
+    throw new Error(
+      'Choose a trusted local GnuPG executable or select automatic discovery before saving.',
+    )
+  return data.mode === 'pick'
+    ? chosenProgram
+    : data.mode === 'ssh-pick'
+      ? chosenPublic
+      : ''
 }
 
 function register() {
-  handle('state', () => ({ ...workspace.state(), version: app.getVersion() }))
+  controls.register(handle)
+  ipcMain.on('autopen:draftChanged', (event, edited, historyEdited) => {
+    if (trusted(event) && typeof edited === 'boolean') {
+      dirty = edited
+      editingHistory = historyEdited === true
+    }
+  })
+  handle('state', () => ({
+    ...workspace.state(),
+    ...controls.view(),
+    version: app.getVersion(),
+  }))
   handle('pick', async () => {
     const { filePaths, canceled } = await dialog.showOpenDialog(win, {
       title: 'Open a trusted Git repository',
@@ -74,7 +144,18 @@ function register() {
     return open(dir, { recent: true })
   })
   handle('clearRecent', async () => {
+    if (
+      !(await confirm(
+        win,
+        'Clear recent repositories',
+        'Clear the recent list for this channel?',
+        'The current folder will stay open. It will not reopen next time unless you choose it again. No repository files or recovery records will be removed.',
+        'Clear recent list',
+      ))
+    )
+      return null
     await workspace.remember([])
+    await controls.saveSession()
     return workspace.state()
   })
   handle('program', async () => {
@@ -89,21 +170,164 @@ function register() {
   handle('keys', (mode) =>
     workspace.request('keys', mode, mode === 'pick' ? chosenProgram || '' : ''),
   )
-  handle('save', (data) => {
-    if (
-      !data ||
-      !['name', 'email', 'fingerprint', 'match', 'mode'].every(
-        (k) =>
-          typeof data[k] === 'string' &&
-          data[k].length <= 4096 &&
-          !data[k].includes('\0'),
-      )
-    )
-      throw new Error('Invalid signing profile.')
-    if (data.mode === 'pick' && !chosenProgram)
-      throw new Error('Choose the GnuPG executable first.')
-    return workspace.save(data, chosenProgram)
+  handle('discover', (mode) =>
+    history.discover(
+      workspace,
+      mode,
+      mode === 'ssh-pick' ? chosenPublic : chosenProgram,
+    ),
+  )
+  handle('publicKey', async () => {
+    const pick = await dialog.showOpenDialog(win, {
+      title: 'Choose an SSH public key',
+      properties: ['openFile'],
+      filters: [{ name: 'OpenSSH public key', extensions: ['pub'] }],
+    })
+    if (pick.canceled) return null
+    const file = nativePath(pick.filePaths[0])
+    const result = await history.discover(workspace, 'ssh-pick', file)
+    if (result.keys.some((key) => key.source === 'ssh-pick' && !key.issue))
+      chosenPublic = file
+    return result
   })
+  handle('copyPublicKey', async (data) => {
+    const selected = selectionPath(data)
+    const result = await workspace.request(
+      'public-key',
+      data.name,
+      data.email,
+      data.fingerprint,
+      data.match,
+      data.mode,
+      selected,
+    )
+    if (
+      result.length !== 1 ||
+      !result[0] ||
+      result[0].includes('PRIVATE KEY') ||
+      result[0].length > 2 * 1024 * 1024
+    )
+      throw new Error('No complete public key was returned.')
+    await clipboard.writeText(result[0])
+    return true
+  })
+  handle('testSign', async (data) => {
+    const path = selectionPath(data)
+    const result = await workspace.request(
+      'test-sign',
+      data.name,
+      data.email,
+      data.fingerprint,
+      data.match,
+      data.mode,
+      path,
+    )
+    if (result.length !== 1 || result[0] !== 'verified')
+      throw new Error('The signing test was not verified.')
+    return true
+  })
+  handle('save', async (data) => {
+    const path = selectionPath(data)
+    if (
+      (workspace.repo?.profile || workspace.repo?.profileError) &&
+      !(await confirm(
+        win,
+        'Update signing profile',
+        'Replace the saved signing profile?',
+        [
+          workspace.directory(),
+          data.name + ' <' + data.email + '>',
+          'Match ' + data.match,
+          (data.mode.startsWith('ssh-') ? 'SSH key ' : 'Primary key ') +
+            data.fingerprint,
+          'This changes the profile used by all worktrees and app channels for this repository. Git history stays unchanged.',
+        ].join('\n\n'),
+        'Save profile',
+      ))
+    )
+      return null
+    return workspace.save(data, path)
+  })
+  handle('graph', (options) => history.graph(workspace, options))
+  handle('resolve', (prefix) => history.resolve(workspace, prefix))
+  handle('reflog', () => history.reflog(workspace))
+  handle('stashes', () => history.reflog(workspace, 'stashes'))
+  handle('relation', (left, right) => history.relation(workspace, left, right))
+  handle('tree', (id) => history.tree(workspace, id))
+  handle('blob', (id) => history.blob(workspace, id))
+  handle('blame', (request) => history.blame(workspace, request))
+  // A fast keyboard traversal may supersede a previous detail read. These
+  // bounded, immutable object reads must not block the next user action.
+  ipcMain.handle('autopen:detail', async (event, id) => {
+    if (!trusted(event) || closing || detailReads >= 3)
+      return { error: 'Wait for the current commit read to finish.' }
+    detailReads++
+    try {
+      return { value: await history.detail(workspace, id) }
+    } catch (error) {
+      return { error: error.message }
+    } finally {
+      detailReads--
+    }
+  })
+  handle('diff', (options) => history.diff(workspace, options))
+  handle('verify', (ids) => history.verify(workspace, ids))
+  handle('branch', async (id, name) => {
+    history.id(id)
+    if (!history.requireText(name, 1024).trim() || /[\p{Cc}]/u.test(name))
+      throw new Error('Enter a valid branch name.')
+    if (
+      !(await confirm(
+        win,
+        'Create branch',
+        `Create ${name} at ${id.slice(0, 12)}?`,
+        [
+          workspace.directory(),
+          id,
+          'The current checkout and existing branches will stay unchanged.',
+        ].join('\n\n'),
+        'Create branch',
+      ))
+    )
+      return null
+    await workspace.request('branch', id, name)
+    return true
+  })
+  handle('discardHistory', () =>
+    confirm(
+      win,
+      'Unsaved history edits',
+      'Discard your history edits?',
+      'Your selection and draft will be cleared. Nothing will be written to Git.',
+      'Discard edits',
+    ),
+  )
+  handle('previewEdits', (change) => workspace.previewEdits(change))
+  handle('applyEdits', () =>
+    workspace.applyEdits((s) =>
+      confirm(
+        win,
+        'Apply history edits',
+        `Rewrite ${s.branch.slice('refs/heads/'.length)}?`,
+        [
+          workspace.directory(),
+          s.tip,
+          `Review · ${s.operation} · ${s.selected} selected · ${s.affected} affected · ${s.descendants} additional descendants`,
+          `${s.written} new commit(s). The final file tree stays unchanged.`,
+          s.signatures &&
+            `Sign ${s.signatures} commit(s), including ${s.renewals} renewals, with ${s.fingerprint}.`,
+          s.replacements &&
+            `Replace ${s.replacements} signature(s) that may belong to a different key.`,
+          s.removals &&
+            `Remove ${s.removals} verified signature(s) from ${s.fingerprint}.`,
+          'A backup will preserve the original tip. Coordinate with anyone sharing this branch.',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        'Apply edits and back up',
+      ),
+    ),
+  )
   handle('preview', () => workspace.preview())
   handle('apply', () =>
     workspace.apply(async (s) => {
@@ -115,7 +339,8 @@ function register() {
         detail: [
           workspace.directory(),
           s.tip,
-          'Primary key ' + s.fingerprint,
+          (s.fingerprint.startsWith('SHA256:') ? 'SSH key ' : 'Primary key ') +
+            s.fingerprint,
           `Sign ${s.toSign} matching commit(s) and recreate ${s.descendants} unsigned descendant(s).`,
           s.replacements &&
             `Replace existing signatures on ${s.replacements} matching commit(s) that did not verify with this key. These may be valid signatures from another key.`,
@@ -174,6 +399,29 @@ function register() {
       return response === 1
     }),
   )
+  handle('reverse', () => {
+    if (editingHistory)
+      throw new Error('Finish or discard the current history edit first.')
+    return workspace.reverse(({ redo, branch, newTip, tip, backup }) => {
+      const action = redo ? 'Redo' : 'Undo'
+      return confirm(
+        win,
+        action + ' history rewrite',
+        action +
+          ' the last rewrite on ' +
+          branch.slice('refs/heads/'.length) +
+          '?',
+        [
+          workspace.directory(),
+          'Current tip · ' + newTip,
+          'Restore tip · ' + tip,
+          'From · ' + backup,
+          'File contents stay the same. Git Autopen will save another backup and restore the exact earlier commits and signatures. Other branches and remotes stay in place.',
+        ].join('\n\n'),
+        action + ' and back up',
+      )
+    })
+  })
   handle('backups', async () => {
     const fields = await workspace.request('backups')
     return fields.flatMap((ref, i) =>
@@ -194,18 +442,21 @@ function register() {
     return workspace.request('recover', ref, tip, name)
   })
   handle('copy', (value) => {
-    if (typeof value !== 'string' || value.length > 8192)
+    if (typeof value !== 'string' || value.length > 2 * 1024 * 1024)
       throw new Error('Invalid clipboard text.')
-    clipboard.writeText(value)
+    return clipboard.writeText(value)
   })
 }
 
 function createWindow() {
+  closing = false
+  const geometry = windowBounds(
+    controls.session.bounds,
+    screen.getPrimaryDisplay().workArea,
+    screen.getAllDisplays().map((display) => display.workArea),
+  )
   win = new BrowserWindow({
-    width: 1240,
-    height: 840,
-    minWidth: 810,
-    minHeight: 610,
+    ...geometry,
     backgroundColor: '#111315',
     title: app.getName(),
     icon: path.join(__dirname, 'renderer', 'icon.png'),
@@ -225,14 +476,47 @@ function createWindow() {
   win.webContents.session.setPermissionRequestHandler(
     (_contents, _permission, callback) => callback(false),
   )
-  win.on('close', (event) => {
-    if (busy) event.preventDefault()
+  let saveTimer
+  const rememberWindow = () => {
+    clearTimeout(saveTimer)
+    if (!closing) saveTimer = setTimeout(() => controls.saveSession(), 350)
+  }
+  for (const event of ['move', 'resize', 'maximize', 'unmaximize'])
+    win.on(event, rememberWindow)
+  win.on('close', async (event) => {
+    event.preventDefault()
+    if (busy || closing) return
+    closing = true
+    clearTimeout(saveTimer)
+    try {
+      if (!(await controls.prepareClose(dirty, editingHistory))) {
+        quitting = false
+        closing = false
+        return
+      }
+      if (active()) win.destroy()
+      if (quitting) app.quit()
+    } catch {
+      closing = false
+      quitting = false
+      dialog.showErrorBox(
+        'Could not close Git Autopen',
+        'Save any profile edits, cancel active downloads and try closing the window again.',
+      )
+    }
   })
   win.on('closed', () => {
+    clearTimeout(saveTimer)
     win = null
+    dirty = false
+    editingHistory = false
     workspace.review = null
+    chosenProgram = null
   })
-  win.once('ready-to-show', () => win.show())
+  win.once('ready-to-show', () => {
+    if (controls.session.maximized) win.maximize()
+    win.show()
+  })
   win.loadFile(documentPath)
 }
 
@@ -252,6 +536,8 @@ else {
         path.join(app.getPath('userData'), 'recent-repositories.json'),
       )
       await workspace.load()
+      controls = new Controls(workspace, () => win)
+      await controls.load()
       register()
       Menu.setApplicationMenu(
         process.platform === 'darwin'
@@ -274,4 +560,12 @@ else {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit()
   })
+  app.on('before-quit', (event) => {
+    if (busy) {
+      event.preventDefault()
+      return
+    }
+    quitting = true
+  })
+  app.on('will-quit', () => controls?.stop())
 }

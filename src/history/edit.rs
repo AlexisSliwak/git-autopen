@@ -1,0 +1,560 @@
+//! Selective editing. First resolve the entire DAG and prove which existing
+//! signatures survive. Apply reconstructs that same plan from the immutable
+//! main-process request and checks its digest before creating any objects.
+mod request;
+use super::{
+    Review,
+    commit::{self, Changes, CommitMetadata},
+    structure::{self, Group},
+};
+use crate::git::{BatchCatFile, Git, PendingTrees};
+use crate::profile::Profile;
+use request::{Request, Signing};
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_REQUEST: usize = 8 * 1024 * 1024;
+const NO_PROFILE: &str =
+    "Save a valid signing profile before editing signed history or signing commits.";
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Target {
+    Existing(String),
+    Written(usize),
+}
+
+impl Target {
+    fn resolve<'a>(&'a self, written: &'a [String]) -> Result<&'a str, String> {
+        match self {
+            Self::Existing(id) => Ok(id),
+            Self::Written(index) => written
+                .get(*index)
+                .map(String::as_str)
+                .ok_or_else(|| "History is not parent-first.".into()),
+        }
+    }
+}
+
+struct Step {
+    source: String,
+    parents: Vec<Target>,
+    changes: Changes,
+    structural: bool,
+    sign: bool,
+}
+
+#[derive(Default)]
+struct Plan {
+    steps: Vec<Step>,
+    trees: PendingTrees,
+    positions: HashMap<String, Option<Target>>,
+    retired: HashSet<String>,
+    impacts: Vec<String>,
+    binding: Vec<u8>,
+    selected: usize,
+    affected: usize,
+    descendants: usize,
+    signatures: usize,
+    replacements: usize,
+    renewals: usize,
+    removals: usize,
+    visible_bytes: usize,
+}
+
+struct Inspected {
+    oid: String,
+    meta: CommitMetadata,
+    changed: bool,
+    still_matches: bool,
+    description: [String; 7],
+}
+
+impl Plan {
+    // A signed commit needs verification only if this edit could affect it.
+    // Finished batches have exact replacements. Inside this parent-first
+    // batch, conservatively include descendants of every selection because
+    // verifying a selected signature can itself decide if its ID changes.
+    fn verification_candidates<'a>(
+        &self,
+        items: &'a [Inspected],
+        request: &Request,
+    ) -> Vec<&'a str> {
+        let signed = |item: &Inspected| item.meta.has_signature && item.meta.identity_matches;
+        if !items.iter().any(signed) {
+            return Vec::new();
+        }
+        let mut possible = HashSet::new();
+        let mut candidates = Vec::new();
+        for item in items {
+            if request.selected.contains_key(&item.oid)
+                || item.meta.parents.iter().any(|id| {
+                    possible.contains(id.as_str())
+                        || self.positions.get(id).is_some_and(Option::is_some)
+                })
+            {
+                possible.insert(item.oid.as_str());
+                if signed(item) {
+                    candidates.push(item.oid.as_str());
+                }
+            }
+        }
+        candidates
+    }
+
+    fn target(&self, oid: &str) -> Result<Target, String> {
+        self.positions
+            .get(oid)
+            .map(|replacement| {
+                replacement
+                    .clone()
+                    .unwrap_or_else(|| Target::Existing(oid.into()))
+            })
+            .ok_or_else(|| {
+                format!("Incomplete history. Parent {oid} was not visited before its child.")
+            })
+    }
+
+    fn record(&mut self, item: &Inspected, role: &str, signature: &str) {
+        self.affected += 1;
+        if role == "descendant" {
+            self.descendants += 1;
+        }
+        if matches!(signature, "sign" | "renew" | "replace") {
+            self.signatures += 1;
+        }
+        if signature == "renew" {
+            self.renewals += 1;
+        }
+        if signature == "replace" {
+            self.replacements += 1;
+        }
+        if signature == "remove" {
+            self.removals += 1;
+        }
+        for field in [item.oid.as_str(), role, signature] {
+            self.binding.extend_from_slice(field.as_bytes());
+            self.binding.push(0);
+        }
+        // Include the complete impact list in the digest even when the
+        // human-readable list must be clipped to fit the transport.
+        if self.visible_bytes < 8 * 1024 * 1024 {
+            let fields = [item.oid.clone(), role.into(), signature.into()];
+            self.visible_bytes += fields
+                .iter()
+                .chain(item.description.iter())
+                .map(|field| field.len() + 1)
+                .sum::<usize>();
+            self.impacts.extend(fields);
+            self.impacts.extend(item.description.clone());
+        }
+    }
+
+    fn group(&mut self, group: Group) -> Result<Target, String> {
+        let mut parent = group
+            .parent
+            .as_deref()
+            .map(|id| self.target(id))
+            .transpose()?;
+        self.trees = group.trees;
+        for (source, changes) in group.steps {
+            let index = self.steps.len();
+            self.steps.push(Step {
+                source,
+                changes,
+                structural: true,
+                parents: parent.into_iter().collect(),
+                sign: false,
+            });
+            parent = Some(Target::Written(index));
+        }
+        parent.ok_or_else(|| "This operation would remove the entire history.".into())
+    }
+
+    fn add(
+        &mut self,
+        mut item: Inspected,
+        request: &Request,
+        verified: bool,
+        group: &mut Option<Group>,
+    ) -> Result<(), String> {
+        let id = &item.oid;
+        let selection = request.selected.get(id);
+        self.selected += usize::from(selection.is_some());
+        let short = super::abbreviate(id);
+        if let Some(interval) = group.as_ref() {
+            if interval.chain.contains(id) {
+                if interval.chain.first() == Some(id) {
+                    if let Some((_, changes)) = interval.steps.first() {
+                        if let commit::MessageChange::Reword(text) = &changes.message {
+                            item.description[4] = preview_text(text);
+                        }
+                    }
+                }
+                self.record(&item, request.operation.name(), "");
+                if interval.chain.last() == Some(id) {
+                    let replacement =
+                        self.group(group.take().ok_or("Missing structural interval.")?)?;
+                    self.positions.insert(item.oid, Some(replacement));
+                } else {
+                    self.retired.insert(item.oid.clone());
+                    self.positions.insert(item.oid, None);
+                }
+                return Ok(());
+            }
+        }
+        let meta = &item.meta;
+        let parents: Vec<_> = meta
+            .parents
+            .iter()
+            .map(|id| self.target(id))
+            .collect::<Result<_, _>>()?;
+        let changed_parent = meta.parents.iter().any(|id| self.positions[id].is_some());
+        if changed_parent
+            && meta
+                .mergetag_targets
+                .iter()
+                .any(|id| self.positions[id].is_some())
+        {
+            return Err(format!(
+                "Cannot change {short}. A signed merge tag refers to a parent that would change."
+            ));
+        }
+        if changed_parent
+            && parents.iter().collect::<HashSet<_>>().len()
+                < meta.parents.iter().collect::<HashSet<_>>().len()
+        {
+            return Err(format!(
+                "This edit would collapse distinct parents of merge {short}."
+            ));
+        }
+        let signing = selection.map(|s| s.signing).unwrap_or_default();
+        let wants_sign = matches!(signing, Signing::Sign | Signing::Renew);
+        if wants_sign && (!item.still_matches || (meta.has_signature && !meta.identity_matches)) {
+            return Err(format!(
+                "Commit {short} does not match the configured signing identity. Check the profile’s name, email and matching rule."
+            ));
+        }
+        let remove = signing == Signing::Remove && meta.has_signature;
+        if remove && (!verified || !meta.identity_matches) {
+            return Err(format!(
+                "Cannot remove the signature on {short}. It must verify against your configured key and identity."
+            ));
+        }
+        let changed = changed_parent
+            || item.changed
+            || remove
+            || (wants_sign && (!verified || signing == Signing::Renew));
+        if !changed {
+            self.positions.insert(item.oid, None);
+            return Ok(());
+        }
+        if meta.has_signature
+            && !remove
+            && (!meta.identity_matches || !item.still_matches || (!verified && !wants_sign))
+        {
+            return Err(format!(
+                "Cannot rewrite {short} without invalidating an existing signature. A signed commit must still match your profile and verify with its key. Only a matching commit explicitly selected for signing may replace another signature."
+            ));
+        }
+        let sign = !remove && (wants_sign || meta.has_signature);
+        let signature = if remove {
+            "remove"
+        } else if !sign {
+            ""
+        } else if verified {
+            "renew"
+        } else if meta.has_signature {
+            "replace"
+        } else {
+            "sign"
+        };
+        self.record(
+            &item,
+            if selection.is_none() {
+                "descendant"
+            } else if item.changed {
+                "edit"
+            } else {
+                "selected"
+            },
+            signature,
+        );
+        let index = self.steps.len();
+        self.steps.push(Step {
+            source: item.oid.clone(),
+            parents,
+            changes: selection.map(|s| s.changes.clone()).unwrap_or_default(),
+            structural: false,
+            sign,
+        });
+        self.positions
+            .insert(item.oid, Some(Target::Written(index)));
+        Ok(())
+    }
+}
+
+fn preview_text(value: &str) -> String {
+    const LIMIT: usize = 128 * 1024;
+    if value.len() <= LIMIT {
+        return value.into();
+    }
+    let mut end = LIMIT;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… [Preview truncated at 128 KiB]", &value[..end])
+}
+
+fn describe(oid: &str, raw: &[u8], updated: &[u8]) -> [String; 7] {
+    let before = commit::display_fields(oid, raw, false, false);
+    let after = commit::display_fields(oid, updated, false, false);
+    let person = |fields: &[String], index: usize| {
+        format!(
+            "{} <{}> · {}",
+            fields[index],
+            fields[index + 1],
+            fields[index + 2]
+        )
+    };
+    let mut fields: [String; 7] = Default::default();
+    fields[0] = after[12].clone();
+    for (index, slot) in [(3, 1), (6, 2)] {
+        if before[index..index + 3] != after[index..index + 3] {
+            fields[slot] = person(&after, index);
+            fields[slot + 4] = person(&before, index);
+        }
+    }
+    if let (Ok(old), Ok(new)) = (commit::message_text(raw), commit::message_text(updated)) {
+        if old != new {
+            fields[3] = preview_text(old);
+            fields[4] = preview_text(new);
+        }
+    }
+    fields
+}
+
+fn inspect(
+    batch: &mut BatchCatFile,
+    id: String,
+    request: &Request,
+    profile: Option<&Profile>,
+) -> Result<Inspected, String> {
+    let changes = request
+        .selected
+        .get(&id)
+        .map(|selection| &selection.changes)
+        .filter(|changes| !changes.is_empty());
+    if let Some(changes) = changes {
+        let raw = batch.read_commit(&id)?;
+        let meta = commit::inspect(&raw, profile)?;
+        let transformed = commit::transform(&raw, changes)?;
+        let still_matches = commit::inspect(&transformed, profile)?.identity_matches;
+        let description = describe(&id, &raw, &transformed);
+        Ok(Inspected {
+            oid: id,
+            meta,
+            changed: raw != transformed,
+            still_matches,
+            description,
+        })
+    } else {
+        let meta = commit::inspect(batch.read_commit_headers(&id)?, profile)?;
+        Ok(Inspected {
+            oid: id,
+            still_matches: meta.identity_matches,
+            meta,
+            changed: false,
+            description: Default::default(),
+        })
+    }
+}
+
+fn build(git: &Git, request: &Request, profile: Option<&Profile>) -> Result<Plan, String> {
+    let mut group = structure::prepare(git, &request.operation, &request.ids)?;
+    let mut interior = HashMap::new();
+    if let Some(group) = &group {
+        for pair in group.chain.windows(2) {
+            interior.insert(pair[0].clone(), pair[1].clone());
+        }
+    }
+    let mut batch = git.cat_file_batch()?;
+    let mut plan = Plan::default();
+    git.walk_revision_chunks(&request.tip, |ids| {
+        batch.queue_commits(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let mut items = Vec::with_capacity(ids.len());
+        for id in ids {
+            let item = inspect(&mut batch, id.clone(), request, profile)
+                .map_err(|error| format!("Cannot edit {}. {error}", super::abbreviate(&id)))?;
+            if item.meta.parents.iter().any(|parent| interior.get(parent).is_some_and(|child| child != &id)) {
+                return Err(format!("Cannot change this range. Another child, {}, depends on an intermediate commit.", super::abbreviate(&id)));
+            }
+            items.push(item);
+        }
+        let mut verified = HashSet::new();
+        if let Some(profile) = profile {
+            let signed = plan.verification_candidates(&items, request);
+            let matches = git.signatures_match_profile(&signed, profile)?;
+            for (id, valid) in signed.into_iter().zip(matches) {
+                if valid { verified.insert(id.to_owned()); }
+            }
+        }
+        for item in items {
+            let valid = verified.contains(&item.oid);
+            plan.add(item, request, valid, &mut group)?;
+        }
+        Ok(())
+    })?;
+    if plan.selected != request.ids.len() || group.is_some() {
+        return Err("Some selected commits are outside the checked-out branch. Switch to their branch or narrow the selection.".into());
+    }
+    Ok(plan)
+}
+
+fn apply(
+    git: &Git,
+    plan: &mut Plan,
+    profile: Option<&Profile>,
+    tip: &str,
+) -> Result<String, String> {
+    let header = commit::signature_header_for_oid(tip)?;
+    let mut batch = git.cat_file_batch()?;
+    let mut writer = git.commit_writer(tip.len())?;
+    let mut written = Vec::with_capacity(plan.steps.len());
+    let mut unique = HashSet::with_capacity(plan.steps.len());
+    git.store_trees(std::mem::take(&mut plan.trees))?;
+    for chunk in plan.steps.chunks(BatchCatFile::MAX_REQUESTS) {
+        batch.queue_commits(
+            &chunk
+                .iter()
+                .map(|step| step.source.as_str())
+                .collect::<Vec<_>>(),
+        )?;
+        let start = written.len();
+        for step in chunk {
+            let raw = batch.read_commit(&step.source)?;
+            let raw = if step.changes.is_empty() {
+                raw
+            } else {
+                commit::transform(&raw, &step.changes)?
+            };
+            let parents = step
+                .parents
+                .iter()
+                .map(|parent| parent.resolve(&written))
+                .collect::<Result<Vec<_>, _>>()?;
+            let unsigned = if step.structural {
+                commit::linear_parent(&raw, parents.first().copied())?
+            } else {
+                commit::rewrite_commit(raw, parents.into_iter().map(Some))?
+            };
+            let edited = if step.sign {
+                let signature = profile.ok_or(NO_PROFILE)?.sign(&unsigned)?;
+                commit::embed_signature(unsigned, &signature, header)?
+            } else {
+                unsigned
+            };
+            let id = writer.write_commit(&edited)?;
+            // Even when two parents have distinct plan slots, editing their
+            // messages or identities can make their complete bytes identical.
+            // Detect convergence against surviving originals and prior writes.
+            // Squash/fixup may deliberately reproduce a retired member.
+            let survives =
+                matches!(plan.positions.get(&id), Some(None)) && !plan.retired.contains(&id);
+            if survives || !unique.insert(id.clone()) {
+                return Err(format!(
+                    "This edit would collapse distinct commits into {}. Change their messages or metadata and preview again. No refs were changed.",
+                    super::abbreviate(&id)
+                ));
+            }
+            written.push(id);
+        }
+        let signed = chunk
+            .iter()
+            .zip(&written[start..])
+            .filter(|(step, _)| step.sign)
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>();
+        if !signed.is_empty() {
+            super::verify_signed(git, &signed, profile.ok_or(NO_PROFILE)?)?;
+        }
+    }
+    writer.finish()?;
+    let new_tip = plan.target(tip)?.resolve(&written)?.to_owned();
+    if new_tip == tip {
+        return Err("This edit produced the original branch tip. No refs were changed.".into());
+    }
+    if commit::tree(batch.read_commit_headers(&new_tip)?)?
+        != commit::tree(batch.read_commit_headers(tip)?)?
+    {
+        return Err(
+            "The edited branch would have a different file tree. No refs were changed.".into(),
+        );
+    }
+    Ok(new_tip)
+}
+
+pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<String>, String> {
+    let request = Request::parse(input)?;
+    let (branch, tip) = git.prepare_history_rewrite()?;
+    if branch != request.branch || tip != request.tip {
+        return Err("The branch or tip changed. Refresh history and preview again.".into());
+    }
+    let original_profile = git.profile_bytes()?;
+    let needs_profile = request
+        .selected
+        .values()
+        .any(|item| item.signing != Signing::Keep);
+    // Use the exact bytes bound to the review. A second configuration read
+    // could select a different executable even with the same fingerprint.
+    let profile = match Git::decode_profile(original_profile.as_deref()) {
+        Ok(Some(profile)) if needs_profile => Some(profile.ready()?),
+        Ok(Some(profile)) => profile.ready().ok(),
+        _ if needs_profile => return Err(NO_PROFILE.into()),
+        _ => None,
+    };
+    let mut plan = build(git, &request, profile.as_ref())?;
+    let mut fields = vec![
+        branch.clone(),
+        tip.clone(),
+        request.operation.name().into(),
+        profile
+            .as_ref()
+            .map(|profile| profile.fingerprint.clone())
+            .unwrap_or_default(),
+        plan.positions.len().to_string(),
+        plan.selected.to_string(),
+        plan.affected.to_string(),
+        plan.descendants.to_string(),
+        plan.signatures.to_string(),
+        plan.replacements.to_string(),
+        plan.renewals.to_string(),
+        plan.removals.to_string(),
+        plan.steps.len().to_string(),
+    ];
+    let mut binding = std::mem::take(&mut plan.binding);
+    binding.extend_from_slice(fields.join("\0").as_bytes());
+    binding.push(0);
+    binding.extend_from_slice(original_profile.as_deref().unwrap_or_default());
+    binding.push(0);
+    binding.extend_from_slice(input.as_bytes());
+    let token = git.digest(&binding)?;
+    fields.insert(0, token.clone());
+    if let Some(review) = review {
+        if token != review.token || plan.affected == 0 {
+            return Err(
+                "The edit request, signing profile or affected commits changed. Preview again."
+                    .into(),
+            );
+        }
+        let new_tip = apply(git, &mut plan, profile.as_ref(), &tip)?;
+        super::recheck_tip(git, &branch, &tip)?;
+        if git.profile_bytes()? != original_profile {
+            return Err("The signing profile changed during editing. Preview again.".into());
+        }
+        let backup =
+            git.update_branch_with_backup(&branch, &tip, &new_tip, Some(review.receipt))?;
+        fields.extend([new_tip, backup]);
+    } else {
+        fields.extend(plan.impacts);
+    }
+    Ok(fields)
+}

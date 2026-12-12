@@ -1,0 +1,431 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
+const fs = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
+const { expectedAssets } = require('../../scripts/release.cjs')
+const {
+  repo,
+  findRelease,
+  selectRelease,
+  newer,
+} = require('../../desktop/releases.cjs')
+const { Updater } = require('../../desktop/updater.cjs')
+
+const bytes = Buffer.from('This is a fixture, not an executable.')
+const sha256 = createHash('sha256').update(bytes).digest('hex')
+const nightly = '1.2.4-nightly.20261212.10'
+const stable = '1.2.3'
+const linux = { platform: 'linux', arch: 'x64' }
+function release(version) {
+  return {
+    tag_name: 'v' + version,
+    draft: false,
+    prerelease: version.includes('nightly'),
+    assets: expectedAssets(version).map((name) => ({
+      name,
+      state: 'uploaded',
+      size: bytes.length,
+      digest: 'sha256:' + sha256,
+      browser_download_url:
+        repo + '/releases/download/v' + version + '/' + name,
+    })),
+  }
+}
+function feed(url) {
+  if (url.endsWith('/latest')) return Response.json(release(stable))
+  if (url.includes('/releases?'))
+    return Response.json([release(stable), release(nightly)])
+  throw new Error('Unexpected request')
+}
+function setup(t, options = {}) {
+  const requests = [],
+    changes = [],
+    events = []
+  const updater = new Updater({
+    version: '1.0.0',
+    device: linux,
+    changed: (state) => changes.push(state),
+    record: (...event) => events.push(event),
+    fetch: async (url, init) => {
+      requests.push(url)
+      if (url.startsWith(repo + '/releases/download/'))
+        return new Response(bytes)
+      assert.equal(init.credentials, 'omit')
+      return feed(url)
+    },
+    ...options,
+  })
+  t.after(() => updater.cancel())
+  const configure = (values = {}) =>
+    updater.configure({
+      channel: 'stable',
+      autoCheck: false,
+      notify: true,
+      ...values,
+    })
+  return { updater, configure, requests, changes, events }
+}
+async function downloads(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'autopen-download-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test('delivery matches every release target including the Windows portable app', () => {
+  const targets = [
+    ['linux', 'arm64', false],
+    ['linux', 'x64', false],
+    ['darwin', 'arm64', false],
+    ['darwin', 'x64', false],
+    ['win32', 'x64', true],
+    ['win32', 'x64', false],
+  ]
+  for (const version of [stable, nightly]) {
+    const channel = version === stable ? 'stable' : 'nightly'
+    const names = targets.map(
+      ([platform, arch, portable]) =>
+        selectRelease([release(version)], channel, { platform, arch, portable })
+          .name,
+    )
+    assert.deepEqual(names, expectedAssets(version))
+  }
+  assert.throws(
+    () =>
+      selectRelease([release(stable)], 'stable', {
+        platform: 'win32',
+        arch: 'arm64',
+      }),
+    /supported devices/,
+  )
+})
+
+test('a channel never substitutes a draft, malformed date, unrelated tag, or wrong prerelease', () => {
+  const list = [
+    release('1.2.4-nightly.20261212.9'),
+    release(nightly),
+    release('1.2.4-nightly.20261211.200'),
+    { ...release('1.2.4-nightly.20261212.11'), draft: true },
+    { ...release('1.2.4-nightly.20261212.12'), prerelease: false },
+    release('9.0.0-nightly.20260229.15'),
+    release('01.9.0-nightly.20261224.1'),
+    release(stable),
+    { tag_name: 'arbitrary', draft: false, prerelease: true },
+    null,
+  ]
+  assert.equal(selectRelease(list, 'nightly', linux).version, nightly)
+  assert.equal(selectRelease(list, 'stable', linux).version, stable)
+  assert.throws(() => selectRelease([release(stable)], 'nightly', linux))
+  assert.throws(() => selectRelease([release(nightly)], 'stable', linux))
+  assert.equal(newer('1.10.0', '1.9.99'), true)
+  assert.equal(newer('1.2.4-nightly.20261212.9', nightly), false)
+})
+
+test('missing, ambiguous, redirected, oversized, or unverifiable assets fail closed', () => {
+  for (const edits of [
+    { size: 0 },
+    { size: 2 ** 31 },
+    { state: 'new' },
+    { digest: null },
+    { digest: 'sha256:ff' },
+    { name: 'foo.AppImage' },
+    { browser_download_url: 'https://example.test/installer' },
+  ]) {
+    const bad = release(stable)
+    Object.assign(bad.assets[1], edits)
+    assert.throws(
+      () => selectRelease([release('1.0.0'), bad], 'stable', linux),
+      /complete release/,
+    )
+  }
+  const duplicate = release(stable)
+  duplicate.assets.push(duplicate.assets[1])
+  assert.throws(
+    () => selectRelease([duplicate], 'stable', linux),
+    /complete release/,
+  )
+})
+
+test('nightly checks page past stable history and reject an empty feed', async () => {
+  const pages = []
+  const selected = await findRelease(
+    async (url) => {
+      pages.push(url)
+      return Response.json(
+        pages.length === 1
+          ? Array(100).fill(release(stable))
+          : [release(nightly)],
+      )
+    },
+    'nightly',
+    linux,
+  )
+  assert.equal(selected.version, nightly)
+  assert.match(pages[1], /&page=2$/)
+  await assert.rejects(
+    findRelease(() => Response.json([]), 'nightly', linux),
+    /No published nightly/,
+  )
+})
+
+test('manual checks survive disabled automatic checks, without announcing an unsolicited update', async (t) => {
+  const { updater, requests, configure } = setup(t, { version: stable })
+  await configure()
+  await updater.check(true)
+  assert.deepEqual(requests, [])
+  await updater.check()
+  assert.equal(updater.view().phase, 'current')
+  assert.match(requests[0], /\/releases\/latest$/)
+  await configure({ channel: 'nightly', notify: false })
+  assert.equal(updater.view().running, 'stable')
+  assert.equal(updater.view().phase, 'idle')
+  await updater.check()
+  assert.match(requests[1], /\/releases\?per_page=100&page=1$/)
+  assert.equal(updater.view().available.version, nightly)
+  assert.equal(updater.view().announce, false)
+  await configure()
+  assert.equal(updater.view().available, undefined)
+  await updater.check()
+  assert.equal(updater.view().phase, 'current')
+})
+
+test('returning from Nightly can deliver an older stable version, without enabling same-channel downgrades', async (t) => {
+  const { updater, configure } = setup(t, { version: nightly })
+  await configure({ autoCheck: true })
+  assert.equal(updater.view().available.version, stable)
+  assert.equal(updater.view().running, 'nightly')
+  assert.equal(updater.view().announce, true)
+  await configure({ autoCheck: true, notify: false })
+  assert.equal(updater.view().announce, false)
+  await configure({ channel: 'nightly', autoCheck: true })
+  assert.equal(updater.view().phase, 'current')
+  const future = setup(t, { version: '2.0.0' })
+  await future.configure({ autoCheck: true })
+  assert.equal(future.updater.view().phase, 'current')
+})
+
+test('turning checks off cancels the automatic request and late results cannot replace the selected channel', async (t) => {
+  let respond, signal
+  const { updater, configure } = setup(t, {
+    fetch: (url, init) => {
+      if (url.endsWith('/latest')) {
+        signal = init.signal
+        return new Promise((resolve) => {
+          respond = resolve
+        })
+      }
+      return feed(url)
+    },
+  })
+  const old = configure({ autoCheck: true })
+  await configure({ notify: true })
+  assert.equal(signal.aborted, true)
+  await configure({ channel: 'nightly', autoCheck: true, notify: false })
+  respond(Response.json(release(stable)))
+  await old
+  assert.equal(updater.view().available.version, nightly)
+  assert.equal(updater.view().announce, false)
+})
+
+test('offline and rate limit errors offer a retry and never echo raw network errors', async (t) => {
+  let attempt = 0
+  const { updater, configure } = setup(t, {
+    fetch: async (url) => {
+      if (++attempt === 1) throw new Error('secret transcript /private/path')
+      if (attempt === 2) return new Response(null, { status: 429 })
+      if (attempt === 3) return new Response('invalid json')
+      return feed(url)
+    },
+  })
+  await configure()
+  await updater.check()
+  assert.match(updater.view().error, /connection/)
+  assert.doesNotMatch(JSON.stringify(updater.view()), /secret|private/)
+  await updater.check()
+  assert.match(updater.view().error, /Wait an hour/)
+  await updater.check()
+  assert.match(updater.view().error, /later/)
+  await updater.check()
+  assert.equal(updater.view().phase, 'available')
+})
+
+test('a verified installer requires consent, is checked again before use, and cannot outlive a channel change', async (t) => {
+  const dir = await downloads(t)
+  const { updater, configure, changes } = setup(t, {
+    downloads: dir,
+    device: { platform: 'win32', arch: 'x64' },
+  })
+  await configure()
+  await updater.check()
+  await updater.download()
+  assert.equal(updater.view().phase, 'ready')
+  assert.ok(
+    changes.some(
+      (step) => step.phase === 'downloading' && step.percent === 100,
+    ),
+  )
+  assert.equal(await updater.open(() => false, assert.fail, assert.fail), null)
+  let opened
+  await updater.open(
+    () => true,
+    async (file) => {
+      opened = file
+      return ''
+    },
+    assert.fail,
+  )
+  assert.equal(path.basename(opened), 'git-autopen-1.2.3-win-x64.exe')
+  assert.deepEqual(await fs.readFile(opened), bytes)
+  await fs.writeFile(opened, Buffer.alloc(bytes.length))
+  await assert.rejects(
+    updater.open(() => true, assert.fail, assert.fail),
+    /changed/,
+  )
+  await updater.download()
+  assert.equal(updater.view().phase, 'ready')
+  await configure({ channel: 'nightly' })
+  await assert.rejects(
+    updater.open(() => true, assert.fail, assert.fail),
+    /download/,
+  )
+})
+
+test('an OS launch failure offers a local fallback without leaking platform errors', async (t) => {
+  const { updater, configure } = setup(t, {
+    downloads: await downloads(t),
+    device: { platform: 'darwin', arch: 'arm64' },
+  })
+  const failed = async () => {
+    throw new Error('/private/username/installer.dmg')
+  }
+  await configure()
+  await updater.check()
+  await updater.download()
+  await assert.rejects(
+    updater.open(() => true, failed, assert.fail),
+    /Show the file in Downloads/,
+  )
+  await assert.rejects(
+    updater.open(assert.fail, assert.fail, failed, true),
+    /Look for git-autopen-1.2.3-mac-arm64.dmg in Downloads/,
+  )
+  assert.equal(updater.view().phase, 'ready')
+})
+
+test('checking again reuses only an unchanged verified package and drops a moved or altered one', async (t) => {
+  const dir = await downloads(t)
+  const { updater, configure, requests } = setup(t, { downloads: dir })
+  await configure()
+  await updater.check()
+  await updater.download()
+  await updater.check()
+  assert.equal(updater.view().phase, 'ready')
+  assert.equal(
+    requests.filter((url) => url.includes('/releases/download/')).length,
+    1,
+  )
+  let file
+  await updater.open(assert.fail, assert.fail, (selected) => {
+    file = selected
+  })
+  await fs.writeFile(file, Buffer.alloc(bytes.length))
+  await updater.check()
+  assert.equal(updater.view().phase, 'available')
+  await assert.rejects(
+    updater.open(assert.fail, assert.fail, assert.fail),
+    /verified package/,
+  )
+})
+
+test('nightly downloads follow only GitHub asset redirects and a valid AppImage is revealed in a new folder', async (t) => {
+  const dir = await downloads(t)
+  const target = 'https://release-assets.githubusercontent.com/asset?example'
+  const { updater, configure } = setup(t, {
+    downloads: dir,
+    fetch: async (url, init) => {
+      assert.equal(init.redirect, 'manual')
+      if (url.startsWith(repo)) return Response.redirect(target)
+      if (url === target) return new Response(bytes)
+      return feed(url)
+    },
+  })
+  await configure({ channel: 'nightly' })
+  await updater.check()
+  await updater.download()
+  let shown
+  await updater.open(assert.fail, assert.fail, (file) => {
+    shown = file
+  })
+  assert.equal(
+    path.basename(shown),
+    'git-autopen-' + nightly + '-linux-x86_64.AppImage',
+  )
+  assert.equal(path.dirname(path.dirname(shown)), dir)
+  assert.deepEqual(await fs.readFile(shown), bytes)
+  if (process.platform !== 'win32')
+    assert.equal((await fs.stat(shown)).mode & 0o777, 0o700)
+})
+
+test('oversized, truncated, corrupt and foreign downloads are discarded, then a safe retry succeeds', async (t) => {
+  const dir = await downloads(t)
+  const responses = [
+    new Response(Buffer.concat([bytes, bytes])),
+    new Response('short'),
+    new Response(Buffer.alloc(bytes.length)),
+    Response.redirect('https://example.test/untrusted'),
+    new Response(bytes),
+  ]
+  const { updater, configure } = setup(t, {
+    downloads: dir,
+    fetch: (url) => {
+      if (url.includes('example.test')) throw new Error('redirect was followed')
+      return url.startsWith(repo) ? responses.shift() : feed(url)
+    },
+  })
+  await configure()
+  await updater.check()
+  for (let i = 0; i < 4; i++) {
+    await updater.download()
+    assert.equal(updater.view().phase, 'available')
+    assert.match(updater.view().error, i < 3 ? /SHA-256/ : /complete release/)
+    assert.deepEqual(await fs.readdir(dir), [])
+  }
+  await updater.download()
+  assert.equal(updater.view().phase, 'ready')
+})
+
+test('an unavailable Downloads folder is distinguished from a network failure and can be retried', async (t) => {
+  const dir = await downloads(t)
+  const target = path.join(dir, 'Downloads')
+  await fs.writeFile(target, 'keep this file')
+  const { updater, configure } = setup(t, { downloads: target })
+  await configure()
+  await updater.check()
+  await updater.download()
+  assert.match(updater.view().error, /access to Downloads/)
+  assert.equal(await fs.readFile(target, 'utf8'), 'keep this file')
+  await fs.unlink(target)
+  await updater.download()
+  assert.equal(updater.view().phase, 'ready')
+})
+
+test('canceling an active transfer does not publish a partial file', async (t) => {
+  const dir = await downloads(t)
+  const { updater, configure } = setup(t, {
+    downloads: dir,
+    fetch: (url) => {
+      if (!url.startsWith(repo)) return feed(url)
+      return new Response(bytes)
+    },
+    changed: (state) => {
+      if (state.phase === 'downloading' && state.percent === 100)
+        updater.cancel()
+    },
+  })
+  await configure()
+  await updater.check()
+  await updater.download()
+  assert.equal(updater.view().phase, 'available')
+  assert.deepEqual(await fs.readdir(dir), [])
+})

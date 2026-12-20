@@ -113,18 +113,11 @@ function updateStatus() {
       available.version +
       (phase === 'ready' ? ' is verified' : ' is available')
     if (phase === 'ready') {
-      const portable = ['portable', 'AppImage'].includes(available.kind)
-      detail = `<p>${portable ? 'Show the verified file in Downloads. Quit this app and open the new ' + (available.kind === 'portable' ? 'portable executable' : 'AppImage') + '. Keep the old copy until the new one starts.' : available.kind === 'disk image' ? 'Open the disk image and drag Git Autopen into Applications.' : 'Open the installer and follow the Windows prompts.'}</p>
+      detail = `<p>${escape(available.name)}</p>
+      <p>Finish your work, then open the installer and follow the prompts.</p>
       <details><summary>Verified SHA-256</summary><code>${escape(available.sha256)}</code></details>`
       actions =
-        (portable
-          ? ''
-          : button(
-              'install',
-              'Open ' + available.kind,
-              'check',
-              'primary mini',
-            )) +
+        button('install', 'Open installer', 'check', 'primary mini') +
         button('reveal', 'Show in folder', 'folder-open', 'mini') +
         check
     } else {
@@ -149,12 +142,12 @@ function updateSettings() {
     <div class="release-head"><img src="icon.png" width="48" height="48" alt=""><div><h2>Git Autopen <span class="channel-chip">${labelChannel(running)}</span></h2><p>Running v${escape(version)}</p></div>
     ${button('releases', 'All releases', 'chevron-right', 'quiet mini')}</div>
     <div class="setting-row"><div><h3>Release channel</h3><p>Stable is recommended. Nightly offers early builds for testing.</p></div><div class="channel-picker" role="group" aria-label="Release channel">${channelButton('stable')}${channelButton('nightly')}</div></div>
-    ${running === channel ? '' : `<div class="switch-pending">${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}. Download and open ${selected} to finish switching.</span></div>`}
+    ${running === channel ? '' : `<div class="switch-pending">${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}. Install and open ${selected} to finish switching.</span></div>`}
     <div id="updateStatus">${updateStatus()}</div>
   </section>
   <section class="panel section">${panelHead('Update preferences', 'refresh-cw')}
     ${switchRow('autoCheck', 'Check automatically', 'Contact GitHub at startup and every six hours while open. Downloads always wait for you.')}
-    ${switchRow('notify', 'Update notifications', 'Show an in-app notice when an automatic check finds a release. Manual results are always visible here.')}
+    ${switchRow('notify', 'Update notifications', 'Show a banner and a dot next to Settings when an automatic check finds an update.')}
   </section>
   <p class="settings-note">${icon('lock-keyhole')}Only release metadata and the package you choose are requested. Your repository and key data stay on this device.</p>`
 }

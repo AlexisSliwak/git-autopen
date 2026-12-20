@@ -7,6 +7,7 @@ const {
   releasePlan,
   packageIdentity,
   expectedAssets,
+  installerNotes,
   verifyAssets,
 } = require('../../scripts/release.cjs')
 const manifest = require('../../package.json')
@@ -92,21 +93,40 @@ test('nightly metadata isolates OS registration, app data and Linux window ident
     assert.throws(() => packageIdentity(invalid))
 })
 
+test('both channels link directly to exactly the published installers and checksums', () => {
+  const repository = 'https://github.com/example/git-autopen'
+  const nightly = releasePlan({ ...main, versions: [manifest.version] }).version
+  for (const version of [manifest.version, nightly]) {
+    const notes = installerNotes(version, repository)
+    const urls = [...notes.matchAll(/\]\(([^)]+)\)/g)].map((match) => match[1])
+    assert.deepEqual(
+      urls,
+      [...expectedAssets(version), 'SHA256SUMS'].map(
+        (name) => repository + '/releases/download/v' + version + '/' + name,
+      ),
+    )
+  }
+  assert.throws(() => installerNotes('invalid', repository))
+})
+
 test('publishing rejects missing, extra, mismatched and empty assets', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'autopen-assets-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
   const version = manifest.version
   const files = expectedAssets(version)
-  assert.equal(files.length, 6)
-  assert.equal(files.filter((f) => f.endsWith('.exe')).length, 2)
-  assert.equal(files.filter((f) => f.endsWith('.AppImage')).length, 2)
-  assert.equal(files.filter((f) => f.endsWith('.dmg')).length, 2)
+  assert.equal(files.length, 7)
+  assert.equal(files.filter((f) => f.endsWith('.exe')).length, 1)
+  for (const extension of ['.pkg', '.deb', '.rpm'])
+    assert.equal(files.filter((f) => f.endsWith(extension)).length, 2)
   const verify = () => verifyAssets(dir, version)
   assert.throws(verify, /Incomplete/)
   for (const name of files) await fs.writeFile(path.join(dir, name), 'binary')
   verify()
   const first = path.join(dir, files[0])
-  const unknown = path.join(dir, 'debug.zip')
+  const unknown = path.join(
+    dir,
+    'git-autopen-' + version + '-win-x64-portable.exe',
+  )
   await fs.writeFile(unknown, 'extra')
   assert.throws(verify, /unexpected/)
   await fs.unlink(unknown)

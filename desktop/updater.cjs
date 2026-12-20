@@ -29,8 +29,8 @@ class Updater {
       ...this.status,
     }
     if (this.asset) {
-      const { version, name, size, kind, sha256 } = this.asset
-      publicState.available = { version, name, size, kind, sha256 }
+      const { version, name, size, sha256 } = this.asset
+      publicState.available = { version, name, size, sha256 }
     }
     return publicState
   }
@@ -51,7 +51,7 @@ class Updater {
       else this.publish({ phase: 'idle' })
     } else if (!autoCheck && this.task?.automatic) {
       this.cancel()
-    } else if (!notify && this.status.announce) {
+    } else if ((!autoCheck || !notify) && this.status.announce) {
       this.publish({ ...this.status, announce: false })
     }
     if (autoCheck && (switched || enabled)) return this.check(true)
@@ -176,8 +176,7 @@ class Updater {
       throw new Error(
         'Check for updates and download a verified package first.',
       )
-    const reveal = revealOnly || ['portable', 'AppImage'].includes(asset.kind)
-    if (!reveal && !(await confirm(asset))) return null
+    if (!revealOnly && !(await confirm(asset))) return null
     try {
       await verifyDownload(file, asset)
     } catch {
@@ -191,7 +190,7 @@ class Updater {
     }
     if (file !== this.file || asset !== this.asset)
       throw new Error('The selected release changed. Check for updates again.')
-    if (reveal) {
+    if (revealOnly) {
       try {
         await showFile(file)
       } catch {

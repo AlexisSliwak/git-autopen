@@ -39,7 +39,16 @@
       "LICENSE"
     ],
     "linux": {
-      "target": "AppImage",
+      "target": [
+        "deb",
+        "rpm"
+      ],
+      "maintainer": "Git Autopen contributors <AlexisSliwak@users.noreply.github.com>",
+      "publish": {
+        "provider": "github",
+        "owner": "AlexisSliwak",
+        "repo": "git-autopen"
+      },
       "category": "Development",
       "icon": "build/icon.png",
       "syncDesktopName": true,
@@ -50,11 +59,21 @@
         }
       ]
     },
+    "deb": {
+      "fpm": [
+        "--depends=libgbm1",
+        "--depends=libasound2t64 | libasound2"
+      ]
+    },
+    "rpm": {
+      "fpm": [
+        "--depends=libgbm.so.1()(64bit)",
+        "--depends=libasound.so.2()(64bit)",
+        "--rpm-rpmbuild-define=_build_id_links none"
+      ]
+    },
     "win": {
-      "target": [
-        "nsis",
-        "portable"
-      ],
+      "target": "nsis",
       "icon": "build/icon.png",
       "extraResources": [
         {
@@ -64,7 +83,7 @@
       ]
     },
     "mac": {
-      "target": "dmg",
+      "target": "pkg",
       "category": "public.app-category.developer-tools",
       "icon": "build/icon.png",
       "extraResources": [
@@ -73,9 +92,6 @@
           "to": "engine/autopen-engine"
         }
       ]
-    },
-    "portable": {
-      "artifactName": "git-autopen-${version}-win-${arch}-portable.${ext}"
     },
     "electronFuses": {
       "runAsNode": false,

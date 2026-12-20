@@ -1,5 +1,5 @@
 const { createHash } = require('node:crypto')
-const { createReadStream } = require('node:fs')
+const { createReadStream, existsSync, readFileSync } = require('node:fs')
 const {
   lstat,
   mkdir,
@@ -49,13 +49,36 @@ function newer(a, b) {
   return false
 }
 
-function assetSuffix(platform, arch, portable) {
-  if (platform === 'win32' && arch === 'x64')
-    return portable ? 'win-x64-portable.exe' : 'win-x64.exe'
+function linuxPackageType(resources) {
+  // Only development runs lack an installed package. A machine can have
+  // both package managers, so installed builds must use their own marker.
+  if (!resources) {
+    if (existsSync('/etc/debian_version')) return 'deb'
+    if (existsSync('/usr/bin/rpm')) return 'rpm'
+    return null
+  }
+  try {
+    const type = readFileSync(path.join(resources, 'package-type'), 'utf8')
+    if (type === 'deb' || type === 'rpm') return type
+  } catch {
+    // Keep the workspace usable even if the installation is incomplete.
+  }
+  return null
+}
+
+function assetSuffix({ platform, arch, packageType }) {
+  if (platform === 'win32' && arch === 'x64') return 'win-x64.exe'
   if (['arm64', 'x64'].includes(arch)) {
-    if (platform === 'darwin') return 'mac-' + arch + '.dmg'
-    if (platform === 'linux')
-      return 'linux-' + (arch === 'x64' ? 'x86_64' : arch) + '.AppImage'
+    if (platform === 'darwin') return 'mac-' + arch + '.pkg'
+    if (platform === 'linux') {
+      if (packageType === 'deb')
+        return arch === 'x64' ? 'linux-amd64.deb' : 'linux-arm64.deb'
+      if (packageType === 'rpm')
+        return arch === 'x64' ? 'linux-x86_64.rpm' : 'linux-aarch64.rpm'
+      throw new ReleaseError(
+        'Could not identify the installed Linux package. Choose the correct installer on the releases page.',
+      )
+    }
   }
   throw new ReleaseError(
     'No package is published for this platform. Check the releases page for supported devices.',
@@ -82,7 +105,7 @@ function selectRelease(releases, channel, device) {
   }
   if (!latest || !Array.isArray(latest.assets)) throw new ReleaseError(invalid)
   const version = latest.tag_name.slice(1)
-  const suffix = assetSuffix(device.platform, device.arch, device.portable)
+  const suffix = assetSuffix(device)
   const name = 'git-autopen-' + version + '-' + suffix
   const url = repo + '/releases/download/v' + version + '/' + name
   const files = latest.assets.filter((asset) => asset?.name === name)
@@ -98,20 +121,12 @@ function selectRelease(releases, channel, device) {
     !/^sha256:[a-f0-9]{64}$/.test(asset.digest)
   )
     throw new ReleaseError(invalid)
-  const kind = suffix.endsWith('.dmg')
-    ? 'disk image'
-    : suffix.endsWith('.AppImage')
-      ? 'AppImage'
-      : device.portable
-        ? 'portable'
-        : 'installer'
   return {
     version,
     name,
     size: asset.size,
     sha256: asset.digest.slice(7),
     url,
-    kind,
   }
 }
 
@@ -229,7 +244,6 @@ async function downloadRelease(fetch, asset, downloads, signal, progress) {
       })
       await output.sync()
       signal.throwIfAborted()
-      if (asset.kind === 'AppImage') await output.chmod(0o700)
     } finally {
       await output.close()
     }
@@ -257,6 +271,7 @@ async function verifyDownload(file, asset) {
 module.exports = {
   ReleaseError,
   repo,
+  linuxPackageType,
   findRelease,
   downloadRelease,
   verifyDownload,

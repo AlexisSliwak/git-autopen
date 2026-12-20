@@ -5,12 +5,22 @@ const { createHash } = require('node:crypto')
 const { expectedAssets, releasePlan } = require('../../scripts/release.cjs')
 const { version } = require('../../package.json')
 
-// Only the network, OS launch and native dialogs are substituted. Use a real
-// sandboxed window and a disposable configured Git repository for three launches.
+// Exercise the real main process and sandboxed window without waiting six
+// hours, contacting GitHub or launching any downloaded file.
 function install(data, shell) {
   const requests = []
   const links = []
   const reveals = []
+  const opened = []
+  const setInterval = global.setInterval
+  let periodicCheck
+  global.setInterval = (callback, delay, ...args) => {
+    if (delay === 6 * 60 * 60 * 1000) {
+      assert.equal(periodicCheck, undefined)
+      periodicCheck = callback
+    }
+    return setInterval(callback, delay, ...args)
+  }
   const nightly = releasePlan({
     versions: [version],
     date: new Date('2026-12-12T10:00:00Z'),
@@ -33,10 +43,11 @@ function install(data, shell) {
       browser_download_url: repo + '/releases/download/v' + v + '/' + name,
     })),
   })
+  let latest = version
   let corrupt = true
   global.fetch = async (url, { signal }) => {
     requests.push(url)
-    if (url.endsWith('/latest')) return Response.json(metadata(version))
+    if (url.endsWith('/latest')) return Response.json(metadata(latest))
     if (url.includes('/releases?'))
       return Response.json([metadata(version), metadata(nightly)])
     if (url.startsWith(repo + '/releases/download/v' + nightly + '/')) {
@@ -65,8 +76,9 @@ function install(data, shell) {
   shell.openExternal = async (url) => {
     links.push(url)
   }
-  shell.openPath = async () => {
-    throw new Error('An installer must not be launched in tests')
+  shell.openPath = async (file) => {
+    opened.push(file)
+    return ''
   }
   shell.showItemInFolder = (file) => {
     reveals.push(file)
@@ -83,6 +95,8 @@ function install(data, shell) {
     stage,
     dialogs,
   }) {
+    global.setInterval = setInterval
+    assert.equal(typeof periodicCheck, 'function')
     const expect = (expr) => waitFor(() => js(expr))
     const button = (action) => '[data-action="' + action + '"]'
     const tab = (key) => '[data-section="' + key + '"]'
@@ -164,6 +178,7 @@ function install(data, shell) {
     if (stage === 'reopen') {
       await text('Running v' + version)
       await text('Nightly selected')
+      await periodicCheck()
       assert.equal(requests.length, 0)
       const bounds = win.getNormalBounds()
       assert.equal(bounds.width, 820)
@@ -228,7 +243,38 @@ function install(data, shell) {
     }
     assert.equal(stage, 'configure')
     await text('Open a Git repository')
-    assert.equal(requests.length, 0)
+    const stableFeed =
+      'https://api.github.com/repos/AlexisSliwak/git-autopen/releases/latest'
+    assert.deepEqual(requests, [stableFeed])
+    assert.ok(await js('document.querySelector("#updateNotice").hidden'))
+    latest = nightly.split('-')[0]
+    await periodicCheck()
+    await expect(
+      '!document.querySelector("#updateNotice").hidden && !document.querySelector("#updateDot").hidden',
+    )
+    assert.equal(
+      await js('document.querySelector("#updateNotice span").innerText'),
+      'Stable v' + latest + ' is available.',
+    )
+    await screenshot('notice')
+    await click(button('dismissUpdate'))
+    await periodicCheck()
+    await expect(
+      'document.querySelector("#updateNotice").hidden && document.querySelector("#updateDot").hidden',
+    )
+    // Dismissing one release must not hide the next one.
+    latest = Number(version.split('.')[0]) + 1 + '.0.0'
+    await periodicCheck()
+    await expect('!document.querySelector("#updateNotice").hidden')
+    await click('#updateNotice ' + tab('updates'))
+    await text('Stable v' + latest + ' is available')
+    assert.deepEqual(requests, Array(4).fill(stableFeed))
+    assert.deepEqual(opened, [])
+    await click(tab('general'))
+    await text('Manage preferences')
+    await click('[data-page=workspace]')
+    await text('Open a Git repository')
+    assert.ok(await js('document.querySelector("#updateNotice").hidden'))
     await click('.hero ' + button('pick'))
     await text('Preview history')
     await click('[data-page=profile]')
@@ -330,18 +376,33 @@ function install(data, shell) {
     await screenshot('shortcut-conflict')
     await click(tab('updates'))
     await text('Running v' + version)
+    await text('Stable v' + latest + ' is available')
+    for (const option of ['autoCheck', 'notify'])
+      assert.equal(
+        await js(
+          'document.querySelector("[data-switch=' +
+            option +
+            ']").getAttribute("aria-checked")',
+        ),
+        'true',
+      )
     await screenshot('updates')
+    await click('[data-switch=autoCheck]')
+    await expect(
+      'document.querySelector("[data-switch=autoCheck]").getAttribute("aria-checked")==="false"',
+    )
     await click('[data-switch=notify]')
     await expect(
       'document.querySelector("[data-switch=notify]").getAttribute("aria-checked")==="false"',
     )
     await click('[data-channel=nightly]')
     await text('Nightly selected')
-    assert.equal(requests.length, 0)
+    await periodicCheck()
+    assert.equal(requests.length, 4)
     await click('[data-switch=autoCheck]')
     await text('Nightly v' + nightly + ' is available')
     assert.ok(await js('document.querySelector("#updateNotice").hidden'))
-    assert.match(requests[0], /\/releases\?/)
+    assert.match(requests[4], /\/releases\?/)
     await click('[data-switch=autoCheck]')
     await expect(
       'document.querySelector("[data-switch=autoCheck]").getAttribute("aria-checked")==="false"',
@@ -350,11 +411,19 @@ function install(data, shell) {
     await text('did not match')
     await click(button('download'))
     await text('is verified')
+    await click(button('install'))
+    await waitFor(() => dialogs.at(-1)?.title === 'Open verified download')
+    assert.equal(dialogs.at(-1).buttons[1], 'Open installer')
+    assert.deepEqual(opened, [])
+    await click(button('install'))
+    await waitFor(() => opened.length === 1)
     await click(button('reveal'))
     await expect(
       'document.querySelector("main").getAttribute("aria-busy")==="false"',
     )
     assert.equal(reveals.length, 1)
+    assert.equal(opened[0], reveals[0])
+    assert.ok(dialogs.at(-1).detail.includes(path.basename(opened[0])))
     assert.deepEqual(await fs.readFile(reveals[0]), payload)
     assert.equal(path.dirname(path.dirname(reveals[0])), data)
     win.setSize(820, 640)
@@ -390,7 +459,7 @@ function install(data, shell) {
     await text('Nightly selected')
     await click('#toggleRail')
     await expect('document.body.classList.contains("rail-hidden")')
-    assert.equal(requests.length, 3)
+    assert.equal(requests.length, 7)
   }
   return { exercise }
 }

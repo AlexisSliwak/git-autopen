@@ -30,13 +30,17 @@ async function reopen(file) {
   return settings
 }
 
-test('fresh preferences are stable, manual, and independent of update notifications', async (t) => {
+test('fresh installs check Stable automatically and respect saved check and notice opt-outs', async (t) => {
   const file = await storage(t)
   const store = await reopen(file)
   assert.equal(store.data.global.channel, 'stable')
-  assert.equal(store.data.global.autoCheck, false)
+  assert.equal(store.data.global.autoCheck, true)
   assert.equal(store.data.global.notify, true)
   await store.change('global', 'channel', 'nightly')
+  await store.change('global', 'autoCheck', false)
+  const manual = await reopen(file)
+  assert.equal(manual.data.global.autoCheck, false)
+  assert.equal(manual.data.global.notify, true)
   await store.change('global', 'autoCheck', true)
   await store.change('global', 'notify', false)
   const next = await reopen(file)
@@ -135,7 +139,7 @@ test('simultaneous writers cannot report success for a lost preference change', 
   const file = await storage(t)
   const [first, second] = await Promise.all([reopen(file), reopen(file)])
   const results = await Promise.allSettled([
-    first.change('global', 'autoCheck', true),
+    first.change('global', 'autoCheck', false),
     second.change('global', 'density', 'compact'),
   ])
   const rejected = results.filter((item) => item.status === 'rejected')
@@ -143,12 +147,12 @@ test('simultaneous writers cannot report success for a lost preference change', 
   assert.match(rejected[0].reason.message, /another window/i)
   const saved = await reopen(file)
   const won = results[0].status === 'fulfilled'
-  assert.equal(saved.data.global.autoCheck, won)
+  assert.equal(saved.data.global.autoCheck, !won)
   assert.equal(saved.data.global.density, won ? 'comfortable' : 'compact')
   if (won) await saved.change('global', 'density', 'compact')
-  else await saved.change('global', 'autoCheck', true)
+  else await saved.change('global', 'autoCheck', false)
   const updated = await reopen(file)
-  assert.equal(updated.data.global.autoCheck, true)
+  assert.equal(updated.data.global.autoCheck, false)
   assert.equal(updated.data.global.density, 'compact')
 })
 
@@ -202,7 +206,10 @@ test('invalid imports, oversized files and interrupted writes do not replace exi
   await assert.rejects(broken.change('global', 'notify', false))
   assert.equal(await fs.readFile(file, 'utf8'), 'not valid JSON')
   await broken.reset()
-  assert.equal((await reopen(file)).warning, '')
+  const restored = await reopen(file)
+  assert.equal(restored.warning, '')
+  assert.equal(restored.data.global.autoCheck, true)
+  assert.equal(restored.data.global.notify, true)
 })
 
 test('imports reject directories, malformed UTF-8 and links to unrelated files', async (t) => {

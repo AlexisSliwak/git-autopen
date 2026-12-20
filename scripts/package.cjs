@@ -10,13 +10,12 @@ const { appId, ...metadata } = packageIdentity(
 // GitHub represents missing secrets as empty strings. The macOS packager
 // otherwise tries to import an empty certificate path into its keychain.
 const mac = {}
-if (
-  process.platform === 'darwin' &&
-  process.env.GITHUB_ACTIONS &&
-  !process.env.CSC_LINK
-) {
-  delete process.env.CSC_LINK
-  mac.identity = '-'
+if (process.platform === 'darwin' && process.env.GITHUB_ACTIONS) {
+  if (!process.env.CSC_INSTALLER_LINK) delete process.env.CSC_INSTALLER_LINK
+  if (!process.env.CSC_LINK) {
+    delete process.env.CSC_LINK
+    mac.identity = '-'
+  }
 }
 
 // Check the actual payload before it is signed or wrapped in an installer.
@@ -105,6 +104,7 @@ build({
     productName: metadata.productName,
     extraMetadata: metadata,
     mac,
+    pkg: { mustClose: [appId] },
     afterPack,
   },
 }).catch((error) => {

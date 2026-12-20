@@ -13,7 +13,7 @@ const { readJSON, writeJSON } = require('./storage.cjs')
 
 const defaults = {
   channel: 'stable',
-  autoCheck: false,
+  autoCheck: true,
   notify: true,
   restore: true,
   match: 'author',
@@ -185,7 +185,10 @@ class Preferences {
       this.warning = ''
     } catch (error) {
       this.data = initial()
-      if (error.code !== 'ENOENT') this.data.global.restore = false
+      if (error.code !== 'ENOENT') {
+        this.data.global.autoCheck = false
+        this.data.global.restore = false
+      }
       this.warning =
         error.code === 'ENOENT'
           ? ''

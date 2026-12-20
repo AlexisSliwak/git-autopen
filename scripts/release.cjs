@@ -72,15 +72,45 @@ function releasePlan({ event, ref, run, date, versions, published }) {
   }
 }
 
+const installers = {
+  'win-x64.exe': 'Windows x64 (.exe)',
+  'mac-arm64.pkg': 'macOS Apple silicon (.pkg)',
+  'mac-x64.pkg': 'macOS Intel (.pkg)',
+  'linux-amd64.deb': 'Debian / Ubuntu x64 (.deb)',
+  'linux-arm64.deb': 'Debian / Ubuntu ARM64 (.deb)',
+  'linux-x86_64.rpm': 'Fedora x64 (.rpm)',
+  'linux-aarch64.rpm': 'Fedora ARM64 (.rpm)',
+}
+
+function installerFiles(version) {
+  return Object.entries(installers).map(([suffix, label]) => ({
+    name: `git-autopen-${version}-${suffix}`,
+    label,
+  }))
+}
+
 function expectedAssets(version) {
+  return installerFiles(version).map(({ name }) => name)
+}
+
+function installerNotes(version, repository) {
+  packageIdentity(version)
+  const base = repository + '/releases/download/v' + version + '/'
+  const links = installerFiles(version).map(
+    ({ name, label }) => `- [${label}](${base}${name})`,
+  )
   return [
-    'linux-arm64.AppImage',
-    'linux-x86_64.AppImage',
-    'mac-arm64.dmg',
-    'mac-x64.dmg',
-    'win-x64-portable.exe',
-    'win-x64.exe',
-  ].map((suffix) => 'git-autopen-' + version + '-' + suffix)
+    '## Install Git Autopen',
+    '',
+    'Choose your installer below. GitHub’s source archives are for developers.',
+    '',
+    ...links,
+    '',
+    'Verify your download with [SHA256SUMS](' +
+      base +
+      'SHA256SUMS) before opening it.',
+    '',
+  ].join('\n')
 }
 
 function verifyAssets(directory, version) {
@@ -146,7 +176,22 @@ if (require.main === module) {
   if (process.argv[2] === 'plan') plan(process.env)
   else if (process.argv[2] === 'verify' && process.argv[3])
     verifyAssets('dist', process.argv[3])
-  else throw new Error('Specify plan or verify <version>.')
+  else if (
+    process.argv[2] === 'installers' &&
+    process.argv[3] &&
+    process.argv[4]
+  )
+    console.log(installerNotes(process.argv[3], process.argv[4]))
+  else
+    throw new Error(
+      'Specify plan, verify <version> or installers <version> <repository URL>.',
+    )
 }
 
-module.exports = { releasePlan, packageIdentity, expectedAssets, verifyAssets }
+module.exports = {
+  releasePlan,
+  packageIdentity,
+  expectedAssets,
+  installerNotes,
+  verifyAssets,
+}

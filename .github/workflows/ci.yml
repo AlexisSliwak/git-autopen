@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [ubuntu-24.04, windows-2025, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -75,6 +75,7 @@ jobs:
           npm audit --audit-level=high
       - run: npm test
       - name: Install the Electron runtime for window tests
+        if: runner.os != 'macOS'
         run: node node_modules/electron/install.js
       - name: Exercise the sandboxed desktop on Linux
         if: runner.os == 'Linux'
@@ -88,6 +89,9 @@ jobs:
       - name: Package and check the native payload
         if: ${{ !inputs.release_build }}
         run: npm run dist
+      - name: Verify Linux installer dependencies, file paths and update formats
+        if: runner.os == 'Linux' && !inputs.release_build
+        run: bash scripts/verify-linux-installers.sh
 
   workflows:
     name: Workflow validation

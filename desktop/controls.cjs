@@ -6,7 +6,7 @@ const { Diagnostics } = require('./diagnostics.cjs')
 const { profileExport, profileDraft } = require('./profile-transfer.cjs')
 const { readJSON, writeJSON } = require('./storage.cjs')
 const { Updater } = require('./updater.cjs')
-const { repo } = require('./releases.cjs')
+const { repo, linuxPackageType } = require('./releases.cjs')
 
 async function confirm(win, title, message, detail, action) {
   const { response } = await dialog.showMessageBox(win, {
@@ -79,7 +79,10 @@ class Controls {
       device: {
         platform: process.platform,
         arch: process.arch,
-        portable: Boolean(process.env.PORTABLE_EXECUTABLE_FILE),
+        packageType:
+          process.platform === 'linux'
+            ? linuxPackageType(app.isPackaged ? process.resourcesPath : null)
+            : undefined,
       },
       downloads: app.getPath('downloads'),
       fetch: (...args) => fetch(...args),
@@ -197,7 +200,7 @@ class Controls {
           win(),
           'Restore defaults',
           'Restore default preferences for both channels?',
-          'This resets shortcuts, update choices and appearance overrides. Your signing profiles, Git history, recent folders and recovery records will stay intact.',
+          'This turns on automatic GitHub checks and update notices, and resets shortcuts, channel and appearance overrides. Your signing profiles, Git history, recent folders and recovery records will stay intact.',
           'Restore defaults',
         ))
       )
@@ -298,13 +301,10 @@ class Controls {
           confirm(
             win(),
             'Open verified download',
-            'Open Git Autopen ' + asset.version + '?',
-            'The SHA-256 matches the GitHub release. ' +
-              (asset.kind === 'disk image'
-                ? 'macOS may warn about an unnotarized app. Drag Git Autopen into Applications.'
-                : 'Windows may warn about an unsigned installer. Review the installer prompts.') +
-              ' Finish any work before closing this version.',
-            'Open ' + asset.kind,
+            'Open the Git Autopen ' + asset.version + ' installer?',
+            asset.name +
+              '\n\nThe SHA-256 matches the GitHub release. Finish any work before installing. Review the publisher and any warnings from your operating system.',
+            'Open installer',
           ),
         (file) => shell.openPath(file),
         (file) => shell.showItemInFolder(file),

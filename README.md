@@ -13,15 +13,16 @@ New to the history editor? [Follow a change through a repository](docs/history.m
 
 Install Git 2.45 or newer on the machine running Git Autopen. Browsing a repository and editing unsigned history require no signing key. To sign, install GnuPG with a usable secret signing key or a modern OpenSSH client with SSH signature support. You can use a signing subkey with an offline GPG primary or a key held by an SSH agent. See [key setup and troubleshooting](docs/signing.md).
 
-Choose the [latest stable release](https://github.com/AlexisSliwak/git-autopen/releases/latest). Upgrading from v0.3.0? Install the new package manually. [Version 0.4.0](docs/releases/v0.4.0.md) introduces the history editor, SSH signing and in-app update checks. Finish any pending recovery in the channel that created it before switching builds.
+Choose your installer from the [latest stable release](https://github.com/AlexisSliwak/git-autopen/releases/latest). GitHub also lists source code archives for developers. You can install the app without extracting an archive. Finish any pending recovery in the channel that created it before switching builds.
 
-| Platform | Download and launch |
+| Platform | Installer |
 | --- | --- |
-| Windows x64 | Run the `win-x64.exe` installer or launch `win-x64-portable.exe` directly. |
-| macOS | Choose `mac-arm64.dmg` for Apple silicon or `mac-x64.dmg` for Intel. Drag Git Autopen to Applications. |
-| Linux | Choose the `linux-x86_64.AppImage` or `linux-arm64.AppImage` for your CPU. Make it executable, then open it in a desktop session. |
+| Windows x64 | Run `win-x64.exe`. |
+| macOS | Open `mac-arm64.pkg` for Apple silicon or `mac-x64.pkg` for Intel. Follow the Installer prompts. |
+| Debian or Ubuntu | Open `linux-amd64.deb` for x64 or `linux-arm64.deb` for ARM64 with your package installer. |
+| Fedora or another compatible RPM distribution | Open `linux-x86_64.rpm` for x64 or `linux-aarch64.rpm` for ARM64 with your package installer. |
 
-If Linux reports a missing `libfuse.so.2`, install your distribution's FUSE 2 compatibility library (`libfuse2t64` on Ubuntu 24.04) or run the executable with `--appimage-extract-and-run`. The [AppImage troubleshooting guide](https://docs.appimage.org/user-guide/troubleshooting/fuse.html) covers both options.
+The table shows the end of each filename. [Version 0.4.0](docs/releases/v0.4.0.md) and earlier have different downloads. If you use a portable Windows build, a macOS disk image or a Linux AppImage, download the first new installer directly from Releases. Those builds look for the old filenames. After installing, open Git Autopen from your applications menu.
 
 Each release includes `SHA256SUMS` and [GitHub build provenance](docs/releasing.md#verify-a-download). Windows may warn about an unknown publisher. macOS may block an app without Developer ID signing and notarization. Check the release notes and verify your download before opening it. You can also [run a checkout](#build-and-test).
 
@@ -31,9 +32,9 @@ Each release includes `SHA256SUMS` and [GitHub build provenance](docs/releasing.
 
 Open **Settings → Updates** to see the running version and channel. New installations target **Stable**. Select **Nightly** for prereleases or switch back to **Stable** at any time. The choice persists across both installed apps. A pending switch leaves the running app unchanged until you install and open the selected build.
 
-Select **Check for updates**, then **Download and verify**. Git Autopen checks the package size and SHA-256 against the GitHub release and checks the file again before opening or revealing it. For a Windows installer or macOS disk image, confirm before opening it. For a portable executable or AppImage, select **Show in folder**, quit the current app and launch the new file. Keep the old copy until the new one starts. If a download fails, retry it or visit [all releases](https://github.com/AlexisSliwak/git-autopen/releases).
+By default, Git Autopen checks GitHub at startup and every six hours while open. A banner and a dot next to **Settings** indicate an available update. Choose **View update** or dismiss the banner for that version in the current window. **Check automatically** and **Update notifications** have separate switches. Upgrades preserve saved settings, including a previous choice of manual checks. **Check for updates** always works on demand. Signing works offline.
 
-**Check automatically** is off by default. Turning it on contacts GitHub at startup and every six hours while the app is open. **Update notifications** controls in-app notices independently. Manual checks remain available. Downloads always require your action. Signing works offline.
+Select **Download and verify** to get the installer for your platform. Git Autopen checks its size and SHA-256 against the GitHub release and checks it again before opening or revealing it. Finish your work, select **Open installer**, confirm, then follow the system prompts. If the system cannot open it, select **Show in folder** and choose your package installer. Downloads and installation always require your action.
 
 ## Explore a repository
 
@@ -165,7 +166,7 @@ npm ci
 npm start
 ```
 
-The first start builds the private Rust engine and opens the desktop workspace. The installer includes Electron and the engine. To build an installer for the current OS and architecture, run `npm run dist`. Artifacts appear in `dist/`. Use `npm run pack` for an unpacked application.
+The first start builds the private Rust engine and opens the desktop workspace. The installer includes Electron and the engine. To build installers for the current OS and architecture, run `npm run dist`. On Linux, install the RPM build tools (`rpm` on Ubuntu) and `xz-utils` first. The [installer check](scripts/verify-linux-installers.sh) also uses `dpkg-deb`, `rpm2cpio`, GNU tar and cpio. Artifacts appear in `dist/`. Use `npm run pack` for an unpacked application.
 
 ```bash
 cargo fmt --all -- --check

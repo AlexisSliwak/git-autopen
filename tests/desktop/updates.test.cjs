@@ -7,6 +7,7 @@ const path = require('node:path')
 const { expectedAssets } = require('../../scripts/release.cjs')
 const {
   repo,
+  linuxPackageType,
   findRelease,
   selectRelease,
   newer,
@@ -17,7 +18,7 @@ const bytes = Buffer.from('This is a fixture, not an executable.')
 const sha256 = createHash('sha256').update(bytes).digest('hex')
 const nightly = '1.2.4-nightly.20261212.10'
 const stable = '1.2.3'
-const linux = { platform: 'linux', arch: 'x64' }
+const linux = { platform: 'linux', arch: 'x64', packageType: 'deb' }
 function release(version) {
   return {
     tag_name: 'v' + version,
@@ -73,21 +74,25 @@ async function downloads(t) {
   return dir
 }
 
-test('delivery matches every release target including the Windows portable app', () => {
+test('delivery matches every native installer on both channels', () => {
   const targets = [
-    ['linux', 'arm64', false],
-    ['linux', 'x64', false],
-    ['darwin', 'arm64', false],
-    ['darwin', 'x64', false],
-    ['win32', 'x64', true],
-    ['win32', 'x64', false],
+    ['win32', 'x64'],
+    ['darwin', 'arm64'],
+    ['darwin', 'x64'],
+    ['linux', 'x64', 'deb'],
+    ['linux', 'arm64', 'deb'],
+    ['linux', 'x64', 'rpm'],
+    ['linux', 'arm64', 'rpm'],
   ]
   for (const version of [stable, nightly]) {
     const channel = version === stable ? 'stable' : 'nightly'
     const names = targets.map(
-      ([platform, arch, portable]) =>
-        selectRelease([release(version)], channel, { platform, arch, portable })
-          .name,
+      ([platform, arch, packageType]) =>
+        selectRelease([release(version)], channel, {
+          platform,
+          arch,
+          packageType,
+        }).name,
     )
     assert.deepEqual(names, expectedAssets(version))
   }
@@ -99,6 +104,48 @@ test('delivery matches every release target including the Windows portable app',
       }),
     /supported devices/,
   )
+})
+
+test('Linux uses its installed package marker and refuses an absent or unknown format', async (t) => {
+  const resources = await downloads(t)
+  const marker = path.join(resources, 'package-type')
+  const select = () =>
+    selectRelease([release(stable)], 'stable', {
+      ...linux,
+      packageType: linuxPackageType(resources),
+    })
+  assert.throws(select, /installed Linux package/)
+  for (const type of ['AppImage', '', 'rpm\n', '../deb']) {
+    await fs.writeFile(marker, type)
+    assert.throws(select, /installed Linux package/)
+  }
+  await fs.writeFile(marker, 'rpm')
+  assert.equal(select().name, 'git-autopen-1.2.3-linux-x86_64.rpm')
+  await fs.writeFile(marker, 'deb')
+  assert.equal(select().name, 'git-autopen-1.2.3-linux-amd64.deb')
+})
+
+test('older archive and portable names never substitute for a missing installer', () => {
+  for (const [device, suffix] of [
+    [linux, 'linux-x86_64.AppImage'],
+    [{ platform: 'darwin', arch: 'x64' }, 'mac-x64.dmg'],
+    [{ platform: 'win32', arch: 'x64' }, 'win-x64-portable.exe'],
+  ]) {
+    const old = release(stable)
+    const name = 'git-autopen-' + stable + '-' + suffix
+    old.assets = [
+      {
+        ...old.assets[0],
+        name,
+        browser_download_url:
+          repo + '/releases/download/v' + stable + '/' + name,
+      },
+    ]
+    assert.throws(
+      () => selectRelease([old], 'stable', device),
+      /complete release/,
+    )
+  }
 })
 
 test('a channel never substitutes a draft, malformed date, unrelated tag, or wrong prerelease', () => {
@@ -133,14 +180,19 @@ test('missing, ambiguous, redirected, oversized, or unverifiable assets fail clo
     { browser_download_url: 'https://example.test/installer' },
   ]) {
     const bad = release(stable)
-    Object.assign(bad.assets[1], edits)
+    Object.assign(
+      bad.assets.find((asset) => asset.name.endsWith('amd64.deb')),
+      edits,
+    )
     assert.throws(
       () => selectRelease([release('1.0.0'), bad], 'stable', linux),
       /complete release/,
     )
   }
   const duplicate = release(stable)
-  duplicate.assets.push(duplicate.assets[1])
+  duplicate.assets.push(
+    duplicate.assets.find((asset) => asset.name.endsWith('amd64.deb')),
+  )
   assert.throws(
     () => selectRelease([duplicate], 'stable', linux),
     /complete release/,
@@ -203,6 +255,26 @@ test('returning from Nightly can deliver an older stable version, without enabli
   const future = setup(t, { version: '2.0.0' })
   await future.configure({ autoCheck: true })
   assert.equal(future.updater.view().phase, 'current')
+})
+
+test('automatic checks only announce new releases, never download, and respect either opt-out', async (t) => {
+  const { updater, configure, requests } = setup(t)
+  await configure({ autoCheck: true })
+  assert.equal(updater.view().announce, true)
+  await configure({ autoCheck: true })
+  assert.equal(requests.length, 1)
+  await configure({ autoCheck: false })
+  assert.equal(updater.view().announce, false)
+  await updater.check(true)
+  assert.equal(requests.length, 1)
+  await configure({ autoCheck: true, notify: false })
+  assert.equal(updater.view().announce, false)
+  assert.equal(updater.view().available.version, stable)
+  await configure({ autoCheck: true, notify: true })
+  await updater.check(true)
+  assert.equal(updater.view().announce, true)
+  assert.equal(requests.length, 3)
+  assert.ok(requests.every((url) => url.endsWith('/releases/latest')))
 })
 
 test('turning checks off cancels the automatic request and late results cannot replace the selected channel', async (t) => {
@@ -297,7 +369,7 @@ test('an OS launch failure offers a local fallback without leaking platform erro
     device: { platform: 'darwin', arch: 'arm64' },
   })
   const failed = async () => {
-    throw new Error('/private/username/installer.dmg')
+    throw new Error('/private/username/installer.pkg')
   }
   await configure()
   await updater.check()
@@ -308,7 +380,7 @@ test('an OS launch failure offers a local fallback without leaking platform erro
   )
   await assert.rejects(
     updater.open(assert.fail, assert.fail, failed, true),
-    /Look for git-autopen-1.2.3-mac-arm64.dmg in Downloads/,
+    /Look for git-autopen-1\.2\.3-mac-arm64\.pkg in Downloads/,
   )
   assert.equal(updater.view().phase, 'ready')
 })
@@ -326,9 +398,14 @@ test('checking again reuses only an unchanged verified package and drops a moved
     1,
   )
   let file
-  await updater.open(assert.fail, assert.fail, (selected) => {
-    file = selected
-  })
+  await updater.open(
+    assert.fail,
+    assert.fail,
+    (selected) => {
+      file = selected
+    },
+    true,
+  )
   await fs.writeFile(file, Buffer.alloc(bytes.length))
   await updater.check()
   assert.equal(updater.view().phase, 'available')
@@ -338,7 +415,7 @@ test('checking again reuses only an unchanged verified package and drops a moved
   )
 })
 
-test('nightly downloads follow only GitHub asset redirects and a valid AppImage is revealed in a new folder', async (t) => {
+test('nightly downloads follow only GitHub asset redirects and a Linux installer opens only with consent', async (t) => {
   const dir = await downloads(t)
   const target = 'https://release-assets.githubusercontent.com/asset?example'
   const { updater, configure } = setup(t, {
@@ -353,18 +430,33 @@ test('nightly downloads follow only GitHub asset redirects and a valid AppImage 
   await configure({ channel: 'nightly' })
   await updater.check()
   await updater.download()
+  assert.equal(await updater.open(() => false, assert.fail, assert.fail), null)
   let shown
-  await updater.open(assert.fail, assert.fail, (file) => {
-    shown = file
-  })
+  await updater.open(
+    assert.fail,
+    assert.fail,
+    (file) => {
+      shown = file
+    },
+    true,
+  )
   assert.equal(
     path.basename(shown),
-    'git-autopen-' + nightly + '-linux-x86_64.AppImage',
+    'git-autopen-' + nightly + '-linux-amd64.deb',
   )
   assert.equal(path.dirname(path.dirname(shown)), dir)
   assert.deepEqual(await fs.readFile(shown), bytes)
   if (process.platform !== 'win32')
-    assert.equal((await fs.stat(shown)).mode & 0o777, 0o700)
+    assert.equal((await fs.stat(shown)).mode & 0o777, 0o600)
+  let opened
+  await updater.open(
+    () => true,
+    (file) => {
+      opened = file
+    },
+    assert.fail,
+  )
+  assert.equal(opened, shown)
 })
 
 test('oversized, truncated, corrupt and foreign downloads are discarded, then a safe retry succeeds', async (t) => {

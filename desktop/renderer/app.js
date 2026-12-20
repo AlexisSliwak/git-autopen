@@ -443,7 +443,7 @@ function guideView() {
     ) +
     block(
       'Get updates',
-      'Settings → Updates shows the running build and the selected channel. Stable is the default. Choose Stable or Nightly, check for updates, then download and verify the selected release. Open the installer or disk image after confirmation. For an AppImage or portable app, show the file in its folder, quit and launch the new file. A switch takes effect when you open the new build. Optional automatic checks contact GitHub at startup and every six hours. In-app notices have a separate switch. Manual checks always work independently of those switches.',
+      'New installations check GitHub for Stable releases at startup and every six hours while open. Choose View update in the banner or open Settings → Updates. You can switch to Nightly, turn off automatic checks or notices separately, or check manually. Saved choices carry over. Choose Download and verify, then Open installer. Confirm the prompt and follow the installer steps. Show in folder lets you open the verified file yourself. Start the installed app to finish updating or switching channels.',
     ) +
     block(
       'Get help',

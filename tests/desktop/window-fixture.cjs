@@ -21,7 +21,8 @@ if (stage)
   settingsFixture = require('./settings-window.cjs').install(testData, shell)
 else
   global.fetch = async () => {
-    throw new Error('Unexpected network request in a signing test.')
+    // Signing and history editing must keep working when startup checks fail.
+    throw new Error('Offline desktop fixture.')
   }
 let confirmations = 0
 dialog.showSaveDialog = async (_win, options) => ({
@@ -68,6 +69,10 @@ dialog.showMessageBox = async (win, options) => {
     return { response: 1 }
   }
   if (stage) {
+    if (options.title === 'Open verified download') {
+      const attempts = dialogs.filter((item) => item.title === options.title)
+      return { response: attempts.length === 1 ? 0 : 1 }
+    }
     if (options.title === 'Close Git Autopen') {
       if (options.detail.includes('Unsaved signing profile'))
         return { response: 0 }

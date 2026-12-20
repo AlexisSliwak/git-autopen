@@ -10,6 +10,12 @@ runs:
     - name: Install the pinned Rust toolchain
       shell: bash
       run: rustup toolchain install --no-self-update
+    - name: Install Linux packaging tools
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends rpm cpio
     - name: Install desktop dependencies
       shell: bash
       run: npm ci --ignore-scripts --no-audit --no-fund

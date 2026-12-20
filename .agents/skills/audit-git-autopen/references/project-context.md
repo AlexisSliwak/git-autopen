@@ -77,9 +77,11 @@ desktop/workspace.cjs verifies the original binding without restoring approval.
 Check that an imported executable hint cannot select a process. Inspect the
 serialized diagnostic log for raw input, paths and tool output.
 
-Trace automatic and manual checks from preferences through desktop/updater.cjs
-and desktop/releases.cjs to the exact asset named by scripts/release.cjs. Test a
-lower Stable version when returning from Nightly, an old request completing
+Trace startup, six-hour and manual checks from preferences through
+desktop/controls.cjs, desktop/updater.cjs and desktop/releases.cjs to the exact
+installer named by scripts/release.cjs. Check fresh defaults, saved opt-outs,
+unreadable preferences, notice dismissal and explicit consent before opening.
+Test a lower Stable version when returning from Nightly, an old request completing
 after a switch, notifications disabled, a canceled transfer and an altered
 download. Check both the running and pending channel. Use fixture responses,
 disposable data and substituted OS actions. Never launch a downloaded installer
@@ -102,7 +104,7 @@ Use captured stdout/stderr, exit status, raw objects, and ref snapshots together
 
 **Anchors:** Cargo.toml (dependency-free, edition 2024, MSRV 1.85, unsafe forbidden, release settings), rust-toolchain.toml (currently 1.97.1), .github/workflows/ci.yml, .github/workflows/release.yml, tests/integration/ scenarios and tests/support/mod.rs TestContext/key/temp cleanup helpers.
 
-CI checks Windows and Ubuntu plus Ubuntu MSRV. The desktop matrix runs formatting, dependency checks, Node tests and real window scenarios. Release reuses CI before packaging. Trace .github/workflows/release.yml through scripts/release.cjs and scripts/package.cjs. Check tag and lockfile agreement, scheduled deduplication, manual main-only nightlies, native engine bytes and ASAR channel metadata. Verify the six installer names, SHA256SUMS, provenance and latest/prerelease flags against docs/releasing.md. Check OS signing separately. Use `npm run format:check`, `npm test`, `npm run test:ui` with a display and `npm run dist` on the platform under review. Manual release dispatch publishes a real nightly and is outside audit scope.
+CI checks Rust on Windows and Ubuntu plus Ubuntu MSRV. Desktop CI packages on Windows, Linux and macOS and runs real window scenarios on Windows and Linux. Release reuses CI before packaging. Trace .github/workflows/release.yml through scripts/release.cjs and scripts/package.cjs. Check tag and lockfile agreement, scheduled deduplication, manual main-only nightlies, native engine bytes and ASAR channel metadata. Verify the seven installer links and filenames, SHA256SUMS, provenance and latest/prerelease flags against docs/releasing.md. Check OS signing separately. Use `npm run format:check`, `npm test`, `npm run test:ui` with a display and `npm run dist` on the platform under review. On Linux, run `bash scripts/verify-linux-installers.sh` to check runtime dependencies, conflicting RPM build ID links and the DEB and RPM update markers. Manual release dispatch publishes a real nightly and is outside audit scope.
 
 Verify fixture subprocess environments isolate Git config, keyrings, repository overrides, and identities, and inspect cleanup on Windows/Unix. Real test keys are temporary. Never substitute personal keys to overcome a failed fixture. In tests/desktop/window-fixture.cjs native picker, clipboard and dialog responses are substituted. Exercise scrolled progress, keyboard focus after preview and errors, long paths and backup refs, and failed reads at minimum window size. If AUTOPEN_TEST_SCREENSHOT is set, check the requested PNG contains the painted initial view. Check assertions behind claims about topology, bytes, rollback, SHA-256, and subkeys. An uncovered scenario is a coverage gap unless a concrete defect is established.
 

@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 900" fill="none">
+  <defs>
+    <radialGradient id="paper" cx=".53" cy=".5" r=".68">
+      <stop stop-color="#293967"/>
+      <stop offset="1" stop-color="#141b2e"/>
+    </radialGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#c3d3ff" opacity=".22"/>
+    </pattern>
+    <linearGradient id="gold" x2="0" y2="1">
+      <stop stop-color="#b86132"/>
+      <stop offset=".07" stop-color="#ef995a"/>
+      <stop offset=".25" stop-color="#ffe4ae"/>
+      <stop offset=".37" stop-color="#fff0ca"/>
+      <stop offset=".59" stop-color="#ffba70"/>
+      <stop offset=".83" stop-color="#dd763f"/>
+      <stop offset=".95" stop-color="#9b4d2d"/>
+      <stop offset="1" stop-color="#fbac68"/>
+    </linearGradient>
+    <linearGradient id="lacquer" x2="0" y2="1">
+      <stop stop-color="#344985"/>
+      <stop offset=".07" stop-color="#536eb6"/>
+      <stop offset=".18" stop-color="#344b8c"/>
+      <stop offset=".32" stop-color="#283c76"/>
+      <stop offset=".34" stop-color="#354d8d"/>
+      <stop offset=".45" stop-color="#223664"/>
+      <stop offset=".76" stop-color="#111b3b"/>
+      <stop offset=".92" stop-color="#0e162e"/>
+      <stop offset="1" stop-color="#263969"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffe5ac"/><stop offset=".45" stop-color="#ffae6b"/><stop offset="1" stop-color="#ec8052"/>
+    </linearGradient>
+    <pattern id="knurl" width="5" height="180" patternUnits="userSpaceOnUse">
+      <path d="M0 0v180" stroke="#070e1c" stroke-width="2"/>
+      <path d="M2 0v180" stroke="#d7e3ff"/>
+    </pattern>
+    <g id="point">
+      <circle r="12" fill="#172443" stroke="currentColor" stroke-width="4"/>
+      <circle r="5" fill="currentColor"/>
+    </g>
+    <path id="cross" d="M-7 0H7M0-7V7" stroke="#afc7ff" opacity=".65"/>
+    <path id="nib" d="M0 0L154-91Q193-72 256-68Q270 0 256 68Q193 72 154 91Z"/>
+    <g id="etch" stroke="#9e4c25" stroke-linejoin="round">
+      <path d="M18 0 155-81Q189-65 246-60M36 0 155-72Q186-59 246-54" stroke-width="1.6"/>
+      <path d="m53-2 104-62q17 9 50 14q-45 1-50-4L96-23M122-2l41-25 33 11 23-13m-83 27 28-17 33 11 28-15"/>
+      <path d="M171-36q23-11 57-4-15 6-37 6l-12-2m1 9 14 4 13-6"/>
+    </g>
+  </defs>
+  <path fill="url(#paper)" d="M0 0h600v900H0z"/>
+  <path fill="url(#grid)" opacity=".7" d="M0 0h600v900H0z"/>
+  <g stroke="#9bb7ff" stroke-width="1" opacity=".25">
+    <circle cx="265" cy="435" r="212"/>
+    <circle cx="265" cy="435" r="223" stroke-dasharray="1 6"/>
+    <circle cx="265" cy="435" r="307" stroke-dasharray="5 8"/>
+    <path d="M-16 435H620M265 94v725M-50 728 680 48M0 310h600M0 614h600M117 0v900M487 0v900" stroke-dasharray="3 8"/>
+    <path d="M0 202h600M0 741h600M52 0v900M548 0v900" opacity=".4"/>
+  </g>
+  <use href="#cross" x="52" y="202"/><use href="#cross" x="265" y="202"/><use href="#cross" x="548" y="741"/>
+  <use href="#cross" x="117" y="310"/><use href="#cross" x="487" y="614"/><use href="#cross" x="52" y="435"/>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <g stroke-width="5">
+      <path d="M-34 649H90c49 0 55 47 104 47h125c76 0 80 96 160 96h181" stroke="#758dff"/>
+      <path d="M-60 558H57c80 0 80 91 151 91h406" stroke="#62d4c9"/>
+      <path d="M319 696c76 0 65-96 145-96h150" stroke="#c39afa"/>
+      <path d="M-12 704H58c74 0 75-55 150-55h61c69 0 93 92 162 92H620" stroke="#809cff"/>
+      <path d="M-20 600h113c54 0 79-58 123-95" stroke="url(#ink)"/>
+    </g>
+    <path d="M-20 600h113c54 0 79-58 123-95" stroke="#ffb466" opacity=".11" stroke-width="16"/>
+  </g>
+  <g color="#89a6ff"><use href="#point" x="90" y="649"/><use href="#point" x="225" y="696"/><use href="#point" x="431" y="741"/><use href="#point" x="521" y="792"/></g>
+  <g color="#66ded2"><use href="#point" x="57" y="558"/><use href="#point" x="269" y="649"/><use href="#point" x="509" y="649"/></g>
+  <g color="#c39afa"><use href="#point" x="464" y="600"/></g>
+  <g color="#ffbd7b"><use href="#point" x="93" y="600"/></g>
+  <g transform="translate(216 505)">
+    <circle r="44" fill="#ffa450" opacity=".09"/>
+    <circle r="33" stroke="#ffc578" stroke-width="1.3" opacity=".35"/>
+    <circle r="21" stroke="#ffc578" stroke-width="1.5" opacity=".7"/>
+    <circle r="8" fill="#ffce8e"/>
+  </g>
+  <!-- Slit and engraved shoulders meet at the last point on the branch. -->
+  <g transform="translate(216 505) rotate(-43)" stroke-linejoin="round">
+    <use href="#nib" y="12" x="9" fill="#0e1935" opacity=".55"/>
+    <use href="#nib" y="5" x="3" fill="#a15c32" stroke="#f1a769"/>
+    <use href="#nib" fill="url(#gold)" stroke="#ffd399" stroke-width="2"/>
+    <path d="M0 0H250l-2-43L154-91Z" fill="#fff" opacity=".09"/>
+    <use href="#etch" opacity=".7"/>
+    <use href="#etch" transform="scale(1 -1)" opacity=".82"/>
+    <path d="M4 0h105" stroke="#ffe2a0" stroke-width="5"/>
+    <path d="M0 0 110-2v5Z" fill="#482917"/>
+    <circle cx="111" r="13" fill="#111a34" stroke="#ffdc92" stroke-width="2"/>
+    <circle cx="111" r="17" stroke="#894e28"/>
+    <path d="M233-78q39 78 0 156l255-3V-75Z" fill="url(#lacquer)" stroke="#0e172d" stroke-width="3"/>
+    <path d="M230-76c-4-10 12-12 21-8q39 84 0 168c-9 4-25 2-21-8q34-76 0-152Z" fill="url(#gold)" stroke="#6c4834" stroke-width="1.7"/>
+    <path d="M259-80q37 80 0 160h7q37-80 0-160Z" fill="url(#gold)"/>
+    <path d="M277-78q38 78 0 156h98q38-78 0-156Z" fill="url(#knurl)" opacity=".14"/>
+    <path d="M385-82q39 82 0 164h209V-82Z" fill="url(#lacquer)" stroke="#111a31" stroke-width="3"/>
+    <path d="M379-80q39 80 0 160h10q39-80 0-160Z" fill="url(#gold)"/>
+    <path d="M396-81q39 81 0 162h4q39-81 0-162Z" fill="url(#gold)"/>
+    <path d="M415-70h250" stroke="#9db7ff" opacity=".55" stroke-width="3"/>
+  </g>
+</svg>

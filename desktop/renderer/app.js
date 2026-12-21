@@ -3,6 +3,7 @@
 const api = window.autopen
 const content = document.querySelector('#content')
 const modal = document.querySelector('#modal')
+const repositories = document.querySelector('#repositories')
 const pages = {
   workspace: 'Overview',
   history: 'History',
@@ -51,10 +52,6 @@ const panelHead = (label, graphic, end = '') =>
   `<div class="panel-head">${icon(graphic)}<h2>${escape(label)}</h2>${end}</div>`
 const title = (heading, summary) =>
   `<div class="page-title"><h1 tabindex="-1">${escape(heading)}</h1><p>${escape(summary)}</p></div>`
-const row = (heading, description, graphic, action) =>
-  `<button type="button" class="row" data-action="${action}"><span class="tile">${icon(graphic)}</span><span><h3>${escape(heading)}</h3><p>${escape(description)}</p></span>${icon('chevron-right').replace('class="icon', 'class="tail icon')}</button>`
-const guard = (heading, description) =>
-  `<div class="guard">${icon('circle-check')}<div><h3>${heading}</h3><p>${description}</p></div></div>`
 const detail = (label, value, mono = false) =>
   `<div><dt>${label}</dt><dd class="${mono ? 'ref' : ''}">${escape(value)}</dd></div>`
 const empty = (graphic, heading, copy, action = '') =>
@@ -184,33 +181,32 @@ function resetDraft() {
   model.proof = ''
   historyWorkspace.changedDraft()
 }
+function recentFolders() {
+  return model.recent
+    .map((r, i) => {
+      const current = r.dir === model.repo?.dir
+      return `<button type="button" class="recent-btn" title="${escape(r.dir)}" data-action="recent" data-index="${i}" ${current ? 'aria-current="true" disabled data-block' : ''}>
+      ${icon('folder-git-2')}<span><bdi>${escape(r.name)}</bdi><bdi class="folder-path">${escape(r.dir)}</bdi></span>${current ? icon('check') : glyph('arrow')}</button>`
+    })
+    .join('')
+}
 function sidebar() {
   document.body.classList.toggle('rail-hidden', model.collapsed)
   document.body.classList.toggle(
     'compact',
     model.preferences?.effective.density === 'compact',
   )
-  document
-    .querySelector('#toggleRail')
-    .setAttribute('aria-expanded', String(!model.collapsed))
-  const shortcut = document.querySelector('#shortcut')
-  const openKey = model.preferences?.global.shortcuts.pick
-  shortcut.textContent = shortcutLabel(openKey)
-  shortcut.hidden = !openKey
-  const recent = document.querySelector('#recent')
-  recent.innerHTML = model.recent.length
-    ? model.recent
-        .map(
-          (r, i) =>
-            `<button class="recent-btn ${r.dir === model.repo?.dir ? 'active' : ''}" title="${escape(r.dir)}" data-action="recent" data-index="${i}">${icon('folder-git-2')}<span>${escape(r.name)}</span></button>`,
-        )
-        .join('')
-    : '<p class="recent-empty">No repositories opened yet</p>'
+  const context = document.querySelector('#railContext')
+  context.innerHTML =
+    model.page === 'history' && model.repo
+      ? historyWorkspace.sources()
+      : model.recent.length && (model.page !== 'workspace' || model.repo)
+        ? `<div class="section-label">Recent repositories</div>${recentFolders()}`
+        : ''
   document.querySelectorAll('[data-page]').forEach((el) => {
     if (el.dataset.page === model.page) el.setAttribute('aria-current', 'page')
     else el.removeAttribute('aria-current')
   })
-  document.querySelector('#crumb').textContent = pages[model.page]
   const version = document.querySelector('#version')
   const channel = labelChannel(model.update?.running)
   document.querySelector('#runningChannel').textContent = channel
@@ -218,24 +214,64 @@ function sidebar() {
   document.title = 'Git Autopen · ' + channel + ' ' + version.textContent
   updateNotice()
 }
+function openControl(inDialog = false) {
+  const key = model.preferences?.global.shortcuts.pick
+  return `<button type="button" class="button primary open-folder" data-action="pick" ${inDialog ? 'autofocus' : ''}>
+    ${icon('folder-open')}Open repository${inDialog ? '' : `<kbd id="shortcut" ${key ? '' : 'hidden'}>${escape(shortcutLabel(key))}</kbd>`}</button>`
+}
+function workspaceHeader() {
+  const inHistory = model.page === 'history' && model.repo
+  const label = model.repo?.name || 'Repositories'
+  return `<header class="topbar">
+    <button class="icon-button" id="toggleRail" data-action="toggleRail" title="Toggle sidebar" aria-label="Toggle sidebar" aria-controls="rail" aria-expanded="${!model.collapsed}">${icon('panel-left')}</button>
+    <button class="repo-switch" data-action="repositories" aria-haspopup="dialog" aria-label="Switch repository, ${escape(label)}" title="${escape(model.repo?.dir || 'Switch repository')}">
+      ${icon('folder-git-2')}<bdi>${escape(label)}</bdi>${glyph('fold')}</button>
+    ${inHistory ? historyWorkspace.header() : `<span class="grow"></span>${openControl()}`}
+  </header>`
+}
+function welcomeView() {
+  return `<div class="welcome">
+    <section class="cover">
+      <div class="brand"><img src="icon.png" width="34" height="34" alt=""><strong>Git Autopen</strong></div>
+      <img class="cover-art" src="assets/ink.svg" alt="">
+      <div class="edition">${escape(labelChannel(model.update?.running))}${model.version ? ' · v' + escape(model.version) : ''}</div>
+    </section>
+    <section class="welcome-body">
+      <div class="welcome-tools">${button('guide', 'History guide', 'book-open', 'mini quiet')}${button('settings', 'Settings', 'sliders', 'mini quiet')}</div>
+      <div class="hero">
+        <h1 tabindex="-1">Open a Git repository</h1>
+        <p>Explore the graph, compare changes and edit or sign commits in a trusted local folder.</p>
+        ${openControl()}
+        ${
+          model.recent.length
+            ? `<div class="welcome-recent"><h2>Recent repositories</h2>${recentFolders()}</div>`
+            : `<div class="welcome-notes">
+             <div>${icon('scan-line')}<div><h3>Review every change</h3><p>Preview edits and signatures before writing to Git.</p></div></div>
+             <div>${icon('archive')}<div><h3>Keep the original history</h3><p>Every rewrite saves a backup of your branch.</p></div></div>
+             </div>`
+        }
+      </div>
+      <p class="page-foot">${icon('lock-keyhole')}Repositories and signing keys stay on this device.</p>
+    </section>
+  </div>`
+}
 function workspaceView() {
   const repo = model.repo
-  const hero = `<section class="hero"><div class="hero-text"><div class="eyebrow">${icon('folder-git-2')}${repo ? 'Current repository' : 'Repository'}</div><h2>${escape(repo?.name || 'Open a Git repository')}</h2><p class="${repo ? 'mono' : ''}">${escape(repo ? repo.dir : 'Choose a local repository to explore branches, compare files, edit commits and sign history.')}</p><div class="hero-actions">${!repo ? openButton() : button('history', 'Explore history', 'git-branch', 'primary') + (repo.profile ? button('preview', model.review || model.result ? 'Refresh preview' : 'Preview history', 'scan-line') : button('profile', 'Set up signing profile', 'key-round'))}</div></div><div class="hero-art" aria-hidden="true"><img src="assets/commit-stack.png" alt=""></div></section>`
-  const workflow = `<section class="panel">${panelHead(repo ? 'Signing workspace' : 'In this workspace', 'list-checks')}${row('Commit graph', 'Explore branches, compare files and edit selected commits.', 'git-branch', 'history')}${row('Signing profile', repo?.profile ? repo.profile.name + ' · ' + repo.profile.email : 'Find a local OpenPGP or SSH signing key.', 'key-round', 'profile')}${row('History preview', 'Review matching commits and affected descendants.', 'git-branch', 'preview')}${row('Backup history', 'Inspect original tips and create recovery branches.', 'archive', 'backups')}</section>`
-  const context = repo
-    ? `<section class="panel">${panelHead('Repository details', 'folder-git-2')}<dl class="details pad">${detail('Branch', repo.branch || 'Detached HEAD', true)}${detail('Match identity', repo.profile?.match || 'Unconfigured')}${detail('Signing key', repo.profile?.fingerprint.slice(-16) || 'Unconfigured', true)}</dl></section>`
-    : `<section class="panel">${panelHead('Built-in safeguards', 'shield-check')}${guard('Read-only preview', 'Inspect the plan before writing any changes.')}${guard('Signature verification', 'Every new signature is checked locally.')}${guard('Automatic backup', 'The original branch tip is saved on apply.')}</section>`
-  return (
-    title(
-      'Git history workspace',
-      'Explore the graph, review changes and rewrite commits safely.',
-    ) +
-    hero +
-    (model.result || model.review
-      ? planView(model.result || model.review)
-      : '') +
-    `<div class="lower">${workflow}${context}</div><p class="page-foot">${icon('lock-keyhole')}Your repositories and signing keys stay on this device.</p>`
-  )
+  if (!repo) return welcomeView()
+  const p = repo.profile
+  const plan = model.result || model.review
+  const profile = p
+    ? `<dl class="details pad">${detail('Identity', p.name + ' <' + p.email + '>')}${detail('Match by', p.match === 'either' ? 'Author or committer' : p.match)}${detail(p.fingerprint.startsWith('SHA256:') ? 'SSH key' : 'OpenPGP key', p.fingerprint, true)}</dl>`
+    : '<p class="pad hint">Choose the historical name, email and key to use for signing. You can explore and edit unsigned commits without a key.</p>'
+  return `<section class="hero overview">
+    <div class="eyebrow">${icon('git-branch')}<bdi>${escape(repo.branch || 'Detached HEAD')}</bdi></div>
+    <h1 tabindex="-1"><bdi>${escape(repo.name)}</bdi></h1><p class="mono">${escape(repo.dir)}</p>
+    <div class="hero-actions">${button('history', 'Explore history', 'git-branch', plan ? '' : 'primary')}${p ? button('preview', plan ? 'Refresh preview' : 'Preview history', 'scan-line') : button('profile', 'Set up signing profile', 'key-round')}</div></section>
+    ${plan ? planView(plan) : ''}
+    <div class="lower">
+    <section class="panel">${panelHead('Signing workspace', 'key-round', button('profile', p ? 'Edit profile' : 'Signing profile', null, 'mini quiet'))}${profile}</section>
+    <section class="panel">${panelHead('Backups', 'archive')}<div class="pad"><p class="hint">${model.reversal ? 'Review the last rewrite and its saved tip.' : 'Each rewrite saves the original branch tip. Browse it or create a recovery branch.'}</p>
+    ${button('backups', 'View backup history', 'history', 'mini')}</div></section></div>`
 }
 function planView(s) {
   const done = !!s.newTip
@@ -306,7 +342,9 @@ function profileView() {
     (d.importedProgram
       ? `<div class="notice">${icon('shield-check')}<span>Imported draft. Review the identity and key before saving. The original program was ${escape(d.importedProgram)}. Only a trusted local selection can run.</span></div>`
       : '') +
-    `<form class="panel" id="profileForm">${panelHead(model.repo.name, 'folder-git-2', identityPicker())}<div class="pad form-grid">
+    `<form class="panel" id="profileForm"><div class="profile-columns">
+    <section>${panelHead('Commit identity', 'git-branch')}<div class="pad form-grid">
+    ${identityPicker()}
     <div><label for="identityName">Identity name</label><input id="identityName" name="name" maxlength="4096" required placeholder="Name on historical commits" value="${escape(d.name)}"></div>
     <div><label for="identityEmail">Email address</label><input id="identityEmail" name="email" maxlength="4096" required placeholder="you@example.com" value="${escape(d.email)}"></div>
     <div class="match-rule"><label for="matchField">Match commits by</label><select id="matchField" name="match">${options(
@@ -317,8 +355,9 @@ function profileView() {
       ],
       d.match,
     )}</select></div>
-    <p class="wide hint" id="identityMatches">${identityMatches()}</p>
-    ${signingFields()}</div>
+    <p class="hint" id="identityMatches">${identityMatches()}</p>
+    </div></section>
+    <section>${panelHead('Signing key', 'key-round')}${signingFields()}</section></div>
     <div class="form-foot signing-actions">${button('testSign', 'Test signing', 'shield-check')}<button class="button primary" type="submit">${icon('check')}Save signing profile</button></div></form>
     <div class="transfer-row">${button('importProfile', 'Import profile…', 'folder-open', 'mini')}${model.repo.profile ? button('exportProfile', 'Export saved profile', 'download', 'mini') : ''}
     <p>Exports include the identity, fingerprint and match rule. GPG profiles include a program hint. Private keys stay with your signing tool.</p></div>`
@@ -386,8 +425,12 @@ function guideView() {
     ) +
     block(
       'Follow a branch or file',
-      'Use the source menu to browse branches, tags and backups without switching checkouts. Diamonds are merges. Dashed edges leave the visible graph. Search the loaded rows or select a field and press Enter to search Git. Code changes finds additions or removals of exact, case-sensitive text. With renames follows one path across detected renames. Go to opens refs, stashes, the local HEAD reflog and committed files. Select Files in Details to follow a path or use Blame to trace a line. Changes compares parent trees, including individual merge parents. Back and Forward revisit graph views. Selections return only when the history snapshot still matches.',
+      'Use Browse refs in the sidebar or the source menu above the graph to browse branches, tags and backups without switching checkouts. The menu stays available in narrow windows. Diamonds are merges. Dashed edges leave the visible graph. Search the loaded rows or select a field and press Enter to search Git. Code changes finds additions or removals of exact, case-sensitive text. With renames follows one path across detected renames. Back and Forward revisit graph views. Selections return only when the history snapshot still matches.',
       true,
+    ) +
+    block(
+      'Inspect a commit',
+      'Drag the divider between the graph and inspector, or focus it and press ← or →. Double-click or press Enter to reset the width. Expand inspector hides the graph and its filters. Show graph brings them back. Changes compares parent trees, including individual merge parents. Select Files in Details to follow a path or use Blame to trace a line. Go to opens refs, stashes, the local HEAD reflog and committed files.',
     ) +
     block(
       'Choose commits',
@@ -395,7 +438,7 @@ function guideView() {
     ) +
     block(
       'Edit messages, people and dates',
-      'Choose Edit commit or Edit selection. Add a trailer, reword a message, replace text or change names, emails and timestamps. Use an explicit UTC offset for a new date. In a batch, changing a field for one commit under Apply to creates an individual override. Review changes checks all affected descendants without writing Git objects or refs. A local filter limits the view, while the engine checks the complete current branch.',
+      'Choose Edit commit or Edit selection. Add a trailer, reword a message, replace text or change names, emails and timestamps. Use an explicit UTC offset for a new date. In a batch, changing a field for one commit under Apply to creates an individual override. Review changes checks the entire current branch without writing Git objects or refs. Inspect the proposed values under Affected commits. Branch impact shows the reviewed tip, additional descendants, new commit count and signature actions. Back to edit returns to your draft.',
     ) +
     block(
       'Reorganize a series',
@@ -435,11 +478,11 @@ function guideView() {
     ) +
     block(
       'Resume a workspace',
-      'Settings → General controls whether to reopen the last trusted worktree and view. Reopening checks the folder and Git directories. Each channel remembers its own window, sidebar and up to eight recent folders. Clearing the list prevents automatic reopening. Always run a fresh preview before signing.',
+      'Select the repository name in the top bar to open another folder or return to a recent one. Settings → General controls whether to reopen the last trusted worktree and view. Reopening checks the folder and Git directories. Each channel remembers its own window, sidebar and up to eight recent folders. Clearing the list prevents automatic reopening. Always run a fresh preview before signing.',
     ) +
     block(
       'Customize the app',
-      'Set spacing, backup dates and defaults for new profiles globally or for this worktree. Choose Use global to remove an override. Edit keyboard shortcuts in Settings → Shortcuts. Both channels share preferences. If another window changed them, reopen Settings before retrying. Export or import them in General. Restore defaults keeps recent folders, signing profiles, Git history and recovery records.',
+      'The workspace follows your system’s light or dark appearance. Set spacing, the time zone for commits and backups, and defaults for new profiles globally or for this worktree. Choose Use global to remove an override. Edit keyboard shortcuts in Settings → Shortcuts. Both channels share preferences. If another window changed them, reopen Settings before retrying. Export or import them in General. Restore defaults keeps recent folders, signing profiles, Git history and recovery records.',
     ) +
     block(
       'Get updates',
@@ -467,6 +510,8 @@ function recoveryNotice() {
 }
 function render() {
   sidebar()
+  const welcome = model.page === 'workspace' && !model.repo
+  document.body.classList.toggle('starting', welcome)
   content.classList.toggle(
     'show-history',
     model.page === 'history' && !!model.repo,
@@ -484,7 +529,7 @@ function render() {
   progress.querySelector('span').textContent = model.busy
   const issue =
     model.error || model.sessionWarning || model.preferences?.warning
-  content.innerHTML = `<div class="page">${issue ? '<div class="notice" role="alert" tabindex="-1">' + icon('alert-circle') + '<span>' + escape(issue) + '</span></div>' : ''}${recoveryNotice()}${views[model.page]()}</div>`
+  content.innerHTML = `${welcome ? '' : workspaceHeader()}<div class="page">${issue ? '<div class="notice" role="alert" tabindex="-1">' + icon('alert-circle') + '<span>' + escape(issue) + '</span></div>' : ''}${recoveryNotice()}${views[model.page]()}</div>`
   if (model.page === 'history') historyWorkspace.mount()
   document.querySelectorAll('button, input, select,textarea').forEach((el) => {
     el.disabled = !!model.busy || el.hasAttribute('data-block')
@@ -498,7 +543,8 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
   const previousPage = model.page
   const previousLayout = currentLayout()
   const previousFolder = model.repo?.dir
-  const focus = document.activeElement?.dataset
+  const previousControl = document.activeElement
+  const focus = previousControl?.dataset
   const action = focus?.action
   model.recording = null
   model.signing = signing
@@ -522,7 +568,11 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
     render()
     let target
     if (model.error) target = content.querySelector('[role="alert"]')
-    else if (focusPlan) target = content.querySelector('#plan')
+    else if (focusPlan) target = content.querySelector('#plan, .edit-review h2')
+    else if (focus?.h === 'source')
+      target = document.querySelector('.source[aria-current]')
+    else if (previousControl?.id === 'historyScope')
+      target = content.querySelector('#historyScope')
     if (
       !target &&
       (model.page !== previousPage || previousFolder !== model.repo?.dir)
@@ -590,7 +640,8 @@ const actions = {
   historyAt: (index) =>
     run('Opening original history…', async () => {
       if (!(await historyWorkspace.discard())) return
-      await historyWorkspace.showAt(model.backups[index].tip)
+      const { tip, ref } = model.backups[index]
+      await historyWorkspace.showAt(tip, ref)
       await page('history')
     }),
   settings: () => run('Opening settings…', () => page('settings')),
@@ -636,6 +687,13 @@ const actions = {
       toast('Profile loaded for review. Save to apply it.')
     }),
   pick: () => run('Choosing a repository…', () => selectRepository('pick')),
+  repositories: () => {
+    repositories.innerHTML = `<div class="modal-head"><h2>Repositories</h2>
+      <button class="icon-button" aria-label="Close">${icon('x')}</button></div>
+      ${model.recent.length ? recentFolders() : '<p>Open a local folder to get started.</p>'}
+      ${openControl(true)}`
+    repositories.showModal()
+  },
   recent: (index) =>
     run('Opening repository…', () =>
       selectRepository('recent', model.recent[index].dir),
@@ -782,8 +840,12 @@ const actions = {
   },
   cancel: () => modal.close(),
 }
+repositories.addEventListener('close', () => {
+  if (!repositories.open) repositories.replaceChildren()
+})
 document.addEventListener('click', (event) => {
   if (model.busy) return
+  if (repositories.open && event.target.closest('button')) repositories.close()
   if (model.page === 'history' && historyWorkspace.click(event)) return
   const el = event.target.closest('button')
   if (!el || model.busy) return
@@ -927,7 +989,7 @@ document.addEventListener('focusout', (event) => {
   )
 })
 document.addEventListener('keydown', (event) => {
-  if (historyFinder.isOpen()) return
+  if (historyFinder.isOpen() || repositories.open) return
   if (
     !model.busy &&
     model.page === 'history' &&

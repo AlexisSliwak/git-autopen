@@ -5,7 +5,7 @@
 
 Git Autopen is a local desktop editor for Git history. Follow a change through branches and merges, compare snapshots, correct a message or identity, reorganize a series of commits, or sign with OpenPGP or SSH. Review the affected commits before moving a branch. Every successful rewrite saves the original tip.
 
-![Git Autopen showing a repository graph with merge lanes, branch labels and commit details](docs/history.png)
+![Git Autopen showing branches and tags beside the commit graph and the selected commit’s details](docs/history.png)
 
 New to the history editor? [Follow a change through a repository](docs/history.md#find-a-change) or [find and test a signing key](docs/signing.md).
 
@@ -38,9 +38,11 @@ Select **Download and verify** to get the installer for your platform. Git Autop
 
 ## Explore a repository
 
-Select **Open repository** on the [opening screen](docs/workspace.png) and choose a trusted local folder. A subfolder opens its containing worktree. Git may honor repository configuration and hooks. The graph opens on the current branch. Switch the source to browse other branches, remote-tracking refs, tags, a stash or a backup without changing your checkout.
+Select **Open repository** on the [opening screen](docs/workspace.png) and choose a trusted local folder. A subfolder opens its containing worktree. Git may honor repository configuration and hooks. To switch folders later, select the repository name in the top bar.
 
-- Click a commit to inspect its parents, children, message, author, committer, dates and signature. Choose **Changes** for a unified or split diff, or **Files** to inspect a snapshot and trace lines with **Blame**.
+**History** opens on the current branch. Use **Browse refs** in the sidebar or the source menu above the graph to explore branches, remote-tracking refs, tags, a stash or a backup without changing your checkout. The menu stays available when the sidebar collapses.
+
+- Click a commit to inspect its parents, children, message, author, committer, dates and signature. Drag the divider to resize the inspector or double-click it to reset. Choose **Changes** for a unified or split diff, or **Files** to inspect a snapshot and trace lines with **Blame**.
 - Choose **Code changes** to find when a piece of text was added or removed. **With renames** follows a single file back through detected renames.
 - Open **Go to** with `Ctrl+P` (`⌘P` on macOS) to find a commit, ref, reflog entry or stash. Use **Create branch** on an old commit to keep it under a new name.
 - Use the checkboxes or Shift-click for a range. With two commits selected, **Compare** shows file changes and divergence. **Select…** can follow only the first parents, or all paths connecting the endpoints.
@@ -65,9 +67,9 @@ If you set `GIT_AUTOPEN_GIT`, use the absolute path to the Git executable. Unset
 
 ## Customize your workspace
 
-Open **Settings** from the sidebar or press `Ctrl+,` (`⌘,` on macOS).
+The workspace follows your system’s light or dark appearance. Open **Settings** from the opening screen or sidebar, or press `Ctrl+,` (`⌘,` on macOS).
 
-- **General** sets spacing, backup time zones and the match field for new profiles. **Project overrides** apply to the open worktree. Choose **Use global** to follow the shared setting again. Changing a default leaves saved signing profiles alone.
+- **General** sets spacing, the time zone for commits and backups, and the match field for new profiles. **Project overrides** apply to the open worktree. Choose **Use global** to follow the shared setting again. Changing a default leaves saved signing profiles alone.
 - **Reopen last workspace** restores the last trusted repository and view after checking the worktree and Git directories. A moved or replaced repository needs a fresh folder selection. Window placement, size and sidebar visibility are remembered. Every signing session needs a fresh preview. **History guide → Clear recent list** removes up to eight remembered folders and prevents the current folder from reopening automatically.
 - **Shortcuts** lets you reassign commands, press Backspace to remove a binding or Escape to cancel. Signing always requires an explicit review.
 - **Manage preferences** exports or imports a JSON backup of shared settings, shortcuts and worktree overrides. If another channel changes preferences while you edit, reopen Settings and review the latest values before retrying. **Restore defaults** keeps signing profiles, recent folders, recovery records and Git history intact.
@@ -75,9 +77,9 @@ Open **Settings** from the sidebar or press `Ctrl+,` (`⌘,` on macOS).
 
 ## Preview and apply
 
-For selected changes, choose **Review changes** in the editor. Check the selected commits, additional descendants, proposed values, signature counts and new commit count. **Apply edits…** opens the native confirmation. You can return to the editor or cancel.
+For selected changes, choose **Review changes** in the editor. Inspect the before and after values under **Affected commits**. Check the branch, tip, additional descendants, signature counts and new commit count under **Branch impact**. **Back to edit** returns to your draft. **Apply edits…** opens the native confirmation.
 
-![Read-only history review with the original and proposed commit messages and the number of affected descendants](docs/review.png)
+![Read-only review comparing the original and proposed commit messages beside the branch impact, signing key and backup details](docs/review.png)
 
 For branch-wide signing, choose **Preview history signing** in History or **Preview history** in Overview. Check the repository, branch, tip, identity, fingerprint and counts. Both previews write no Git objects or refs. Fetch missing objects explicitly in Git.
 

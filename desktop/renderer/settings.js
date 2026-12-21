@@ -75,7 +75,7 @@ function generalSettings() {
     <section class="panel">${panelHead('Workspace', 'panels-top-left')}
       ${switchRow('restore', 'Reopen last workspace', 'Resume the last trusted repository and view. Signing always needs a new preview.')}
       ${selectRow('density', 'Adjust spacing in the workspace.')}
-      ${selectRow('dates', 'Time zone for backup history.')}
+      ${selectRow('dates', 'Time zone for commits and backups.')}
       ${selectRow('match', 'Used for new signing profiles only.')}
     </section>
     <section class="panel project-options">${panelHead('Project overrides', 'folder-git-2')}${project}</section>

@@ -30,41 +30,30 @@
         >
       </div>
       <div class="rail-body">
-        <div class="section-label">Workspace</div>
         <nav aria-label="Workspace">
-          <button data-page="workspace">
-            <i class="icon i-panels-top-left"></i>Overview
+          <button data-page="workspace" title="Overview">
+            <i class="icon i-panels-top-left"></i><span>Overview</span>
           </button>
-          <button data-page="history">
-            <i class="icon i-git-branch"></i>History
+          <button data-page="history" title="History">
+            <i class="icon i-git-branch"></i><span>History</span>
           </button>
-          <button data-page="profile">
-            <i class="icon i-key-round"></i>Signing profile
+          <button data-page="profile" title="Signing profile">
+            <i class="icon i-key-round"></i><span>Signing profile</span>
           </button>
-          <button data-page="backups">
-            <i class="icon i-archive"></i>Backups
+          <button data-page="backups" title="Backups">
+            <i class="icon i-archive"></i><span>Backups</span>
           </button>
         </nav>
-        <div class="recent-head">
-          <span class="section-label">Recent repositories</span
-          ><button
-            class="icon-button"
-            data-action="pick"
-            title="Open repository"
-            aria-label="Open repository"
-          >
-            <i class="icon i-plus"></i>
-          </button>
-        </div>
-        <div id="recent"></div>
+        <div id="railContext"></div>
       </div>
       <div class="rail-bottom">
         <nav aria-label="Help">
-          <button data-page="guide">
-            <i class="icon i-book-open"></i>History guide
+          <button data-page="guide" title="History guide">
+            <i class="icon i-book-open"></i><span>History guide</span>
           </button>
-          <button data-page="settings">
-            <i class="icon i-sliders"></i>Settings<span
+          <button data-page="settings" title="Settings">
+            <i class="icon i-sliders"></i><span>Settings</span
+            ><span
               id="updateDot"
               class="dot"
               hidden
@@ -79,24 +68,6 @@
       </div>
     </aside>
     <div id="shell">
-      <header class="topbar">
-        <div class="crumb">
-          <button
-            class="icon-button"
-            id="toggleRail"
-            data-action="toggleRail"
-            aria-label="Toggle sidebar"
-            aria-controls="rail"
-            aria-expanded="true"
-          >
-            <i class="icon i-panel-left"></i></button
-          ><span>Workspace</span><b>/</b><strong id="crumb">Overview</strong>
-        </div>
-        <button class="header-open" data-action="pick" title="Open repository">
-          <i class="icon i-folder-open"></i>Open repository
-          <kbd id="shortcut">Ctrl O</kbd>
-        </button>
-      </header>
       <div id="updateNotice" role="status" hidden></div>
       <div class="busy-line" role="status" hidden>
         <i class="icon i-loader-circle" aria-hidden="true"></i><span></span>
@@ -105,6 +76,7 @@
     </div>
     <div id="live" class="sr-only" role="status" aria-live="polite"></div>
     <div id="toast" role="status" hidden></div>
+    <dialog id="repositories" closedby="any" aria-label="Repositories"></dialog>
     <dialog id="finder" aria-label="Navigate history"></dialog>
     <dialog id="modal">
       <form id="recoveryForm">

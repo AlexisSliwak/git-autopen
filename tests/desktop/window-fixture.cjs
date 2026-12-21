@@ -209,14 +209,33 @@ async function exercise(win) {
   await text('Open a Git repository')
   assert.equal(await js('typeof require'), 'undefined')
   assert.equal(await js('document.activeElement.matches("h1")'), false)
+  assert.equal(await js('document.querySelector("#rail").offsetWidth'), 0)
+  assert.equal(
+    await js('document.querySelectorAll("main [data-action=pick]").length'),
+    1,
+  )
+  await js('document.querySelector(".cover-art").decode()')
   if (process.env.AUTOPEN_TEST_SCREENSHOT)
     await capture(win, process.env.AUTOPEN_TEST_SCREENSHOT)
   win.setSize(820, 640)
+  await waitFor(() => js('innerWidth < 850'))
+  assert.ok(
+    await js(`['.welcome', '.welcome-body', '.hero'].every(selector => {
+    const element = document.querySelector(selector)
+    return element.scrollWidth <= element.clientWidth + 1
+  })`),
+  )
+  const shot = async (name) => {
+    const dir = process.env.AUTOPEN_TEST_HISTORY_SCREENSHOTS
+    if (dir) await capture(win, path.join(dir, name + '.png'))
+  }
+  if (!fault) await shot('empty-small')
   await click('.hero [data-action="pick"]')
   if (fault) {
     await text('Preview history')
     await click('.hero [data-action="preview"]')
     await text('This will replace signatures on 1 matching commit')
+    await shot('replacement')
     process.env.GIT_AUTOPEN_GIT = fault
     await click('[data-action="apply"]')
     await text('commit outcome could not be confirmed')
@@ -226,6 +245,7 @@ async function exercise(win) {
     await click('[data-page="backups"]')
     await text('Create recovery branch')
     await text('Inspect outcome')
+    await shot('recovery')
     const warning = await js(
       'document.querySelector(".recovery-notice").innerText',
     )
@@ -245,6 +265,7 @@ async function exercise(win) {
   await fill('#identityEmail', process.env.AUTOPEN_TEST_EMAIL)
   await click('[data-action="program"]')
   await text('Use chosen executable')
+  await shot('gpg-small')
   await click('[data-action="keys"]')
   await text('Available signing keys')
   await js(
@@ -267,6 +288,7 @@ async function exercise(win) {
   await click('.hero [data-action="preview"]')
   await text('Review and sign')
   assert.equal(await js('document.activeElement.id'), 'plan')
+  await shot('signing-plan')
   await click('[data-page="profile"]')
   await text('Primary key fingerprint')
   assert.equal(
@@ -305,9 +327,10 @@ async function exercise(win) {
     ),
   )
   await click('[data-action="recover"]')
+  assert.ok(await js('document.querySelector("#modal").open'))
   await fill('#branchName', 'recovered-history')
   await click('#recoveryForm [type="submit"]')
-  await waitFor(() => js("!document.querySelector('dialog').open"))
+  await waitFor(() => js("!document.querySelector('dialog[open]')"))
   await click('[data-page="workspace"]')
   await text('Signing workspace')
   await click('.hero [data-action="preview"]')

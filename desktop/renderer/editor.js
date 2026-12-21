@@ -297,48 +297,82 @@ const historyEditor = (() => {
   }
   function beforeAfter(oldValue, newValue, label) {
     if (!newValue) return ''
-    return `<div class="change-set"><div><span>${label} · Before</span><pre>${escape(oldValue || '(empty)')}</pre></div><div><span>After</span><pre>${escape(newValue)}</pre></div></div>`
+    return `<div class="change-set">
+      <div><span>${label} · Before</span><pre>${escape(oldValue || '(empty)')}</pre></div>
+      <div><span>${label} · After</span><pre>${escape(newValue)}</pre></div></div>`
+  }
+  function impactView(s, item) {
+    const op = s.review.operation
+    const role = {
+      edit: 'Edited',
+      selected: 'Selected',
+      descendant: 'Descendant',
+      squash: 'Squash',
+      fixup: 'Fix up',
+      drop: 'Remove',
+      reorder: 'Reorder',
+      split: 'Split',
+    }[item.role]
+    const signature = {
+      sign: 'Sign',
+      renew: 'Re-sign',
+      remove: 'Remove signature',
+      replace: 'Replace signature',
+    }[item.signature]
+    const row = s.byId.get(item.id)
+    return `<article><header>${glyph('commit')}<code title="${item.id}">${item.id.slice(0, 10)}</code>
+      <span>${escape(role || item.role)}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}</header>
+      ${item.newMessage && op === 'edit' ? beforeAfter(item.oldMessage, item.newMessage, 'Message') : `<p><bdi>${escape(row?.message || item.subject)}</bdi></p>`}
+      ${op === 'squash' && item.newMessage ? `<pre class="squashed-text">${escape(item.newMessage)}</pre>` : ''}
+      ${beforeAfter(identityLabel(item.oldAuthor), identityLabel(item.author), 'Author')}
+      ${beforeAfter(identityLabel(item.oldCommitter), identityLabel(item.committer), 'Committer')}</article>`
+  }
+  function reviewSummary(r) {
+    const stat = (name, value) =>
+      `<div><strong>${value.toLocaleString()}</strong><span>${name}</span></div>`
+    const signatures = [
+      [r.signatures - r.renewals - r.replacements, 'sign'],
+      [r.renewals, 're-sign'],
+      [r.replacements, 'replace'],
+      [r.removals, 'remove'],
+    ].filter(([count]) => count)
+    return `<section class="review-summary">
+      <h3>Branch impact</h3>
+      <div class="review-card">
+        <div class="review-branch">${icon('git-branch')}<bdi>${escape(shortBranch(r.branch))}</bdi><code title="${r.tip}">${r.tip.slice(0, 12)}</code></div>
+        <div class="edit-stats">${stat('Selected', r.selected)}${stat('Affected', r.affected)}${stat('Descendants', r.descendants)}${stat('New commits', r.written)}</div>
+        ${signatures.length ? `<div class="sign-impact"><h4>${icon('fingerprint')}Signatures</h4><p>${signatures.map(([count, action]) => count.toLocaleString() + ' to ' + action).join(' · ')}</p><code>${escape(r.fingerprint)}</code></div>` : ''}
+      </div>
+      ${r.affected ? `<div class="review-safety">${icon('shield-check')}<div><h4>Backup on apply</h4><p>The old tip is saved. The final tree and other refs stay intact.</p></div></div>` : ''}
+    </section>`
   }
   function review(s) {
     const r = s.review
-    const stat = (name, value) =>
-      `<div><strong>${value.toLocaleString()}</strong><span>${name}</span></div>`
     const impact = r.impacts.slice(0, s.editor.reviewLimit || 150)
+    const canApply = r.affected && !model.pending
     return `<section class="edit-review">
       <div class="scroll-pane">
         <div class="eyebrow">${icon('scan-line')}Read-only preview</div>
-        <h2>Review changes</h2>
-        <p class="review-branch">${icon('git-branch')}${escape(shortBranch(r.branch))}<code>${r.tip.slice(0, 12)}</code></p>
-        <div class="edit-stats">${stat('Selected', r.selected)}${stat('Affected', r.affected)}${stat('Descendants', r.descendants)}${stat('New commits', r.written)}</div>
-        ${r.affected === 0 ? '<p class="notice good">No changes are needed for this selection.</p>' : `<div class="review-safety">${icon('shield-check')}<p>Git Autopen will back up the current tip and keep the final file tree unchanged. Other refs stay in place.</p></div>`}
-        ${r.signatures || r.removals ? `<p class="sign-impact">Sign ${r.signatures} · Renew ${r.renewals} · Remove ${r.removals}<br><code>${escape(r.fingerprint)}</code></p>` : ''}
-        ${r.replacements ? `<p class="notice">This replaces ${r.replacements} signature(s) that may belong to a different key.</p>` : ''}
-        ${r.removals ? `<p class="notice">This removes ${r.removals} verified signature(s).</p>` : ''}
+        <h2 tabindex="-1">Review changes</h2>
+        ${!r.affected ? '<p class="notice good">No changes are needed for this selection.</p>' : ''}
+        ${r.replacements ? `<p class="notice">This replaces ${r.replacements.toLocaleString()} ${r.replacements === 1 ? 'signature' : 'signatures'} that may belong to a different key.</p>` : ''}
+        ${r.removals ? `<p class="notice">This removes ${r.removals.toLocaleString()} verified ${r.removals === 1 ? 'signature' : 'signatures'}.</p>` : ''}
+        <div class="review-body">
+        ${reviewSummary(r)}
+        <section class="review-changes">
         ${
           r.operation !== 'edit'
-            ? `<h3>${escape(operations[r.operation])}</h3><p class="hint">${escape(s.editor.groupMessage || (r.operation === 'reorder' ? 'New order from oldest to newest' : r.operation === 'split' ? 'Split file changes' : 'Keep the final file tree'))}</p>
-          ${r.operation === 'reorder' ? `<ol class="edit-order">${s.editor.order.map((row) => `<li><code>${row.id.slice(0, 8)}</code>${escape(row.message.split('\n')[0])}</li>`).join('')}</ol>` : ''}
-          ${r.operation === 'split' ? `<div class="review-files">${[...s.editor.paths].map((path) => `<code>${escape(path)}</code>`).join('')}</div>` : ''}`
+            ? `<div class="review-operation"><h3>${escape(operations[r.operation])}</h3><p class="hint">${escape(s.editor.groupMessage || (r.operation === 'reorder' ? 'New order from oldest to newest' : r.operation === 'split' ? 'Split file changes' : 'Keep the final file tree'))}</p>
+          ${r.operation === 'reorder' ? `<ol class="edit-order">${s.editor.order.map((row) => `<li><code>${row.id.slice(0, 8)}</code><bdi>${escape(row.message.split('\n')[0])}</bdi></li>`).join('')}</ol>` : ''}
+          ${r.operation === 'split' ? `<div class="review-files">${[...s.editor.paths].map((path) => `<code>${escape(path)}</code>`).join('')}</div>` : ''}</div>`
             : ''
         }
-        ${
-          impact.length
-            ? `<h3 class="impact-title">Affected commits</h3><div class="impact-list">${impact
-                .map((item) => {
-                  const row = s.byId.get(item.id)
-                  return `<article><div><code title="${item.id}">${item.id.slice(0, 10)}</code><span>${escape(item.role)}</span>${item.signature ? `<span>${escape(item.signature)}</span>` : ''}</div>
-          ${item.newMessage && r.operation === 'edit' ? beforeAfter(item.oldMessage, item.newMessage, 'Message') : `<p>${escape(row?.message || item.subject)}</p>`}
-          ${r.operation === 'squash' && item.newMessage ? `<pre class="squashed-text">${escape(item.newMessage)}</pre>` : ''}
-          ${beforeAfter(identityLabel(item.oldAuthor), identityLabel(item.author), 'Author')}
-          ${beforeAfter(identityLabel(item.oldCommitter), identityLabel(item.committer), 'Committer')}</article>`
-                })
-                .join('')}</div>`
-            : ''
-        }
+        ${impact.length ? `<h3>Affected commits</h3><div class="impact-list">${impact.map((item) => impactView(s, item)).join('')}</div>` : ''}
         ${r.impacts.length > impact.length ? histButton('moreImpacts', 'Show more affected commits', 'down', 'quiet') : ''}
         ${r.impacts.length < r.affected ? '<p class="hint">The list is truncated. Totals include all affected commits.</p>' : ''}
+        </section></div>
       </div>
-      <div class="edit-footer">${histButton('backEdit', 'Back to edit', '', 'quiet')}<span class="grow"></span>${r.affected && !model.pending ? histButton('applyEdit', 'Apply edits…', 'check', 'primary') : histButton('discardEdit', 'Close', 'x')}</div></section>`
+      <div class="edit-footer">${histButton('backEdit', 'Back to edit', 'previous', 'quiet')}<span class="grow"></span>${canApply ? '<span class="confirm-note">Confirmation required</span>' + histButton('applyEdit', 'Apply edits…', 'check', 'primary') : histButton('discardEdit', 'Close', 'x')}</div></section>`
   }
   function view(s) {
     const d = s.editor

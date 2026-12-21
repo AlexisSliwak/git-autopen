@@ -1,5 +1,83 @@
 const { strict: assert } = require('node:assert')
 const path = require('node:path')
+const { nativeTheme } = require('electron')
+
+async function checkAppearance(js, expect, shot) {
+  const original = nativeTheme.themeSource
+  const scheme = "matchMedia('(prefers-color-scheme: dark)').matches"
+  const dark = await js(scheme)
+  const background =
+    'getComputedStyle(document.querySelector(".commit-list")).backgroundColor'
+  const color = await js(background)
+  try {
+    nativeTheme.themeSource = dark ? 'light' : 'dark'
+    await expect(
+      `${scheme} !== ${dark} && ${background} !== ${JSON.stringify(color)}`,
+    )
+    await shot(dark ? 'history-light' : 'history-dark')
+  } finally {
+    nativeTheme.themeSource = original
+  }
+  await expect(
+    `${scheme} === ${dark} && ${background} === ${JSON.stringify(color)}`,
+  )
+}
+
+async function checkDivider(win, js, expect, fits) {
+  const width = 'document.querySelector("#inspector").offsetWidth'
+  const original = await js(width)
+  const key = (value) =>
+    js(`(() => {
+    const divider = document.querySelector('#paneDivider')
+    divider.focus()
+    divider.dispatchEvent(new KeyboardEvent('keydown',{key:${JSON.stringify(value)},bubbles:true}))
+    return [${width}, Number(divider.getAttribute('aria-valuenow'))]
+  })()`)
+  const selected = await js('document.querySelector(".focused").dataset.oid')
+  const [wider, reported] = await key('ArrowLeft')
+  assert.ok(wider > original)
+  assert.equal(reported, wider)
+  assert.equal((await key('ArrowRight'))[0], original)
+  const [narrowest] = await key('Home')
+  assert.ok(narrowest < original)
+  await fits()
+  const [widest] = await key('End')
+  assert.ok(widest > wider)
+  await fits()
+  assert.equal(
+    await js('document.querySelector(".focused").dataset.oid'),
+    selected,
+  )
+  win.setSize(820, 640)
+  await expect(`innerWidth < 850 && ${width} < ${widest}`)
+  await fits()
+  win.setSize(1380, 880)
+  await expect(`${width} === ${widest}`)
+  assert.equal((await key('Enter'))[0], original)
+
+  const [x, y] = await js(`(() => {
+    const r = document.querySelector('#paneDivider').getBoundingClientRect()
+    return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]
+  })()`)
+  win.focus()
+  const mouse = (type, at) =>
+    win.webContents.sendInputEvent({
+      type,
+      x: at,
+      y,
+      button: 'left',
+      clickCount: 1,
+      modifiers: type === 'mouseUp' ? [] : ['leftbuttondown'],
+    })
+  mouse('mouseDown', x)
+  mouse('mouseMove', x - 75)
+  await expect(`${width} > ${original} + 50`)
+  mouse('mouseUp', x - 75)
+  await js(
+    "document.querySelector('#paneDivider').dispatchEvent(new MouseEvent('dblclick'))",
+  )
+  await expect(`${width} === ${original}`)
+}
 
 async function exercise({
   win,
@@ -112,7 +190,7 @@ async function exercise({
   }
   const fits = async () => {
     const overflow =
-      await js(`['main','.history-workspace','.graph-tools','.inspector','.graph-footer','.commit-list','.scroll-pane'].filter(s=>{
+      await js(`['main','.topbar','.history-workspace','.graph-tools','.inspector','.graph-footer','.commit-list','.scroll-pane','#profileForm','.review-body','.change-set'].filter(s=>{
       const el=document.querySelector(s); return el && el.scrollWidth > el.clientWidth+1
     })`)
     assert.deepEqual(overflow, [])
@@ -134,14 +212,44 @@ async function exercise({
   )
   await fits()
   await shot('history')
+  await checkAppearance(js, expect, shot)
   win.setSize(820, 640)
   await expect('innerWidth < 850')
   await fits()
   await shot('history-small')
+  await expect(`['.row-author','.commit-row time','#historyScope'].every(selector =>
+      document.querySelector(selector).offsetWidth > 0) && !document.querySelector('#railContext').offsetWidth`)
+  await expect(`(() => {
+    const viewport = document.querySelector('#graphViewport').getBoundingClientRect()
+    const visible = [...document.querySelectorAll('.commit-row')].filter(row => row.getBoundingClientRect().bottom <= viewport.bottom)
+    return visible.length >= 9
+  })()`)
   win.setSize(1380, 880)
   await expect('innerWidth > 1250')
   await shot('history-wide')
   const hash = await js('document.querySelector(".commit-row").dataset.oid')
+  await checkDivider(win, js, expect, fits)
+  await click('.repo-switch')
+  await expect(
+    'document.querySelector("#repositories").open && document.querySelector("#repositories .recent-btn[aria-current=true]").disabled',
+  )
+  await shot('repositories')
+  await click('#repositories [aria-label=Close]')
+  await expect('!document.querySelector("#repositories .recent-btn")')
+  await click('[data-group=Branches]')
+  await expect('!document.querySelector(".source[data-id=head]").offsetWidth')
+  await click('[data-group=Branches]')
+  await expect(
+    'document.querySelector(".source[data-id=head]").offsetWidth > 0',
+  )
+  await click('.source[data-ref="refs/heads/contrast"]')
+  await expect(`document.querySelector("#historyScope").selectedOptions[0].text === "contrast" &&
+    document.querySelector(".source[aria-current=true]").dataset.ref === "refs/heads/contrast"`)
+  await text('Adjust contrast for muted tracks')
+  await text('Browsing other refs')
+  await click(button('back'))
+  await expect(`document.querySelector('.source[aria-current=true]').dataset.id === 'head' &&
+     document.querySelector('.focused').dataset.oid === '${hash}'`)
   // Compare commits even when a scope change removes the first endpoint.
   await click(button('pin'))
   await text('Choose another commit')
@@ -440,12 +548,18 @@ async function exercise({
   )
   await click('[data-action=testSign]')
   await text('Test signature verified locally')
+  await fits()
+  await expect(`(() => {
+    const field = document.querySelector('#fingerprint')
+    return field.scrollWidth <= field.clientWidth + 1
+  })()`)
   await shot('ssh')
   await click('[data-action=copyPublicKey]')
   await waitFor(() => clipboardText().startsWith('ssh-ed25519 '))
   assert.equal(clipboardText().split(' ').length, 2)
   await click('#profileForm [type=submit]')
   await text('Preview history')
+  await shot('overview')
   await click('[data-page=history]')
   await text(repo)
   await click('.graph-footer ' + button('edit'))
@@ -475,6 +589,15 @@ async function exercise({
   await click(button('expand'))
   await fits()
   await shot('editor')
+  const prompts = dialogs.length
+  await click('.source[aria-current=true]')
+  await click('.repo-switch')
+  await click('#repositories [aria-label=Close]')
+  assert.equal(dialogs.length, prompts)
+  assert.match(
+    await js('document.querySelector("#edit-message").value'),
+    /Preserve partial bars/,
+  )
   await js('window.autopen.state().then(()=>true)')
   win.close()
   await waitFor(() => dialogs.at(-1)?.title === 'Close Git Autopen')
@@ -482,7 +605,39 @@ async function exercise({
   await click('#previewEdits')
   await text('READ-ONLY PREVIEW')
   await text('Align beat markers')
+  await expect(
+    'document.activeElement.matches(".edit-review h2") && !document.querySelector(".graph-tools").offsetHeight',
+  )
+  assert.deepEqual(
+    await js(
+      'Array.from(document.querySelectorAll(".change-set pre"), e => e.innerText.split("\\n")[0])',
+    ),
+    [repo, 'Align beat markers with the timeline'],
+  )
+  assert.equal(
+    await js('document.querySelector(".sign-impact code").textContent'),
+    externalKey,
+  )
+  await fits()
   await shot('review')
+  win.setSize(820, 640)
+  await expect('innerWidth < 850')
+  await fits()
+  await expect(`[...document.querySelectorAll('.change-set pre')].every(el =>
+     el.getBoundingClientRect().top < document.querySelector('.edit-footer').getBoundingClientRect().top)`)
+  await shot('review-small')
+  // Searching from an expanded review must reveal the graph and preserve
+  // the preview. It must never leave focus on a hidden search field.
+  await js(`document.querySelector('.edit-review h2').dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'f', ${process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'}: true, bubbles: true
+  }))`)
+  await expect(
+    'document.activeElement.id === "historyQuery" && document.activeElement.offsetWidth > 0 && !!document.querySelector(".edit-review")',
+  )
+  await fits()
+  await click(button('expand'))
+  win.setSize(1380, 880)
+  await expect('innerWidth > 1250')
   await click(button('applyEdit'))
   await text('READ-ONLY PREVIEW')
   assert.equal(dialogs.at(-1).title, 'Apply history edits')
@@ -509,8 +664,26 @@ async function exercise({
   await click(button('hideChecks'))
   await click('[data-page=backups]')
   await text('Create recovery branch')
+  await shot('backups')
   await click('[data-action=historyAt]')
   await text(repo)
   await text('Browsing other refs')
+  await expect(
+    `document.querySelector('#historyScope').selectedOptions[0].dataset.ref.startsWith('refs/git-autopen/backups/')`,
+  )
+  // The branch created above and the backup deliberately share the same tip.
+  const alias = 'refs/heads/review/starting-point'
+  await click(`.source[data-ref="${alias}"]`)
+  await expect(
+    `document.querySelector('#historyScope').selectedOptions[0].dataset.ref === '${alias}'`,
+  )
+  await click(button('back'))
+  await expect(
+    `document.querySelector('.source[aria-current=true]').dataset.ref.startsWith('refs/git-autopen/backups/')`,
+  )
+  await click(button('forward'))
+  await expect(
+    `document.querySelector('.source[aria-current=true]').dataset.ref === '${alias}'`,
+  )
 }
 module.exports = { exercise }

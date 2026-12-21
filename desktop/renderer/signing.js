@@ -289,7 +289,7 @@ function signingFields() {
   const issue = ssh ? data?.sshIssue : data?.gpgIssue
   const choice = (kind, label) =>
     `<button type="button" aria-pressed="${(kind === 'ssh') === ssh}" data-keytype="${kind}">${icon(kind === 'ssh' ? 'key-round' : 'fingerprint')}${label}<span>${(data?.keys || []).filter((k) => !k.issue && signingKeys.isSSH(k) === (kind === 'ssh')).length}</span></button>`
-  return `<div class="wide key-controls">
+  return `<div class="pad key-controls">
     <div class="key-bar"><div class="method-switch">${choice('gpg', 'OpenPGP')}${choice('ssh', 'SSH')}</div>
       <button type="button" class="link find-key" data-action="keys">${icon('refresh-cw')}Find local keys</button></div>
     <label for="localKey">Available signing keys</label>

@@ -4,6 +4,8 @@ Open a trusted repository. **History** shows the checked-out branch, with HEAD m
 
 ## Find a change
 
+Use **Browse refs** in the sidebar for quick access to local branches, remotes, tags, the stash and backups. Collapse a group by selecting its heading. The sidebar shows a short list from each group. The source menu above the graph has the full list, including in narrow windows. **Go to → Refs** lets you search by name.
+
 Choose **All branches and tags** to see local branches, remote-tracking refs, tags that resolve to commits and the latest stash. Pick a specific backup or stash to follow that snapshot. Annotated tags point to the commit they ultimately name. Tags on trees or blobs have no commit to display.
 
 Circles are commits and diamonds are merges. Follow each line to a parent. A dashed end or hidden-parent count means an edge leaves the current view. Wide graphs have a lane control in the graph header. **Topology** keeps children above their parents. **Commit date** uses Git’s date order while keeping that constraint. **First parent** follows the primary line through each merge. The inspector retains the original parent order.
@@ -23,6 +25,8 @@ The graph reads 240 commits per page. **Load more** keeps the selection. If a re
 **Back** and **Forward** revisit up to 12 views as you switch sources, change the ordering or search Git history. The app rereads the loaded pages and restores your selection only if the snapshot still matches. A new branch, tag or change to HEAD can clear the old selection. Navigation keeps no approval to rewrite commits.
 
 ## Inspect files and signatures
+
+Drag the divider between the graph and the inspector to give either pane more room. Double-click the divider to reset it. **Expand inspector** hides the graph and its filters. **Show graph** brings them back without closing the inspector.
 
 Select **Changes** to see the diff against a parent, or the empty tree for a root. For a merge, choose the parent explicitly. Switch between **Unified** and **Split view**, adjust context, ignore whitespace and search displayed patch lines. The file list identifies renames and binary changes. **File history** searches the literal path back from the target commit. Choose **Follow renames** to include earlier names that Git detects.
 
@@ -56,7 +60,7 @@ Select a commit or set of commits, then choose **Edit commit** or **Edit selecti
 
 Structural edits operate on one consecutive unsigned line of up to 128 commits. They refuse merges, embedded merge tags and intermediate points with other dependent children on the current branch. A separate branch pointing to an old commit stays where it was. Run structural edits separately from metadata edits or signing. The final tree must match the original.
 
-**Review changes** is read-only. Check the before and after values, additional descendants, signature renewals, replacements and removals. A replacement can invalidate another key’s valid signature. You can go back without writing anything. **Apply edits…** asks for confirmation of the exact selection, then recomputes the plan. Stale plans must be reviewed again. The engine refuses edits that would turn two distinct surviving commits into one identical Git object.
+**Review changes** is read-only. Inspect the proposed values under **Affected commits**. **Branch impact** identifies the reviewed branch and tip, counts additional descendants and new commits, and shows any signing or removal actions. A replacement can invalidate another key’s valid signature. **Back to edit** returns to the draft without writing anything. **Apply edits…** asks for confirmation of the exact selection, then recomputes the plan. Stale plans must be reviewed again. The engine refuses edits that would turn two distinct surviving commits into one identical Git object.
 
 After a rewrite, check **Backups**. Open the old history or create a recovery branch. If the app closed during publication, follow [the recovery steps](../README.md#scope-and-recovery) before retrying. Coordinate with collaborators before changing shared history. Pushing is a separate operation.
 
@@ -74,6 +78,7 @@ Finish or discard any open edit first. A new commit, branch change, modified bac
 | Ctrl+P | Open Go to |
 | Ctrl+F | Search the graph or visible patch |
 | Alt+← / Alt+→ | Go back or forward between graph views |
+| ← / → with the divider focused | Resize the inspector. Home and End set its minimum and maximum width. Enter resets it. |
 | Shift+F10 | Open the focused row’s menu |
 | P / C | Pin or unpin the focused row, or compare it with the pin |
 | ↑ / ↓ or K / J | Inspect adjacent rows |

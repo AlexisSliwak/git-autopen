@@ -26,9 +26,42 @@ const row = (n, ...parents) => ({
   signature: '',
   message: 'Subject ' + n,
 })
+test('history sources keep the chosen name when several refs share a tip', () => {
+  const branch = 'refs/heads/main'
+  const refs = [
+    { id: id(1), name: branch, kind: 'branch' },
+    { id: id(1), name: 'refs/heads/<topic>', kind: 'branch' },
+    { id: id(1), name: 'refs/remotes/origin/main', kind: 'remote' },
+    { id: id(1), name: 'refs/tags/v1', kind: 'annotated' },
+    { id: id(2), name: 'refs/tags/v2', kind: 'tag' },
+    { id: id(3), name: 'refs/stash', kind: 'stash' },
+    { id: id(4), name: 'refs/git-autopen/backups/main/1', kind: 'backup' },
+  ]
+  const data = { branch, refs }
+  const { groups, active } = graph.sources(data, id(1), refs[3].name)
+  assert.equal(active, refs[3])
+  assert.deepEqual(
+    [...groups],
+    [
+      ['Branches', [refs[1]]],
+      ['Remotes', [refs[2]]],
+      ['Tags', [refs[3], refs[4]]],
+      ['Stash', [refs[5]]],
+      ['Backups', [refs[6]]],
+    ],
+  )
+  // A name that has moved cannot change the ID being browsed.
+  assert.equal(graph.sources(data, id(1), refs[4].name).active, refs[1])
+  for (const scope of ['head', 'all', id(8)])
+    assert.equal(graph.sources(data, scope, refs[1].name).active, undefined)
+  const detached = graph.sources({ branch: '', refs }, id(1), branch)
+  assert.equal(detached.active, refs[0])
+  assert.equal(detached.groups.get('Branches').length, 2)
+})
 test('graph navigation saves only view state and rechecks each page before restoring a selection', async () => {
   const state = {
-    scope: 'head',
+    scope: id(3),
+    sourceName: 'refs/heads/topic',
     order: 'date',
     query: 'given',
     filter: 'author',
@@ -46,6 +79,8 @@ test('graph navigation saves only view state and rechecks each page before resto
     checks: new Map([[id(1), true]]),
   }
   const saved = graph.bookmark(state)
+  assert.equal(saved.position.sourceName, state.sourceName)
+  assert.ok(!('sourceName' in saved.request))
   assert.equal(saved.position.search, 'given')
   assert.equal(saved.position.searchMode, 'author')
   assert.equal(saved.position.type, 'all')

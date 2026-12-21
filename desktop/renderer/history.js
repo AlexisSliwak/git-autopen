@@ -44,6 +44,8 @@ const historyWorkspace = (() => {
   const initial = () => ({
     data: null,
     scope: 'head',
+    sourceName: '',
+    folded: new Set(),
     order: 'topo',
     filter: '',
     query: '',
@@ -62,6 +64,7 @@ const historyWorkspace = (() => {
     scroll: 0,
     tab: 'details',
     expanded: false,
+    inspectorWidth: null,
     showBranch: false,
     branchName: '',
     comparison: null,
@@ -109,6 +112,8 @@ const historyWorkspace = (() => {
     s.details.set(item.id, item)
   }
   function index() {
+    s.sources = commitGraph.sources(s.data, s.scope, s.sourceName)
+    s.sourceName = s.sources.active?.name || ''
     s.byId = new Map(s.data.rows.map((row) => [row.id, row]))
     s.refs = new Map()
     for (const ref of s.data.refs) {
@@ -151,7 +156,12 @@ const historyWorkspace = (() => {
       if (s.tab === 'files') s.tab = 'details'
     }
   }
-  async function load(append = false, patch = {}, direction = '') {
+  async function load(
+    append = false,
+    patch = {},
+    direction = '',
+    sourceName = '',
+  ) {
     if (!model.repo) return
     clearTimeout(loader)
     counter++
@@ -179,6 +189,7 @@ const historyWorkspace = (() => {
       if (
         s.data &&
         (saved ||
+          (sourceName && sourceName !== s.sourceName) ||
           ['scope', 'order', 'filter', 'query'].some(
             (field) => s[field] !== options[field],
           ))
@@ -204,6 +215,7 @@ const historyWorkspace = (() => {
       if (!same || options.scope !== s.scope) s.focus = ''
       s.details.clear()
     }
+    if (Object.hasOwn(patch, 'scope')) s.sourceName = sourceName
     Object.assign(s, {
       scope: options.scope,
       order: options.order,
@@ -243,10 +255,10 @@ const historyWorkspace = (() => {
         'The branch was rewritten. Discard the old draft and refresh history.'
     } else reset()
   }
-  function reload(patch = {}) {
+  function reload(patch = {}, sourceName = '') {
     return run('Reading local history…', async () => {
       if (!(await discard())) return
-      await load(false, patch)
+      await load(false, patch, '', sourceName)
     })
   }
   function travel(direction) {
@@ -309,37 +321,58 @@ const historyWorkspace = (() => {
     const color = [...name].reduce((v, c) => (v * 31 + c.codePointAt(0)) % 7, 0)
     return `<span class="avatar av-${color}" aria-hidden="true">${escape(initials(name).toLocaleUpperCase())}</span>`
   }
+  function headName() {
+    return shortBranch(s.data.branch) || 'Detached HEAD'
+  }
   function scopeOptions() {
-    const { branch, head, refs } = s.data
+    const { groups, active } = s.sources
     let text = htmlOptions(
       [
-        ['head', branch ? shortBranch(branch) : 'Detached HEAD'],
+        ['head', headName()],
         ['all', 'All branches and tags'],
       ],
       s.scope,
     )
-    let chosen = false
-    for (const [label, kinds] of [
-      ['Branches', ['branch']],
-      ['Remotes', ['remote']],
-      ['Tags', ['tag', 'annotated']],
-      ['Stash', ['stash']],
-      ['Backups', ['backup']],
-    ]) {
-      const list = refs.filter(
-        (ref) => kinds.includes(ref.kind) && ref.name !== branch,
-      )
+    for (const [label, list] of groups) {
       if (list.length)
         text += `<optgroup label="${label}">${list
-          .map((ref) => {
-            const selected = !chosen && s.scope === ref.id
-            if (selected) chosen = true
-            return `<option value="${ref.id}" ${selected ? 'selected' : ''}>${escape(refName(ref))}</option>`
-          })
+          .map(
+            (ref) =>
+              `<option value="${ref.id}" data-ref="${escape(ref.name)}" ${active === ref ? 'selected' : ''}>${escape(refName(ref))}</option>`,
+          )
           .join('')}</optgroup>`
     }
-    if (!chosen && !['head', 'all'].includes(s.scope))
-      text += `<option value="${s.scope}" selected>${s.scope === head ? 'HEAD' : short(s.scope)}</option>`
+    if (!active && !['head', 'all'].includes(s.scope))
+      text += `<option value="${s.scope}" selected>${s.scope === s.data.head ? 'HEAD' : short(s.scope)}</option>`
+    return text
+  }
+  function sources() {
+    if (!s.data) return ''
+    const { groups, active } = s.sources
+    const item = (id, name, graphic, ref) => {
+      const selected = ref ? active === ref : s.scope === id
+      return `<button type="button" class="source" data-h="source" data-id="${id}" data-ref="${escape(ref?.name)}" title="${escape(ref?.name || name)}" ${selected ? 'aria-current="true"' : ''}>
+        ${glyph(graphic)}<bdi>${escape(name)}</bdi>${id === 'head' && s.data.branch ? '<span class="source-head">HEAD</span>' : ''}</button>`
+    }
+    let text = `<div class="sources-head"><span class="section-label">Browse refs</span>${histIcon('refs', 'Find a reference', 'search')}</div>
+       ${item('all', 'All branches and tags', 'merge')}
+       ${s.data.branch ? '' : item('head', headName(), 'commit')}`
+    for (const [label, list] of groups) {
+      const branch = label === 'Branches' && !!s.data.branch
+      if (!list.length && !branch) continue
+      // Keep the sidebar bounded even in repositories with thousands of tags.
+      const visible = list.slice(0, 8)
+      if (active && !visible.includes(active) && list.includes(active))
+        visible[visible.length - 1] = active
+      const folded = s.folded.has(label)
+      text += `<button type="button" class="source-group" data-h="fold" data-group="${label}" aria-expanded="${!folded}">
+        ${glyph('fold')}${label}<span>${list.length + Number(branch)}</span></button>
+        <div ${folded ? 'hidden' : ''}>
+          ${branch ? item('head', headName(), 'git-branch') : ''}
+          ${visible.map((ref) => item(ref.id, refName(ref), ['tag', 'annotated'].includes(ref.kind) ? 'tag' : ['stash', 'backup'].includes(ref.kind) ? 'archive' : 'git-branch', ref)).join('')}
+          ${list.length > visible.length ? histButton('refs', 'Find all refs…', 'search', 'quiet') : ''}
+        </div>`
+    }
     return text
   }
   function header() {
@@ -350,21 +383,20 @@ const historyWorkspace = (() => {
       ${histIcon('forward', 'Next history view · Alt+→', 'arrow', s.forward.length ? '' : 'data-block')}
     </div>`
         : ''
-    return `<section class="hero history-head"><div class="history-name"><h1 tabindex="-1">History</h1>${navigation}<span class="repo-tag" title="${escape(model.repo.dir)}">${icon('folder-git-2')}<bdi>${escape(model.repo.name)}</bdi></span></div>
-      <div class="history-commands">${s.data ? histButton('finder', 'Go to', 'search', 'quiet') + histIcon('reflog', 'Recent HEAD movements · Reflog', 'history') : ''}${histIcon('help', 'Keyboard shortcuts', 'keyboard')}${histIcon('reload', 'Refresh history', 'refresh-cw')}
-      ${model.repo.profile ? button('preview', 'Preview history signing', 'fingerprint', 'mini') : button('profile', 'Set up signing profile', 'key-round', 'mini')}</div>
-    </section>`
+    return `<div class="history-name"><h1 tabindex="-1">History</h1>${navigation}</div><span class="grow"></span>
+      <div class="hero history-commands">${s.data ? histButton('finder', 'Go to', 'search', 'quiet') + histIcon('reflog', 'Recent HEAD movements · Reflog', 'history') : ''}${histIcon('help', 'Keyboard shortcuts', 'keyboard')}${histIcon('reload', 'Refresh history', 'refresh-cw')}
+      ${model.repo.profile ? button('preview', 'Preview history signing', 'fingerprint', 'mini') : button('profile', 'Set up signing profile', 'key-round', 'mini')}</div>`
   }
   function searchView() {
     const hint =
       {
-        loaded: 'Search commits, people, refs…',
+        loaded: 'Search commits…',
         path: 'Exact file or folder path…',
         follow: 'File path, following renames…',
         code: 'Exact text added or removed…',
       }[s.searchMode] || 'Search full history…'
     return `<div class="graph-tools"><label class="scope-control" title="Browse a branch, tag or backup">${icon('git-branch')}<select aria-label="History source" id="historyScope">${scopeOptions()}</select></label>
-    <form class="commit-search" id="commitSearch">${glyph('search')}<input type="search" aria-label="Search commits" id="historyQuery" maxlength="4096" placeholder="${hint}" value="${escape(s.search)}">
+    <form class="commit-search" id="commitSearch">${glyph('search')}<input type="search" aria-label="Search commits" id="historyQuery" maxlength="4096" placeholder="${hint}" title="${s.searchMode === 'loaded' ? 'Search loaded commits, people and refs' : hint}" value="${escape(s.search)}">
       <select id="historySearchMode" aria-label="Search field" title="Search loaded commits or press Enter to search Git history">${htmlOptions(
         [
           ['loaded', 'Loaded'],
@@ -422,14 +454,11 @@ const historyWorkspace = (() => {
         )
       )
     if (!s.data)
-      return (
-        header() +
-        empty(
-          'git-branch',
-          'History is unavailable',
-          'Refresh to read this repository again.',
-          histButton('reload', 'Refresh', 'refresh-cw'),
-        )
+      return empty(
+        'git-branch',
+        'History is unavailable',
+        'Refresh to read this repository again.',
+        histButton('reload', 'Refresh', 'refresh-cw'),
       )
     const hint = s.data.shallow
       ? 'Shallow history · missing parents are marked. Fetch full history before editing.'
@@ -442,7 +471,7 @@ const historyWorkspace = (() => {
               shortBranch(s.data.branch) +
               ' can be edited.'
             : ''
-    return `<div class="history-workspace">${header()}${searchView()}
+    return `<div class="history-workspace">${searchView()}
       ${hint ? `<div class="history-hint">${icon('alert-circle')}${escape(hint)}</div>` : ''}
       ${s.checked ? `<div class="history-hint">${icon('shield-check')}<span>${escape(s.checked)}</span>${histIcon('hideChecks', 'Dismiss verification summary', 'x')}</div>` : ''}
       ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>${mac ? '⌘' : 'Ctrl'} F</kbd> Search</span> <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
@@ -452,6 +481,8 @@ const historyWorkspace = (() => {
         <section class="commit-list" aria-label="Commit graph"><div id="graphLabels" class="graph-labels"><span>Graph</span><span>Commit</span><span>Author</span><span>Date</span></div>
           <div class="graph-viewport" role="listbox" aria-label="Commits" aria-multiselectable="true" tabindex="0" id="graphViewport"><div id="graphContent"></div></div>
           <div id="graphFooter" class="graph-footer"></div></section>
+        <div id="paneDivider" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="inspector"
+          aria-label="Commit inspector" title="Drag or use ← → to resize. Double-click or press Enter to reset."></div>
         <aside id="inspector" class="inspector" aria-label="Commit inspector"></aside>
       </div></div>`
   }
@@ -468,7 +499,7 @@ const historyWorkspace = (() => {
         : Math.round(
             13 +
               (value - s.laneStart) *
-                Math.min(16, (width - 26) / Math.max(1, slots - 1)),
+                Math.min(19, (width - 26) / Math.max(1, slots - 1)),
           )
     const cx = x(column),
       cy = height / 2
@@ -501,10 +532,10 @@ const historyWorkspace = (() => {
     return `<svg class="graph-edges" width="${width}" height="${height}" fill="none" stroke-width="1.8" aria-hidden="true">${content}${point}</svg>`
   }
   function trackWidth() {
-    return Math.min(155, Math.max(58, 32 + s.layout.width * 16))
+    return Math.min(160, 26 + (s.layout.width - 1) * 19)
   }
   function height() {
-    return model.preferences.effective.density === 'compact' ? 40 : 51
+    return model.preferences.effective.density === 'compact' ? 36 : 42
   }
   function drawRow(entry) {
     const { row, index } = entry,
@@ -724,12 +755,72 @@ const historyWorkspace = (() => {
       viewport.setAttribute('aria-activedescendant', 'commit-' + s.focus)
     else viewport.removeAttribute('aria-activedescendant')
   }
+  // Remember the requested width while this history is open. A smaller
+  // window only limits the rendered width, so making it wider restores it.
+  function sizeInspector(requested) {
+    const handle = document.querySelector('#paneDivider')
+    if (!handle?.offsetWidth) return
+    const split = handle.parentElement
+    const min = 290
+    const max = Math.max(min, split.clientWidth - 320)
+    const bounded = (n) => Math.max(min, Math.min(max, Math.round(n)))
+    if (requested !== undefined)
+      s.inspectorWidth = requested === null ? null : bounded(requested)
+    if (s.inspectorWidth === null)
+      split.style.removeProperty('--inspector-width')
+    else
+      split.style.setProperty(
+        '--inspector-width',
+        bounded(s.inspectorWidth) + 'px',
+      )
+    const width = split.querySelector('#inspector').offsetWidth
+    handle.setAttribute('aria-valuemin', min)
+    handle.setAttribute('aria-valuemax', max)
+    handle.setAttribute('aria-valuenow', width)
+    handle.setAttribute('aria-valuetext', width + ' pixels')
+  }
+  function mountDivider() {
+    const handle = document.querySelector('#paneDivider')
+    sizeInspector()
+    if (model.busy) {
+      handle.tabIndex = -1
+      return
+    }
+    let origin
+    handle.addEventListener('pointerdown', (event) => {
+      if (event.isPrimary && event.button === 0) {
+        origin = event.clientX + Number(handle.getAttribute('aria-valuenow'))
+        handle.setPointerCapture(event.pointerId)
+      }
+    })
+    handle.addEventListener('pointermove', (event) => {
+      if (handle.hasPointerCapture(event.pointerId))
+        sizeInspector(origin - event.clientX)
+    })
+    handle.addEventListener('dblclick', () => sizeInspector(null))
+    handle.addEventListener('keydown', (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return
+      const width = Number(handle.getAttribute('aria-valuenow'))
+      const sizes = {
+        ArrowLeft: width + 24,
+        ArrowRight: width - 24,
+        Home: Number(handle.getAttribute('aria-valuemin')),
+        End: Number(handle.getAttribute('aria-valuemax')),
+        Enter: null,
+      }
+      if (!Object.hasOwn(sizes, event.key)) return
+      event.preventDefault()
+      event.stopPropagation()
+      sizeInspector(sizes[event.key])
+    })
+  }
   function mount() {
     const viewport = document.querySelector('#graphViewport')
     if (!viewport || !s.data) return
     const parent = viewport.closest('.commit-list')
     parent.style.setProperty('--tree-width', trackWidth() + 'px')
     parent.style.setProperty('--row-height', height() + 'px')
+    mountDivider()
     paint()
     viewport.scrollTop = s.scroll
     if (viewport.scrollTop) paint()
@@ -852,8 +943,14 @@ const historyWorkspace = (() => {
   function refresh({ reveal = false, focus = false } = {}) {
     const split = document.querySelector('#historySplit')
     if (!split || !s.data) return
-    split.classList.toggle('expanded', s.expanded)
-    split.classList.toggle('editing', !!s.editor)
+    if (
+      split.classList.contains('expanded') !== s.expanded ||
+      split.classList.contains('editing') !== !!s.editor
+    ) {
+      split.classList.toggle('expanded', s.expanded)
+      split.classList.toggle('editing', !!s.editor)
+      sizeInspector()
+    }
     split
       .querySelector('.commit-list')
       .style.setProperty('--tree-width', trackWidth() + 'px')
@@ -1074,6 +1171,21 @@ const historyWorkspace = (() => {
         break
       case 'finder':
         return finder('jump')
+      case 'refs':
+        return finder('refs')
+      case 'fold': {
+        const label = button.dataset.group
+        if (!s.folded.delete(label)) s.folded.add(label)
+        button.setAttribute('aria-expanded', String(!s.folded.has(label)))
+        button.nextElementSibling.hidden = s.folded.has(label)
+        break
+      }
+      case 'source':
+        if (button.hasAttribute('aria-current')) return
+        return reload(
+          { scope: button.dataset.id, query: '', filter: '' },
+          button.dataset.ref,
+        )
       case 'tree':
         return finder('tree')
       case 'reflog':
@@ -1200,19 +1312,24 @@ const historyWorkspace = (() => {
           changedDraft()
         })
       case 'previewEdit':
-        return run('Checking every affected commit…', async () => {
-          s.review = null
-          const request = historyEditor.request(s)
-          resetPlan()
-          const result = await api.previewEdits(request)
-          adopt(result)
-          s.review = result.summary
-          s.issue = ''
-          s.expanded = true
-        })
+        return run(
+          'Checking every affected commit…',
+          async () => {
+            s.review = null
+            const request = historyEditor.request(s)
+            resetPlan()
+            const result = await api.previewEdits(request)
+            adopt(result)
+            s.review = result.summary
+            s.issue = ''
+            s.expanded = true
+          },
+          { focusPlan: true },
+        )
       case 'backEdit':
         s.review = null
         inspector()
+        document.querySelector('#edit-operation')?.focus()
         break
       case 'applyEdit':
         return run(
@@ -1271,7 +1388,10 @@ const historyWorkspace = (() => {
   function change(el) {
     switch (el.id) {
       case 'historyScope':
-        return reload({ scope: el.value, query: '', filter: '' })
+        return reload(
+          { scope: el.value, query: '', filter: '' },
+          el.selectedOptions[0]?.dataset.ref,
+        )
       case 'selectionTools':
         return select(el.value)
       case 'historyOrder':
@@ -1355,6 +1475,7 @@ const historyWorkspace = (() => {
       return true
     }
     if (mod && !event.shiftKey && event.key.toLowerCase() === 'f') {
+      if (s.expanded && s.tab !== 'files') command('expand')
       const input = document.querySelector(
         s.tab === 'files' ? '#diffFind' : '#historyQuery',
       )
@@ -1421,12 +1542,17 @@ const historyWorkspace = (() => {
     return true
   }
   window.addEventListener('resize', () => {
-    if (model.page === 'history') paint()
+    if (model.page === 'history') {
+      sizeInspector()
+      paint()
+    }
   })
   return {
     reset,
     open,
     render: renderWorkspace,
+    header,
+    sources,
     mount,
     click,
     input,
@@ -1443,8 +1569,8 @@ const historyWorkspace = (() => {
     clearReview: () => {
       s.review = null
     },
-    showAt: async (id) => {
-      await load(false, { scope: id, query: '', filter: '' })
+    showAt: async (id, name) => {
+      await load(false, { scope: id, query: '', filter: '' }, '', name)
     },
   }
 })()

@@ -4,8 +4,8 @@
 // slot leaves all unrelated branches vertical. Each edge ends at the exact
 // parent, including shared parents and merges with more than two parents.
 const commitGraph = (() => {
-  // Store only view coordinates and object IDs. Re-read Git on navigation
-  // and never resurrect an editor, verification result or reviewed request.
+  // Keep view state, including the display name for shared tips. Re-read Git
+  // on navigation and never restore an editor, verification or reviewed request.
   function bookmark(state) {
     const {
       scope,
@@ -24,6 +24,7 @@ const commitGraph = (() => {
       snapshot: data.snapshot,
       count: data.rows.length,
       position: {
+        sourceName: state.sourceName,
         focus,
         anchor,
         scroll,
@@ -36,6 +37,32 @@ const commitGraph = (() => {
         selected: new Set(state.selected),
       },
     }
+  }
+  // A source is read by object ID, even when several names share a tip.
+  // Keep the chosen name only for display and only while it still matches.
+  function sources({ branch, refs }, scope, name) {
+    const groups = new Map([
+      ['Branches', []],
+      ['Remotes', []],
+      ['Tags', []],
+      ['Stash', []],
+      ['Backups', []],
+    ])
+    const kinds = {
+      branch: 'Branches',
+      remote: 'Remotes',
+      tag: 'Tags',
+      annotated: 'Tags',
+      stash: 'Stash',
+      backup: 'Backups',
+    }
+    let active
+    for (const ref of refs) {
+      if (ref.name === branch) continue
+      groups.get(kinds[ref.kind])?.push(ref)
+      if (ref.id === scope && (!active || ref.name === name)) active = ref
+    }
+    return { groups, active }
   }
   async function restorePages(saved, data, read) {
     if (data.snapshot !== saved.snapshot) return false
@@ -265,6 +292,7 @@ const commitGraph = (() => {
     return result
   }
   return {
+    sources,
     layout,
     filter,
     toggle,

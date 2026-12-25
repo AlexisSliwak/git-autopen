@@ -103,6 +103,50 @@ async function exercise({
       `(()=>{ const input=document.querySelector(${JSON.stringify(selector)}); input.value=${JSON.stringify(value)};for(const kind of ['input','change'])input.dispatchEvent(new Event(kind,{bubbles:true})) })()`,
     )
   const button = (action) => '[data-h="' + action + '"]'
+  // Hold only the requested read. The preceding write and its confirmation
+  // run normally, so the test can check the real refs after cancellation.
+  async function cancelRead(action, selector, inFinder = false) {
+    const { Workspace } = require('../../desktop/workspace.cjs')
+    const request = Workspace.prototype.request
+    let resume
+    const gate = new Promise((resolve) => {
+      resume = resolve
+    })
+    Workspace.prototype.request = async function (name, ...args) {
+      if (name === action) await gate
+      return request.call(this, name, ...args)
+    }
+    try {
+      await click(selector)
+      const visible = await js(`new Promise(resolve => {
+        const start = performance.now()
+        const check = () => {
+          const el = document.querySelector('${inFinder ? '#finder ' : ''}#cancelRead')
+          const r = el?.getBoundingClientRect()
+          if (r?.width && !el.disabled && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el) {
+            el.click()
+            resolve(true)
+          } else if (performance.now() - start > 5000) resolve(false)
+          else requestAnimationFrame(check)
+        }
+        check()
+      })`)
+      assert.ok(visible, 'Cancel must be reachable while reading ' + action)
+    } finally {
+      Workspace.prototype.request = request
+      resume()
+    }
+    await expect(
+      inFinder
+        ? 'document.querySelector("#finder").getAttribute("aria-busy")==="false"'
+        : '!!document.querySelector("main [role=alert]")',
+    )
+    return js(
+      inFinder
+        ? 'document.querySelector("#finderError").textContent'
+        : 'document.querySelector("main [role=alert]").innerText',
+    )
+  }
   if (process.env.AUTOPEN_TEST_HISTORY === 'restore') {
     await text('Open a Git repository')
     await click('.hero [data-action=pick]')
@@ -155,14 +199,19 @@ async function exercise({
     await text('READ-ONLY PREVIEW')
     await click(button('applyEdit'))
     await text('READ-ONLY PREVIEW')
-    await click(button('applyEdit'))
+    const applied = await cancelRead('graph', button('applyEdit'))
+    assert.match(applied, /History updated.*backed up.*Read canceled/s)
+    assert.doesNotMatch(applied, /history is unchanged/i)
+    await click('[data-page=history]')
     await text('with a backup')
     const edited = await head()
     assert.notEqual(edited, original)
     await click('[data-page=backups]')
     await text('Undo rewrite')
     await shot('undo')
-    await click('[data-action=reverse]')
+    const restored = await cancelRead('backups', '[data-action=reverse]')
+    assert.match(restored, /History restored.*backed up.*Read canceled/s)
+    await click('[data-action=backups]')
     await text('Redo rewrite')
     assert.equal(dialogs.at(-1).title, 'Undo history rewrite')
     assert.ok(dialogs.at(-1).detail.includes(original))
@@ -186,6 +235,13 @@ async function exercise({
       await js('document.querySelector(".commit-row").dataset.oid'),
       edited,
     )
+    await click(button('branch'))
+    await fill('#newBranchName', 'review/after-edit')
+    const created = await cancelRead('graph', '#newBranch button[type=submit]')
+    assert.match(created, /Created review\/after-edit.*Read canceled/s)
+    const canceled = await cancelRead('reflog', button('reflog'), true)
+    assert.match(canceled, /Read canceled/)
+    await click('#finderClose')
     return
   }
   const fits = async () => {

@@ -10,14 +10,24 @@ const pages = [
 ]
 const sections = ['general', 'updates', 'shortcuts', 'support']
 
-function layout({ page, section, collapsed } = {}) {
+function layout({ page, section, collapsed, inspectorWidth = null } = {}) {
   if (
     !pages.includes(page) ||
     !sections.includes(section) ||
     typeof collapsed !== 'boolean'
   )
     throw new Error('Invalid window layout. Reopen the app to reset the view.')
-  return { page, section, collapsed }
+  return {
+    page,
+    section,
+    collapsed,
+    inspectorWidth:
+      Number.isSafeInteger(inspectorWidth) &&
+      inspectorWidth >= 290 &&
+      inspectorWidth <= 32768
+        ? inspectorWidth
+        : null,
+  }
 }
 
 // Work areas and BrowserWindow bounds are both in device-independent pixels.

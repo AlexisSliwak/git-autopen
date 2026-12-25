@@ -64,6 +64,18 @@ Structural edits operate on one consecutive unsigned line of up to 128 commits. 
 
 After a rewrite, check **Backups**. Open the old history or create a recovery branch. If the app closed during publication, follow [the recovery steps](../README.md#scope-and-recovery) before retrying. Coordinate with collaborators before changing shared history. Pushing is a separate operation.
 
+## Recover unfinished edits
+
+While you edit, Git Autopen saves a private recovery copy for this worktree in the current app channel. You can cancel a slow read or preview without losing the draft, including reads in the history finder. Let an apply, undo or redo finish. Canceling the refresh afterward leaves the completed change in place. Refresh again to see the updated history or backups. If the app stops during a rewrite, inspect the outcome before you try again.
+
+Reopen the same folder and choose **Recover draft**. Recent keystrokes may be missing. Git Autopen reloads the selected commits and checks the branch and tip. New remote refs can move a selection onto another page. Recovery searches up to 100,000 graph rows in **All branches and tags**. If the branch or tip changed, choose **Export** to keep the text or return to the original branch and tip before recovering. Recovery leaves the saved profile and Git history unchanged. Check the identity, select a trusted local signer if needed and review a fresh preview. **Discard…** permanently removes the recovery copy after confirmation.
+
+If a draft contains both profile and history edits and the branch moved, you can recover just the signing profile. Save a private copy of the complete draft when prompted. An imported draft already has a file you can reuse. Return to the original branch and tip to import the history edits later.
+
+Canceling a close keeps autosave active. If the app cannot remove a discarded copy during close, it warns you and may offer that copy next time. Check folder permissions before discarding it again.
+
+To transfer unfinished work, use **History guide → Unfinished work → Export draft**. The JSON can contain private names, emails, commit messages and paths. Keep it private. Open the destination repository with no active edit and choose **Import draft…**. History edits need the same branch, tip and commits. Program paths, key access, signing proofs and rewrite approvals never transfer. Drafts can be up to 16 MiB. If saving fails, keep the window open, check free space and folder access, then retry. The last complete copy remains available.
+
 ## Undo or redo the last rewrite
 
 While the same repository stays open, go to **Backups** and choose **Undo rewrite…**. Compare the current and restored tips and confirm. The original commit objects and signatures come back exactly as they were. The edited tip is saved under another backup. **Redo rewrite…** restores that edited tip with the same checks. This works for signing and selected edits.

@@ -174,8 +174,32 @@ p.settings-note > .icon {
 .release-head p {
   font-family: var(--mono);
 }
-.release-head button {
+.release-links {
   margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.release-state .notes-link {
+  margin: 6px 0 0;
+  color: var(--accent);
+  padding-inline: 0;
+  white-space: normal;
+  text-align: left;
+}
+#releaseNotes {
+  width: min(520px, 90vw);
+}
+#releaseNotes h3 {
+  color: var(--accent);
+}
+#releaseNotes p {
+  margin: 16px 0 0;
+  max-height: 55vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
 }
 .channel-chip {
   font: 11px var(--mono);

@@ -22,6 +22,7 @@ const linux = { platform: 'linux', arch: 'x64', packageType: 'deb' }
 function release(version) {
   return {
     tag_name: 'v' + version,
+    body: '<!-- git-autopen-data:2 -->\n## What’s new\nReview your changes offline.',
     draft: false,
     prerelease: version.includes('nightly'),
     assets: expectedAssets(version).map((name) => ({
@@ -242,6 +243,24 @@ test('manual checks survive disabled automatic checks, without announcing an uns
   assert.equal(updater.view().phase, 'current')
 })
 
+test('a current build needs no installer from an older release format', async (t) => {
+  const old = { ...release(stable), body: 'Legacy release', assets: [] }
+  const { updater, configure } = setup(t, {
+    version: stable,
+    fetch: () => Response.json(old),
+  })
+  await configure({ autoCheck: true })
+  assert.equal(updater.view().phase, 'current')
+  assert.equal(updater.view().available, undefined)
+  const switching = setup(t, {
+    version: nightly,
+    fetch: () => Response.json(old),
+  })
+  await switching.configure({ autoCheck: true })
+  assert.equal(switching.updater.view().phase, 'blocked')
+  assert.match(switching.updater.view().error, /compatible/)
+})
+
 test('returning from Nightly can deliver an older stable version, without enabling same-channel downgrades', async (t) => {
   const { updater, configure } = setup(t, { version: nightly })
   await configure({ autoCheck: true })
@@ -257,7 +276,7 @@ test('returning from Nightly can deliver an older stable version, without enabli
   assert.equal(future.updater.view().phase, 'current')
 })
 
-test('automatic checks only announce new releases, never download, and respect either opt-out', async (t) => {
+test('automatic checks only announce new releases without download consent and respect either opt-out', async (t) => {
   const { updater, configure, requests } = setup(t)
   await configure({ autoCheck: true })
   assert.equal(updater.view().announce, true)
@@ -275,6 +294,211 @@ test('automatic checks only announce new releases, never download, and respect e
   assert.equal(updater.view().announce, true)
   assert.equal(requests.length, 3)
   assert.ok(requests.every((url) => url.endsWith('/releases/latest')))
+})
+
+test('only consented automatic checks download in the background and keep the alert available', async (t) => {
+  const dir = await downloads(t)
+  const { updater, configure, requests, changes } = setup(t, { downloads: dir })
+  await configure({ autoDownload: true })
+  await updater.check(true)
+  assert.deepEqual(requests, [])
+  await updater.check()
+  assert.equal(requests.length, 1)
+  assert.equal(updater.view().phase, 'available')
+  await configure({ autoCheck: true, autoDownload: true })
+  assert.equal(updater.view().phase, 'ready')
+  assert.equal(updater.view().announce, true)
+  assert.ok(changes.some((s) => s.phase === 'downloading' && s.announce))
+  assert.equal(updater.view().available.notes, 'Review your changes offline.')
+  await updater.check(true)
+  assert.equal(requests.filter((url) => url.startsWith(repo)).length, 1)
+  await configure({
+    autoCheck: true,
+    autoDownload: true,
+    notify: false,
+    channel: 'nightly',
+  })
+  assert.equal(updater.view().phase, 'ready')
+  assert.equal(updater.view().announce, false)
+  assert.equal(updater.view().available.version, nightly)
+})
+
+test('automatic requests recheck shared consent at startup and before following redirects', async (t) => {
+  const dir = await downloads(t)
+  const permissions = {
+    channel: 'stable',
+    autoCheck: false,
+    autoDownload: true,
+    notify: true,
+  }
+  const requests = []
+  const { updater, configure } = setup(t, {
+    downloads: dir,
+    readPermissions: async () => ({ ...permissions }),
+    fetch(url) {
+      requests.push(url)
+      if (url.endsWith('/latest')) return feed(url)
+      if (url.startsWith(repo)) {
+        permissions.autoDownload = false
+        return Response.redirect(
+          'https://release-assets.githubusercontent.com/file',
+        )
+      }
+      return new Response(bytes)
+    },
+  })
+  await configure({ autoCheck: true, autoDownload: true })
+  assert.deepEqual(requests, [])
+  assert.equal(updater.view().permissions.autoCheck, false)
+  permissions.autoCheck = true
+  await configure(permissions)
+  assert.equal(requests.length, 2)
+  assert.equal(updater.view().phase, 'available')
+  assert.equal(updater.view().permissions.autoDownload, false)
+  assert.deepEqual(await fs.readdir(dir), [])
+  await updater.download()
+  assert.equal(updater.view().phase, 'ready')
+  assert.equal(requests.length, 4)
+})
+
+test('withdrawing either permission aborts background transfers but preserves manual downloads', async (t) => {
+  for (const key of ['autoCheck', 'autoDownload']) {
+    const dir = await downloads(t)
+    let releaseStarted
+    const started = new Promise((resolve) => {
+      releaseStarted = resolve
+    })
+    let signal
+    const { updater, configure } = setup(t, {
+      downloads: dir,
+      fetch(url, init) {
+        if (!url.startsWith(repo)) return feed(url)
+        if (signal) return new Response(bytes)
+        signal = init.signal
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(bytes.subarray(0, 3))
+              signal.addEventListener(
+                'abort',
+                () => controller.error(signal.reason),
+                { once: true },
+              )
+              releaseStarted()
+            },
+          }),
+        )
+      },
+    })
+    const job = configure({ autoCheck: true, autoDownload: true })
+    await Promise.race([started, job])
+    assert.ok(signal)
+    await configure({ autoCheck: true, autoDownload: true, [key]: false })
+    await job
+    assert.equal(signal.aborted, true)
+    assert.equal(updater.view().phase, 'available')
+    assert.deepEqual(await fs.readdir(dir), [])
+    await updater.download()
+    assert.equal(updater.view().phase, 'ready')
+  }
+})
+
+test('a release with missing, conflicting or incompatible data support can be reviewed but never installed', async (t) => {
+  for (const body of [
+    undefined,
+    '',
+    '<!-- git-autopen-data:3 -->',
+    '<!-- git-autopen-data:2 -->\n<!-- git-autopen-data:1 -->',
+  ]) {
+    const { updater, configure, requests } = setup(t, {
+      downloads: await downloads(t),
+      fetch(url) {
+        requests.push(url)
+        return Response.json({ ...release(stable), body })
+      },
+    })
+    await configure({ autoCheck: true, autoDownload: true })
+    assert.equal(updater.view().phase, 'blocked')
+    assert.equal(updater.view().available.version, stable)
+    assert.match(updater.view().error, /compatible/)
+    await updater.download()
+    assert.equal(requests.length, 1)
+    await assert.rejects(
+      updater.open(assert.fail, assert.fail, assert.fail),
+      /verified package/,
+    )
+  }
+})
+
+test('a postponed installer survives restart only after fresh release and file verification', async (t) => {
+  const dir = await downloads(t)
+  const receipt = path.join(dir, 'verified.json')
+  const first = setup(t, { downloads: dir, receipt })
+  await first.configure()
+  await first.updater.check()
+  await first.updater.download()
+  await first.updater.later()
+  const again = setup(t, { downloads: dir, receipt })
+  await again.configure()
+  assert.deepEqual(again.requests, [])
+  await assert.rejects(
+    again.updater.open(assert.fail, assert.fail, assert.fail),
+    /verified package/,
+  )
+  await again.updater.check()
+  assert.equal(again.updater.view().phase, 'ready')
+  assert.equal(again.updater.view().later, true)
+  assert.equal(again.requests.length, 1)
+  let file
+  await again.updater.open(
+    assert.fail,
+    assert.fail,
+    (p) => {
+      file = p
+    },
+    true,
+  )
+  await fs.writeFile(file, Buffer.alloc(bytes.length))
+  const last = setup(t, { downloads: dir, receipt })
+  await last.configure()
+  await last.updater.check()
+  assert.equal(last.updater.view().phase, 'available')
+  await fs.writeFile(
+    receipt,
+    JSON.stringify({ version: stable, directory: '../escape' }),
+  )
+  await last.updater.check()
+  assert.equal(last.updater.view().phase, 'available')
+})
+
+test('a local download receipt cannot traverse directories or launch a file chosen by local state', async (t) => {
+  const dir = await downloads(t)
+  const receipt = path.join(dir, 'receipt.json')
+  const { updater, configure } = setup(t, { downloads: dir, receipt })
+  await configure()
+  for (const version of [
+    '../1.2.3',
+    '1.2.3/..',
+    '1.2.3-nightly.20260230.1',
+    stable,
+  ]) {
+    await fs.writeFile(
+      receipt,
+      JSON.stringify({
+        version,
+        directory: 'Git Autopen ' + version + '-../xxx',
+        file: '/do/not/open',
+      }),
+    )
+    await updater.load()
+    assert.equal(updater.view().previous, undefined)
+    await updater.check()
+    assert.equal(updater.view().phase, 'available')
+    await assert.rejects(
+      updater.open(assert.fail, assert.fail, assert.fail),
+      /verified package/,
+    )
+  }
 })
 
 test('turning checks off cancels the automatic request and late results cannot replace the selected channel', async (t) => {

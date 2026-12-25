@@ -69,13 +69,34 @@
     </aside>
     <div id="shell">
       <div id="updateNotice" role="status" hidden></div>
+      <div id="draftProblem" class="notice" role="alert" hidden>
+        <span></span
+        ><button class="button mini" data-action="retryDraft">Retry</button>
+      </div>
       <div class="busy-line" role="status" hidden>
         <i class="icon i-loader-circle" aria-hidden="true"></i><span></span>
+        <button type="button" class="button mini" id="cancelRead" hidden>
+          Cancel
+        </button>
       </div>
       <main id="content" tabindex="-1"></main>
     </div>
     <div id="live" class="sr-only" role="status" aria-live="polite"></div>
     <div id="toast" role="status" hidden></div>
+    <dialog id="releaseNotes" aria-labelledby="notesTitle" closedby="any">
+      <div class="modal-head">
+        <h2 id="notesTitle">What’s New</h2>
+        <button
+          class="icon-button"
+          data-action="closeNotes"
+          aria-label="Close release notes"
+        >
+          <i class="icon i-x"></i>
+        </button>
+      </div>
+      <h3></h3>
+      <p></p>
+    </dialog>
     <dialog id="repositories" closedby="any" aria-label="Repositories"></dialog>
     <dialog id="finder" aria-label="Navigate history"></dialog>
     <dialog id="modal">

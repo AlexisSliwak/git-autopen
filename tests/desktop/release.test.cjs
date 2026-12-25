@@ -1,5 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
@@ -11,6 +12,7 @@ const {
   verifyAssets,
 } = require('../../scripts/release.cjs')
 const manifest = require('../../package.json')
+const { whatsNew, releaseInfo } = require('../../desktop/release-info.cjs')
 
 const main = {
   event: 'schedule',
@@ -93,11 +95,58 @@ test('nightly metadata isolates OS registration, app data and Linux window ident
     assert.throws(() => packageIdentity(invalid))
 })
 
+test(
+  'RPM removal keeps a replacement launcher and unregisters obsolete paths',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'autopen-rpm-'))
+    t.after(() => fs.rm(dir, { recursive: true, force: true }))
+    const hook = await fs.readFile(
+      path.resolve(__dirname, '../..', manifest.build.rpm.afterRemove),
+      'utf8',
+    )
+    // Model the RPM file tree in a temporary directory. Only record cleanup
+    // requests. No package manager or host removal commands are available.
+    const fixture = hook
+      .replaceAll('${sanitizedProductName}', 'app')
+      .replaceAll('${executable}', 'launcher')
+      .replaceAll('/opt/', './opt/')
+      .replaceAll('/etc/', './etc/')
+      .replaceAll('/usr/bin/', './usr/bin/')
+    const script = [
+      'update-alternatives() { echo "$@"; }',
+      'rm() { echo "$@"; }',
+      fixture,
+    ].join('\n')
+    const remove = (remaining) =>
+      execFileSync('/bin/bash', ['-c', script, 'postun', remaining], {
+        cwd: dir,
+        env: { PATH: dir, HOME: dir },
+        encoding: 'utf8',
+      })
+    await fs.mkdir(path.join(dir, 'opt/app'), { recursive: true })
+    await fs.mkdir(path.join(dir, 'etc/apparmor.d'), { recursive: true })
+    const binary = path.join(dir, 'opt/app/launcher')
+    await fs.writeFile(binary, 'replacement')
+    await fs.writeFile(path.join(dir, 'etc/apparmor.d/launcher'), 'profile')
+    assert.equal(remove('1'), '')
+    await fs.unlink(binary)
+    const unregister = '--remove launcher ./opt/app/launcher\n'
+    assert.equal(remove('1'), unregister)
+    assert.equal(remove('0'), unregister + '-f ./etc/apparmor.d/launcher\n')
+  },
+)
+
 test('both channels link directly to exactly the published installers and checksums', () => {
   const repository = 'https://github.com/example/git-autopen'
   const nightly = releasePlan({ ...main, versions: [manifest.version] }).version
   for (const version of [manifest.version, nightly]) {
     const notes = installerNotes(version, repository)
+    assert.deepEqual(releaseInfo(notes + '\nMore install details.'), {
+      compatible: true,
+      notes: whatsNew(version),
+    })
+    assert.ok(whatsNew(version).length > 100)
     const urls = [...notes.matchAll(/\]\(([^)]+)\)/g)].map((match) => match[1])
     assert.deepEqual(
       urls,
@@ -107,6 +156,32 @@ test('both channels link directly to exactly the published installers and checks
     )
   }
   assert.throws(() => installerNotes('invalid', repository))
+})
+
+test('release summaries are bounded plain text and only an unambiguous marker allows installation', () => {
+  const marker = '<!-- git-autopen-data:2 -->'
+  const text = '<img src=x> stays text.'
+  const body = [
+    marker,
+    "## What's New",
+    text,
+    '## Release details',
+    '## What’s new',
+    'Other',
+  ].join('\r\n')
+  assert.deepEqual(releaseInfo(body), { compatible: true, notes: text })
+  for (const extra of [
+    marker,
+    '<!-- git-autopen-data:3 -->',
+    'git-autopen-data:invalid',
+  ])
+    assert.equal(releaseInfo(body + '\n' + extra).compatible, false)
+  assert.equal(releaseInfo('inline ' + marker).compatible, false)
+  assert.match(releaseInfo(null).notes, /No summary/)
+  const long = releaseInfo('x'.repeat(17000))
+  assert.match(long.notes, /All releases/)
+  assert.ok(long.notes.length < 16100)
+  assert.throws(() => whatsNew('9.9.9'), /What’s New/)
 })
 
 test('publishing rejects missing, extra, mismatched and empty assets', async (t) => {

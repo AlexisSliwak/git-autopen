@@ -13,7 +13,8 @@ const { readJSON, writeJSON } = require('./storage.cjs')
 
 const defaults = {
   channel: 'stable',
-  autoCheck: true,
+  autoCheck: false,
+  autoDownload: false,
   notify: true,
   restore: true,
   match: 'author',
@@ -36,7 +37,10 @@ const projectOptions = {
   density: ['comfortable', 'compact'],
   dates: ['local', 'utc'],
 }
-const format = 'git-autopen-preferences-v1'
+const legacy = 'git-autopen-preferences-v1'
+const format = 'git-autopen-preferences-v2'
+const incompatible =
+  'These preferences need a newer version of Git Autopen. Open the version that saved them before changing settings or installing an update.'
 const invalid =
   'Invalid preferences. Choose a Git Autopen preferences export or restore defaults.'
 
@@ -100,7 +104,7 @@ function checkOptions(data, project = false) {
 
 function decodePreferences(value) {
   if (
-    value?.format !== format ||
+    ![format, legacy].includes(value?.format) ||
     !record(value.projects) ||
     Object.keys(value).some(
       (key) => !['format', 'global', 'projects'].includes(key),
@@ -108,6 +112,16 @@ function decodePreferences(value) {
   )
     throw new Error(invalid)
   const global = checkOptions(value.global)
+  if (value.format === legacy) {
+    // Some v1 builds enabled checks by default. Only a refusal is unambiguous.
+    if (
+      typeof global.autoCheck !== 'boolean' ||
+      Object.hasOwn(global, 'autoDownload')
+    )
+      throw new Error(invalid)
+    global.autoCheck = false
+    global.autoDownload = false
+  }
   if (Object.keys(global).length !== Object.keys(defaults).length)
     throw new Error(invalid)
   const projects = {}
@@ -173,26 +187,62 @@ async function lockPreferences(file) {
 }
 
 class Preferences {
-  constructor(file) {
+  static inDirectory(directory) {
+    // Older builds reset files they cannot decode. Leave their v1 file intact.
+    return new Preferences(
+      path.join(directory, 'preferences-v2.json'),
+      path.join(directory, 'preferences.json'),
+    )
+  }
+  constructor(file, legacyFile) {
     this.file = file
+    this.legacyFile = legacyFile
     this.data = initial()
     this.warning = ''
+    this.needsConsent = false
+  }
+
+  async initialize() {
+    await this.load()
+    // A pending consent prompt writes the first v2 copy with the user's choice.
+    if (this.migrating && !this.needsConsent && !this.warning) {
+      try {
+        await this.replace(this.data)
+      } catch (error) {
+        this.warning ||= error.message
+      }
+    }
   }
 
   async load() {
+    this.migrating = false
     try {
-      this.data = decodePreferences(await readJSON(this.file))
+      const saved = await readJSON(this.file).catch(async (error) => {
+        if (error.code !== 'ENOENT' || !this.legacyFile) throw error
+        const previous = await readJSON(this.legacyFile)
+        this.migrating = true
+        return previous
+      })
+      if (
+        typeof saved?.format === 'string' &&
+        saved.format.startsWith('git-autopen-preferences-') &&
+        ![legacy, format].includes(saved.format)
+      )
+        throw new Error(incompatible)
+      this.data = decodePreferences(saved)
+      this.needsConsent = saved.format === legacy && saved.global.autoCheck
       this.warning = ''
     } catch (error) {
       this.data = initial()
-      if (error.code !== 'ENOENT') {
-        this.data.global.autoCheck = false
+      this.needsConsent = error.code === 'ENOENT'
+      this.warning = ''
+      if (!this.needsConsent) {
         this.data.global.restore = false
+        this.warning =
+          error.message === incompatible
+            ? incompatible
+            : 'Preferences could not be read. Automatic checks and workspace restoration are off. Import a backup or restore defaults in Settings.'
       }
-      this.warning =
-        error.code === 'ENOENT'
-          ? ''
-          : 'Preferences could not be read. Automatic checks and workspace restoration are off. Import a backup or restore defaults in Settings.'
     }
   }
 
@@ -232,9 +282,11 @@ class Preferences {
   }
 
   async replace(input) {
+    if (this.warning === incompatible) throw new Error(incompatible)
     const next = decodePreferences(input)
     const before = this.data
     const warning = this.warning
+    const unanswered = this.needsConsent
     const unlock = await lockPreferences(this.file).catch((error) => {
       if (['ENOENT', 'ENOTEMPTY'].includes(error.code)) throw new Error(busy)
       if (error.code) throw new Error(saveError)
@@ -242,7 +294,11 @@ class Preferences {
     })
     try {
       await this.load()
-      if (this.warning !== warning || !isDeepStrictEqual(this.data, before)) {
+      if (
+        this.needsConsent !== unanswered ||
+        this.warning !== warning ||
+        !isDeepStrictEqual(this.data, before)
+      ) {
         throw new Error(
           'Preferences changed in another window. Review the latest settings and try again.',
         )
@@ -251,6 +307,8 @@ class Preferences {
         throw new Error(saveError)
       })
       this.data = next
+      this.needsConsent = false
+      this.migrating = false
       this.warning = ''
     } finally {
       await unlock().catch(() => {

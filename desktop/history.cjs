@@ -70,19 +70,12 @@ function commit(fields) {
     message,
   }
 }
-async function graph(workspace, options) {
-  const { scope, order, filter, query, offset, snapshot } = options || {}
-  if (
-    !Number.isSafeInteger(offset) ||
-    offset < 0 ||
-    offset > 0x7fffffff ||
-    (offset && !snapshot)
-  )
-    throw new Error(invalid)
-  const args = [
-    ['head', 'all'].includes(scope) ? scope : id(scope),
-    choice(order, ['topo', 'date', 'first']),
-    choice(filter, [
+function graphQuery(options) {
+  const { scope, order, filter, query } = options || {}
+  return {
+    scope: ['head', 'all'].includes(scope) ? scope : id(scope),
+    order: choice(order, ['topo', 'date', 'first']),
+    filter: choice(filter, [
       '',
       'grep',
       'author',
@@ -91,7 +84,24 @@ async function graph(workspace, options) {
       'follow',
       'code',
     ]),
-    requireText(query),
+    query: requireText(query),
+  }
+}
+async function graph(workspace, options) {
+  const { scope, order, filter, query } = graphQuery(options)
+  const { offset, snapshot } = options
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset > 0x7fffffff ||
+    (offset && !snapshot)
+  )
+    throw new Error(invalid)
+  const args = [
+    scope,
+    order,
+    filter,
+    query,
     String(offset),
     snapshot === '' ? '' : id(snapshot),
   ]
@@ -403,6 +413,7 @@ async function discover(workspace, mode, path) {
 }
 module.exports = {
   graph,
+  graphQuery,
   detail,
   verify,
   diff,

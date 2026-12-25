@@ -22,6 +22,8 @@ const model = {
   pending: null,
   reversal: null,
   draft: null,
+  draftKey: null,
+  recoveryDraft: null,
   keys: null,
   busy: '',
   error: '',
@@ -30,6 +32,7 @@ const model = {
   update: null,
   section: 'general',
   collapsed: false,
+  inspectorWidth: null,
   recording: null,
   diagnostics: '',
   logWarning: '',
@@ -69,13 +72,22 @@ function currentLayout() {
     page: model.page,
     section: model.section,
     collapsed: model.collapsed,
+    inspectorWidth: model.inspectorWidth,
   }
 }
 function readSettings(state) {
   if (!state) return
+  if (model.draftKey !== state.draftKey) {
+    clearTimeout(draftTimer)
+    draftTimer = null
+    document.querySelector('#draftProblem').hidden = true
+  }
   const { preferences, update, sessionWarning, logWarning, diagnostics } = state
   Object.assign(model, {
+    draftKey: state.draftKey,
+    recoveryDraft: state.recoveryDraft,
     preferences,
+    runningNotes: state.runningNotes,
     update,
     sessionWarning,
     logWarning,
@@ -94,9 +106,24 @@ function updateNotice() {
     !(model.page === 'settings' && model.section === 'updates')
   document.querySelector('#updateDot').hidden = !show
   notice.hidden = !show
-  notice.innerHTML = show
-    ? `${icon('download')}<span>${labelChannel(update.channel)} v${escape(update.available.version)} is available.</span><button class="link" data-section="updates">View update</button><button class="icon-button" aria-label="Dismiss update" data-action="dismissUpdate">${icon('x')}</button>`
-    : ''
+  if (!show) {
+    notice.replaceChildren()
+    return
+  }
+  if (!notice.childElementCount)
+    notice.innerHTML = `${icon('download')}<span></span><button class="link" data-section="updates">View update</button><button class="icon-button" aria-label="Dismiss update" data-action="dismissUpdate">${icon('x')}</button>`
+  const label = notice.querySelector('span')
+  const status = {
+    ready: ' is ready to install.',
+    downloading: ' is downloading.',
+    blocked: ' cannot be installed safely yet.',
+  }
+  const message =
+    labelChannel(update.channel) +
+    ' v' +
+    update.available.version +
+    (status[update.phase] || ' is available.')
+  if (label.textContent !== message) label.textContent = message
 }
 function editSettings(method, ...args) {
   return run('Saving preferences…', async () => {
@@ -140,6 +167,15 @@ function toast(message) {
     el.hidden = true
   }, 3500)
 }
+async function refreshAfterWrite(outcome, refresh) {
+  toast(outcome)
+  try {
+    await refresh()
+  } catch (error) {
+    // The write has already succeeded, even if the user stops the next read.
+    throw new Error(outcome + ' Could not refresh the view. ' + error.message)
+  }
+}
 function adopt(state) {
   const changed =
     JSON.stringify(model.repo?.profile) !== JSON.stringify(state.repo?.profile)
@@ -160,8 +196,82 @@ function markDraftEdited() {
   model.proof = ''
   if (!model.draft.dirty) {
     model.draft.dirty = true
+    const discard = document.querySelector('#discardProfile')
+    if (discard) discard.hidden = false
     historyWorkspace.changedDraft()
+  } else scheduleDraft()
+}
+let draftTimer
+function draftSnapshot() {
+  let profile = null
+  if (model.draft?.dirty) {
+    const { name, email, fingerprint, match } = model.draft
+    profile = { name, email, fingerprint, match, ssh: signerIsSSH() }
   }
+  const history = historyWorkspace.snapshot()
+  return profile || history ? { profile, history } : null
+}
+function scheduleDraft(immediate = false) {
+  if (!model.draftKey || model.recoveryDraft) return
+  // Continuous typing must still reach disk. Clear finished work promptly.
+  if (immediate) clearTimeout(draftTimer)
+  else if (draftTimer) return
+  draftTimer = setTimeout(saveDraft, immediate ? 0 : 250)
+}
+async function saveDraft() {
+  clearTimeout(draftTimer)
+  draftTimer = null
+  const key = model.draftKey
+  if (!key || model.recoveryDraft) return
+  const warning = document.querySelector('#draftProblem')
+  try {
+    await api.saveDraft(key, draftSnapshot())
+    if (key === model.draftKey) warning.hidden = true
+  } catch (error) {
+    if (key !== model.draftKey) return
+    warning.querySelector('span').textContent = error.message
+    warning.hidden = false
+  }
+}
+function restoreWork(importing) {
+  return run('Checking unfinished work…', async () => {
+    if (model.pending)
+      throw new Error(
+        'Inspect the interrupted rewrite before recovering a draft.',
+      )
+    const draft = importing ? await api.importDraft() : await api.readDraft()
+    if (!draft) return
+    if (draft.history) {
+      try {
+        await historyWorkspace.restoreDraft(draft.history)
+      } catch (error) {
+        if (
+          !(error instanceof HistoryDraftMismatch) ||
+          !draft.profile ||
+          !(await api.recoverProfileOnly())
+        )
+          throw error
+        draft.history = null
+      }
+    }
+    if (!importing) await api.acceptDraft()
+    model.recoveryDraft = null
+    resetPlan()
+    if (draft.profile) {
+      const { ssh, ...fields } = draft.profile
+      model.draft = {
+        ...fields,
+        mode: ssh ? 'ssh-select' : 'select',
+        picked: '',
+        dirty: true,
+      }
+      model.keys = null
+      model.proof = ''
+    }
+    historyWorkspace.changedDraft()
+    await page(draft.history ? 'history' : 'profile')
+    toast('Draft restored. Review your changes before saving or applying.')
+  })
 }
 function resetDraft() {
   const p = model.repo?.profile
@@ -324,6 +434,11 @@ function profileView() {
     )
   if (!model.draft) resetDraft()
   const d = model.draft
+  if (model.recoveryDraft)
+    return (
+      heading +
+      '<p class="hint">Recover or discard the earlier draft before editing this profile.</p>'
+    )
   const options = (values, selected) =>
     values
       .map(
@@ -358,7 +473,7 @@ function profileView() {
     <p class="hint" id="identityMatches">${identityMatches()}</p>
     </div></section>
     <section>${panelHead('Signing key', 'key-round')}${signingFields()}</section></div>
-    <div class="form-foot signing-actions">${button('testSign', 'Test signing', 'shield-check')}<button class="button primary" type="submit">${icon('check')}Save signing profile</button></div></form>
+    <div class="form-foot signing-actions"><button type="button" id="discardProfile" class="button quiet" data-action="reloadDraft" ${d.dirty && !d.conflict ? '' : 'hidden'}>Discard edits</button>${button('testSign', 'Test signing', 'shield-check')}<button class="button primary" type="submit">${icon('check')}Save signing profile</button></div></form>
     <div class="transfer-row">${button('importProfile', 'Import profile…', 'folder-open', 'mini')}${model.repo.profile ? button('exportProfile', 'Export saved profile', 'download', 'mini') : ''}
     <p>Exports include the identity, fingerprint and match rule. GPG profiles include a program hint. Private keys stay with your signing tool.</p></div>`
   )
@@ -478,27 +593,61 @@ function guideView() {
     ) +
     block(
       'Resume a workspace',
-      'Select the repository name in the top bar to open another folder or return to a recent one. Settings → General controls whether to reopen the last trusted worktree and view. Reopening checks the folder and Git directories. Each channel remembers its own window, sidebar and up to eight recent folders. Clearing the list prevents automatic reopening. Always run a fresh preview before signing.',
+      'Select the repository name in the top bar to open another folder or return to a recent one. Settings → General controls whether to reopen the last trusted worktree and view. Reopening checks the folder and Git directories. Each channel remembers its own window, sidebar, inspector width and up to eight recent folders. Clearing the list prevents automatic reopening.',
+    ) +
+    block(
+      'Recover unfinished edits',
+      'Cancel a slow read or preview to keep editing. Let writes finish. Canceling the refresh after a write leaves the completed change in place. After a crash, reopen this worktree in the same channel and choose Recover draft. Inspect any interrupted rewrite first. Recovery checks the branch, tip and commits. If the branch moved, export your draft to keep the text. For a combined draft, save a complete copy to recover just the profile. If a discarded copy cannot be removed during close, it may appear again. Always review a fresh preview. Discarding a draft leaves your saved profile and Git history intact.',
     ) +
     block(
       'Customize the app',
-      'The workspace follows your system’s light or dark appearance. Set spacing, the time zone for commits and backups, and defaults for new profiles globally or for this worktree. Choose Use global to remove an override. Edit keyboard shortcuts in Settings → Shortcuts. Both channels share preferences. If another window changed them, reopen Settings before retrying. Export or import them in General. Restore defaults keeps recent folders, signing profiles, Git history and recovery records.',
+      'The workspace follows your system’s light or dark appearance. Set spacing, the time zone for commits and backups, and defaults for new profiles globally or for this worktree. Choose Use global to remove an override. Edit keyboard shortcuts in Settings → Shortcuts. Both channels share the new preferences format. Settings are copied once from older builds. Version 0.4.0 keeps its own settings and update permissions. If another window changed them, reopen Settings before retrying. Export or import them in General. Restore defaults keeps recent folders, signing profiles, Git history and recovery records.',
     ) +
     block(
       'Get updates',
-      'New installations check GitHub for Stable releases at startup and every six hours while open. Choose View update in the banner or open Settings → Updates. You can switch to Nightly, turn off automatic checks or notices separately, or check manually. Saved choices carry over. Choose Download and verify, then Open installer. Confirm the prompt and follow the installer steps. Show in folder lets you open the verified file yourself. Start the installed app to finish updating or switching channels.',
+      'Choose manual checks or allow GitHub checks at startup and every six hours. Stable is the default. Select View update or open Settings → Updates for What’s New, channel selection and manual checks. Notifications and background downloads have separate switches. Turn off automatic checks or downloads to stop an automatic transfer. Keep your build if compatibility is uncertain.',
+    ) +
+    block(
+      'Install or remove a build',
+      'Choose Download and verify or use a verified background download. Later keeps the file in Downloads. Check again after reopening to reuse it. Older installers stay in Downloads until you remove them. Finish your edits and inspect pending rewrites before choosing Open installer. Follow the system prompts and open the installed app to finish switching. Show in folder locates the verified file without interrupting edits. Removing the app keeps local data by default. On Windows you can separately confirm deletion of this channel’s records and drafts. Repositories, keys and shared preferences stay in place.',
     ) +
     block(
       'Get help',
       'Use Settings → Support to report a bug or suggest an improvement on GitHub. The local diagnostic log contains only times, actions and outcomes for the last 80 events. Review the log before sharing. Nothing is attached automatically.',
     ) +
     '</div>' +
+    (model.repo
+      ? `<section class="panel pad section"><h3>Unfinished work</h3>
+      <p class="hint">Transfer a draft of history edits or an unsaved profile. Keep the JSON private. Importing requires a fresh review and a local signing key selection.</p>
+      <div class="actions">${
+        model.draft?.dirty || historyWorkspace.hasEditor()
+          ? button('exportDraft', 'Export draft', 'download', 'mini')
+          : model.recoveryDraft
+            ? ''
+            : button('importDraft', 'Import draft…', 'folder-open', 'mini')
+      }</div></section>`
+      : '') +
     (model.recent.length
       ? '<div class="panel pad section"><h3>Recent repositories</h3><p class="hint">Clear the list of folder paths saved by this app.</p>' +
         button('clearRecent', 'Clear recent list', 'history') +
         '</div>'
       : '')
   )
+}
+function draftNotice() {
+  const offer = model.recoveryDraft
+  if (!offer) return ''
+  const kind = [
+    offer.profile && 'signing profile',
+    offer.history && 'history edits',
+  ]
+    .filter(Boolean)
+    .join(' and ')
+  return `<section class="notice draft-notice">${icon('history')}
+    <span>${offer.unreadable ? 'The local recovery copy is unreadable. Check file access or use the app version that saved it.' : 'Unfinished ' + kind + ' found for this repository. Saved work is unchanged.'}</span>
+    <div class="actions">
+    ${offer.unreadable ? '' : button('restoreWork', 'Recover draft', null, 'primary mini') + button('exportDraft', 'Export', null, 'mini')}
+    ${button('discardRecovery', 'Discard…', null, 'mini quiet')}</div></section>`
 }
 function recoveryNotice() {
   const r = model.pending
@@ -529,7 +678,7 @@ function render() {
   progress.querySelector('span').textContent = model.busy
   const issue =
     model.error || model.sessionWarning || model.preferences?.warning
-  content.innerHTML = `${welcome ? '' : workspaceHeader()}<div class="page">${issue ? '<div class="notice" role="alert" tabindex="-1">' + icon('alert-circle') + '<span>' + escape(issue) + '</span></div>' : ''}${recoveryNotice()}${views[model.page]()}</div>`
+  content.innerHTML = `${welcome ? '' : workspaceHeader()}<div class="page">${issue ? '<div class="notice" role="alert" tabindex="-1">' + icon('alert-circle') + '<span>' + escape(issue) + '</span></div>' : ''}${recoveryNotice()}${draftNotice()}${views[model.page]()}</div>`
   if (model.page === 'history') historyWorkspace.mount()
   document.querySelectorAll('button, input, select,textarea').forEach((el) => {
     el.disabled = !!model.busy || el.hasAttribute('data-block')
@@ -549,6 +698,7 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
   model.recording = null
   model.signing = signing
   model.busy = label
+  readStarted = null
   model.error = ''
   render()
   try {
@@ -607,6 +757,7 @@ async function page(name) {
   if (
     name === 'profile' &&
     model.repo &&
+    !model.recoveryDraft &&
     !model.keys &&
     !model.draft?.importedProgram
   ) {
@@ -653,7 +804,17 @@ const actions = {
   check: () => updateCommand('check'),
   download: () => updateCommand('download'),
   cancelUpdate: () => updateCommand('cancelUpdate'),
-  install: () => run('Verifying the installer…', () => api.install(false)),
+  runningNotes: () => showNotes(false),
+  offeredNotes: () => showNotes(true),
+  closeNotes: () => document.querySelector('#releaseNotes').close(),
+  later: () => updateCommand('later'),
+  install: () =>
+    run('Verifying the installer…', async () => {
+      if (await api.install(false))
+        toast(
+          'Installer opened. Follow the system prompts, then open the installed app.',
+        )
+    }),
   reveal: () => run('Verifying the download…', () => api.install(true)),
   dismissUpdate: () => {
     model.dismissed = model.update.available.version
@@ -672,6 +833,22 @@ const actions = {
   reset: () => editSettings('reset'),
   exportPreferences: () => saveFile('exportPreferences', 'Preferences'),
   importPreferences: () => editSettings('importPreferences'),
+  retryDraft: () => saveDraft(),
+  restoreWork: () => restoreWork(false),
+  importDraft: () => restoreWork(true),
+  exportDraft: () =>
+    run('Exporting draft…', async () => {
+      const draft = draftSnapshot()
+      if (!model.recoveryDraft && !draft)
+        throw new Error('Make a change before exporting a draft.')
+      if (await api.exportDraft(draft)) toast('Draft exported.')
+    }),
+  discardRecovery: () =>
+    run('Checking recovery copy…', async () => {
+      if (!(await api.discardRecovery())) return
+      model.recoveryDraft = null
+      if (model.page === 'profile') await page('profile')
+    }),
   exportProfile: () => saveFile('exportProfile', 'Signing profile'),
   importProfile: () =>
     run('Reading signing profile…', async () => {
@@ -714,8 +891,10 @@ const actions = {
         adopt(state)
         historyWorkspace.reset()
         resetPlan()
-        await page('backups')
-        toast('History restored. The previous tip is backed up.')
+        await refreshAfterWrite(
+          'History restored. The previous tip is backed up.',
+          () => page('backups'),
+        )
       } catch (error) {
         resetPlan()
         adopt(await api.state())
@@ -938,8 +1117,9 @@ document.addEventListener('submit', (event) => {
       if (!saved) return
       adopt(saved)
       resetDraft()
-      await page(historyWorkspace.hasEditor() ? 'history' : 'workspace')
-      toast('Signing profile saved.')
+      await refreshAfterWrite('Signing profile saved.', () =>
+        page(historyWorkspace.hasEditor() ? 'history' : 'workspace'),
+      )
     })
   if (event.target.id === 'recoveryForm') {
     const name = document.querySelector('#branchName').value
@@ -951,12 +1131,57 @@ document.addEventListener('submit', (event) => {
   }
 })
 const mac = /Mac/.test(navigator.platform)
+const cancelRead = document.querySelector('#cancelRead')
+let readTimer,
+  readStarted = null
+api.onReading((id) => {
+  clearTimeout(readTimer)
+  cancelRead.hidden = true
+  cancelRead.onclick = null
+  if (!id) {
+    document.querySelector('.busy-line').append(cancelRead)
+    return
+  }
+  // A modal finder makes the normal progress bar inert. The same control
+  // must be reachable there, even for reads outside the main busy state.
+  if (historyFinder.isOpen())
+    document.querySelector('#finderClose').before(cancelRead)
+  cancelRead.disabled = false
+  cancelRead.onclick = () => {
+    cancelRead.disabled = true
+    api.cancelRead(id)
+  }
+  // Keep the delay once per operation, including a sequence of short pages.
+  if (!model.busy || readStarted === null) readStarted = performance.now()
+  const remaining = 200 - (performance.now() - readStarted)
+  if (remaining <= 0) cancelRead.hidden = false
+  else
+    readTimer = setTimeout(() => {
+      if (!cancelRead.disabled) cancelRead.hidden = false
+    }, remaining)
+})
 api.onUpdate((update) => {
+  const previous = model.update
   model.update = update
+  if (model.preferences)
+    Object.assign(model.preferences.global, update.permissions, {
+      channel: update.channel,
+    })
   if (model.busy) return
   updateNotice()
   const status = document.querySelector('#updateStatus')
   if (status) {
+    if (previous?.channel !== update.channel) {
+      for (const control of document.querySelectorAll('[data-channel]'))
+        control.ariaPressed = String(control.dataset.channel === update.channel)
+      document.querySelector('.switch-pending').hidden =
+        update.running === update.channel
+    }
+    for (const [key, value] of Object.entries(update.permissions)) {
+      if (previous?.permissions[key] !== value)
+        document.querySelector('[data-switch="' + key + '"]').ariaChecked =
+          String(value)
+    }
     const focused =
       status.contains(document.activeElement) &&
       document.activeElement.dataset.action
@@ -989,7 +1214,12 @@ document.addEventListener('focusout', (event) => {
   )
 })
 document.addEventListener('keydown', (event) => {
-  if (historyFinder.isOpen() || repositories.open) return
+  if (
+    historyFinder.isOpen() ||
+    repositories.open ||
+    document.querySelector('#releaseNotes').open
+  )
+    return
   if (
     !model.busy &&
     model.page === 'history' &&
@@ -1047,7 +1277,7 @@ run('Loading workspace…', async () => {
   model.version = state.version
   Object.assign(model, state.layout)
   if (model.page === 'history') await historyWorkspace.open()
-  if (model.page === 'profile' && model.repo) {
+  if (model.page === 'profile' && model.repo && !model.recoveryDraft) {
     if (!model.draft) resetDraft()
     await discoverKeys({ automatic: true })
   }

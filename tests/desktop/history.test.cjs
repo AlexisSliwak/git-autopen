@@ -486,6 +486,7 @@ test('a legacy shortcut file keeps a previous custom assignment of the new histo
     global: structuredClone(defaults),
     projects: {},
   }
+  delete data.global.autoDownload
   delete data.global.shortcuts.history
   assert.equal(decodePreferences(data).global.shortcuts.history, '4')
   data.global.shortcuts.settings = '4'

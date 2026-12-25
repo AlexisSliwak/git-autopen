@@ -86,12 +86,23 @@ function generalSettings() {
 }
 
 function updateStatus() {
-  const { phase, checked, available, error, percent, channel } = model.update
+  const {
+    phase,
+    checked,
+    available,
+    error,
+    percent,
+    channel,
+    previous,
+    later,
+  } = model.update
   const name = labelChannel(channel)
   const check = button('check', 'Check for updates', 'refresh-cw', 'mini')
   let message = 'Check GitHub for the newest ' + name + ' release.'
   let actions = check
-  let detail = ''
+  let detail = previous
+    ? `<p>Check again to verify the saved v${escape(previous)} installer in Downloads.</p>`
+    : ''
   if (phase === 'checking' || phase === 'downloading') {
     message =
       phase === 'checking'
@@ -112,12 +123,15 @@ function updateStatus() {
       ' v' +
       available.version +
       (phase === 'ready' ? ' is verified' : ' is available')
-    if (phase === 'ready') {
+    if (phase === 'blocked') {
+      message = name + ' v' + available.version + ' · Installation paused'
+    } else if (phase === 'ready') {
       detail = `<p>${escape(available.name)}</p>
-      <p>Finish your work, then open the installer and follow the prompts.</p>
+      <p>${later ? 'Saved for later. ' : ''}Finish your work, follow the system installer prompts, then open the installed app.</p>
       <details><summary>Verified SHA-256</summary><code>${escape(available.sha256)}</code></details>`
       actions =
         button('install', 'Open installer', 'check', 'primary mini') +
+        (later ? '' : button('later', 'Later', null, 'mini')) +
         button('reveal', 'Show in folder', 'folder-open', 'mini') +
         check
     } else {
@@ -131,25 +145,47 @@ function updateStatus() {
         ) + check
     }
   }
+  if (available && phase !== 'checking')
+    detail += button(
+      'offeredNotes',
+      'What’s New in v' + available.version,
+      null,
+      'quiet mini notes-link',
+    )
   return `<div class="setting-row release-state"><div role="status"><h3>${escape(message)}</h3>${detail}${error ? '<p class="issue" role="alert">' + escape(error) + '</p>' : ''}</div><div class="actions">${actions}</div></div>`
+}
+function showNotes(offered) {
+  const { version, running, available, channel } = model.update
+  const dialog = document.querySelector('#releaseNotes')
+  if (offered && !available) return
+  dialog.querySelector('h3').textContent =
+    'Git Autopen ' +
+    labelChannel(offered ? channel : running) +
+    ' · v' +
+    (offered ? available.version : version)
+  dialog.querySelector('p').textContent = offered
+    ? available.notes
+    : model.runningNotes
+  dialog.showModal()
 }
 function updateSettings() {
   const { running, version, channel } = model.update
-  const selected = labelChannel(channel)
+  const selected = labelChannel(running === 'stable' ? 'nightly' : 'stable')
   const channelButton = (id) =>
     `<button data-channel="${id}" aria-pressed="${channel === id}">${labelChannel(id)}</button>`
   return `<section class="panel release-panel">
     <div class="release-head"><img src="icon.png" width="48" height="48" alt=""><div><h2>Git Autopen <span class="channel-chip">${labelChannel(running)}</span></h2><p>Running v${escape(version)}</p></div>
-    ${button('releases', 'All releases', 'chevron-right', 'quiet mini')}</div>
+    <div class="release-links">${button('runningNotes', 'What’s New', 'book-open', 'mini')}${button('releases', 'All releases', 'chevron-right', 'quiet mini')}</div></div>
     <div class="setting-row"><div><h3>Release channel</h3><p>Stable is recommended. Nightly offers early builds for testing.</p></div><div class="channel-picker" role="group" aria-label="Release channel">${channelButton('stable')}${channelButton('nightly')}</div></div>
-    ${running === channel ? '' : `<div class="switch-pending">${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}. Install and open ${selected} to finish switching.</span></div>`}
+    <div class="switch-pending" ${running === channel ? 'hidden' : ''}>${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}.</span></div>
     <div id="updateStatus">${updateStatus()}</div>
   </section>
   <section class="panel section">${panelHead('Update preferences', 'refresh-cw')}
-    ${switchRow('autoCheck', 'Check automatically', 'Contact GitHub at startup and every six hours while open. Downloads always wait for you.')}
+    ${switchRow('autoCheck', 'Check automatically', 'Contact GitHub at startup and every six hours while open.')}
+    ${switchRow('autoDownload', 'Download automatically', 'Requires automatic checks. You decide when to install. Older installers stay in Downloads until you remove them.')}
     ${switchRow('notify', 'Update notifications', 'Show a banner and a dot next to Settings when an automatic check finds an update.')}
   </section>
-  <p class="settings-note">${icon('lock-keyhole')}Only release metadata and the package you choose are requested. Your repository and key data stay on this device.</p>`
+  <p class="settings-note">${icon('lock-keyhole')}GitHub receives requests only for release information and installers. Repository and key data stay on this device.</p>`
 }
 function shortcutSettings() {
   const items = Object.entries(commandNames).map(([action, name]) => {

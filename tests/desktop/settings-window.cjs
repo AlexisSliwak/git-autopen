@@ -31,8 +31,15 @@ function install(data, shell) {
   const payload = Buffer.from('Not an executable. Test bytes only.')
   const digest = 'sha256:' + createHash('sha256').update(payload).digest('hex')
   const repo = 'https://github.com/AlexisSliwak/git-autopen'
+  const stage = process.env.AUTOPEN_TEST_SESSION
+  let compatible = stage !== 'switch-stable'
   const metadata = (v) => ({
     tag_name: 'v' + v,
+    body:
+      (compatible
+        ? '<!-- git-autopen-data:2 -->'
+        : '<!-- git-autopen-data:3 -->') +
+      '\n## What’s new\nReview edits <img src=x> safely.',
     draft: false,
     prerelease: v === nightly,
     assets: expectedAssets(v).map((name) => ({
@@ -43,15 +50,33 @@ function install(data, shell) {
       browser_download_url: repo + '/releases/download/v' + v + '/' + name,
     })),
   })
-  let latest = version
-  let corrupt = true
+  let latest = ['allowed', 'postponed'].includes(stage)
+    ? nightly.split('-')[0]
+    : version
+  let corrupt = !stage.startsWith('switch-')
+  let beforeStableReply
   global.fetch = async (url, { signal }) => {
     requests.push(url)
-    if (url.endsWith('/latest')) return Response.json(metadata(latest))
+    if (url.endsWith('/latest')) {
+      await beforeStableReply?.()
+      return Response.json(metadata(latest))
+    }
     if (url.includes('/releases?'))
       return Response.json([metadata(version), metadata(nightly)])
-    if (url.startsWith(repo + '/releases/download/v' + nightly + '/')) {
-      if (process.env.AUTOPEN_TEST_SESSION === 'cleared') {
+    if (
+      stage !== 'withdraw' &&
+      url.startsWith(repo + '/releases/download/v' + latest + '/')
+    )
+      return new Response(payload)
+    if (
+      url.startsWith(
+        repo +
+          '/releases/download/v' +
+          (stage === 'withdraw' ? latest : nightly) +
+          '/',
+      )
+    ) {
+      if (['cleared', 'withdraw'].includes(stage)) {
         return new Response(
           new ReadableStream({
             start(controller) {
@@ -78,6 +103,8 @@ function install(data, shell) {
   }
   shell.openPath = async (file) => {
     opened.push(file)
+    if (stage === 'switch-stable' && opened.length === 1)
+      return 'OS handoff failed'
     return ''
   }
   shell.showItemInFolder = (file) => {
@@ -93,6 +120,7 @@ function install(data, shell) {
     waitFor,
     capture,
     stage,
+    permissionPrompts,
     dialogs,
   }) {
     global.setInterval = setInterval
@@ -130,6 +158,245 @@ function install(data, shell) {
       const dir = process.env.AUTOPEN_TEST_SETTINGS_SCREENSHOTS
       if (dir) await capture(win, path.join(dir, name + '.png'))
     }
+    assert.equal(
+      permissionPrompts,
+      [
+        'configure',
+        'allow',
+        'decline',
+        'draft-crash',
+        'switch-stable',
+        'withdraw',
+      ].includes(stage)
+        ? 1
+        : 0,
+    )
+    if (stage.startsWith('switch-')) {
+      const onNightly = stage === 'switch-nightly'
+      const running = onNightly ? nightly : version
+      const target = onNightly ? version : nightly
+      if (stage === 'switch-stable') {
+        await text('Open a Git repository')
+        await click('.hero ' + button('pick'))
+        await text('Keep working during downloads')
+        await click('[data-page=settings]')
+        await text('Project overrides')
+        await choose('density', 'compact')
+        await expect('document.body.classList.contains("compact")')
+        await click(tab('updates'))
+      }
+      await text('Running v' + running)
+      assert.ok(await js('document.querySelector(".switch-pending").hidden'))
+      assert.ok(await js('document.body.classList.contains("compact")'))
+      assert.deepEqual(requests, [])
+      if (stage === 'switch-back') {
+        await click('[data-page=history]')
+        await text('Keep working during downloads')
+        return
+      }
+      await click('[data-channel=' + (onNightly ? 'stable' : 'nightly') + ']')
+      await text('You’re still running ' + (onNightly ? 'Nightly' : 'Stable'))
+      if (!compatible) {
+        await click(button('check'))
+        await text('Installation paused')
+        await text('compatible settings')
+        assert.doesNotMatch(
+          await js('document.querySelector(".switch-pending").innerText'),
+          /Install and open/,
+        )
+        assert.ok(
+          await js(
+            '!document.querySelector("[data-action=download],[data-action=install]")',
+          ),
+        )
+        assert.equal(requests.length, 1)
+        await screenshot('incompatible')
+        compatible = true
+      }
+      await click(button('check'))
+      await text('v' + target + ' is available')
+      await click(button('download'))
+      await text('v' + target + ' is verified')
+      await click(button('install'))
+      await waitFor(() => dialogs.at(-1)?.title === 'Open verified download')
+      assert.equal(opened.length, 0)
+      await click(button('install'))
+      if (!onNightly) {
+        await text('system could not open the installer')
+        await text('Running v' + running)
+        await click(button('install'))
+      }
+      await expect(
+        'document.querySelector("#toast").innerText.includes("Installer opened")',
+      )
+      assert.ok(
+        opened.every((file) => file === opened[0] && file.includes(target)),
+      )
+      assert.equal(
+        requests.filter((url) => url.includes('/download/')).length,
+        1,
+      )
+      return
+    }
+    if (stage === 'withdraw') {
+      await text('Open a Git repository')
+      await click('.welcome-tools ' + button('settings'))
+      await text('Manage preferences')
+      await click(tab('updates'))
+      await text('Running v' + version)
+      await click('[data-switch=autoDownload]')
+      await expect(
+        'document.querySelector("[data-switch=autoDownload]").ariaChecked==="true"',
+      )
+      latest = nightly.split('-')[0]
+      const { Preferences } = require('../../desktop/preferences.cjs')
+      const second = Preferences.inDirectory(data)
+      await second.load()
+      // Withdrawal can finish while metadata is in flight, before a file
+      // watcher has a chance to report the change to this window.
+      beforeStableReply = () => second.change('global', 'autoDownload', false)
+      await periodicCheck()
+      beforeStableReply = undefined
+      await text('is available')
+      assert.equal(
+        requests.filter((url) => url.includes('/download/')).length,
+        0,
+      )
+      await expect(
+        'document.querySelector("[data-switch=autoDownload]").ariaChecked==="false"',
+      )
+      await second.change('global', 'autoDownload', true)
+      await expect(
+        'document.querySelector("[data-switch=autoDownload]").ariaChecked==="true"',
+      )
+      const transfer = periodicCheck()
+      await expect('document.querySelector("progress")?.value > 0')
+      await second.change('global', 'autoDownload', false)
+      await text('is available')
+      await transfer
+      await expect(
+        'document.querySelector("[data-switch=autoDownload]").ariaChecked==="false"',
+      )
+      await second.change('global', 'autoCheck', false)
+      await expect(
+        'document.querySelector("[data-switch=autoCheck]").ariaChecked==="false"',
+      )
+      await second.change('global', 'channel', 'nightly')
+      await text('Nightly selected')
+      await periodicCheck()
+      assert.equal(requests.length, 4)
+      assert.equal(
+        requests.filter((url) => url.includes('/download/')).length,
+        1,
+      )
+      assert.ok(
+        !(await fs.readdir(data)).some((name) =>
+          name.startsWith('Git Autopen '),
+        ),
+      )
+      return
+    }
+    if (stage.startsWith('draft-'))
+      return require('./drafts-window.cjs').exercise({
+        stage,
+        win,
+        data,
+        js,
+        waitFor,
+        text,
+        fill,
+        click,
+        button,
+        expect,
+        screenshot,
+      })
+    if (stage === 'decline' || stage === 'declined') {
+      await text('Open a Git repository')
+      await periodicCheck()
+      assert.deepEqual(requests, [])
+      if (stage === 'declined') {
+        await click('.welcome-tools ' + button('settings'))
+        await text('Manage preferences')
+        await click(tab('updates'))
+        await text('Running v' + version)
+        await click(button('check'))
+        await text('up to date on Stable')
+        assert.equal(requests.length, 1)
+      }
+      return
+    }
+    if (stage === 'allow') {
+      await text('Open a Git repository')
+      assert.equal(requests.length, 1)
+      await click('.hero ' + button('pick'))
+      await text('Preview history')
+      await click('[data-page=settings]')
+      await text('Manage preferences')
+      await click(tab('updates'))
+      await text('Running v' + version)
+      await click('[data-switch=autoDownload]')
+      await expect(
+        'document.querySelector("[data-switch=autoDownload]").ariaChecked==="true"',
+      )
+      await click('[data-switch=notify]')
+      await expect(
+        'document.querySelector("[data-switch=notify]").ariaChecked==="false"',
+      )
+      await click('[data-page=profile]')
+      await text('Save signing profile')
+      await fill('#identityName', 'Keep this text')
+      await js(
+        'document.querySelector("#identityName").focus();document.activeElement.setSelectionRange(5,9)',
+      )
+      latest = nightly.split('-')[0]
+      await periodicCheck()
+      assert.equal(requests.length, 3)
+      assert.ok(requests.at(-1).includes('/download/'))
+      assert.ok(await js('document.querySelector("#updateNotice").hidden'))
+      assert.deepEqual(
+        await js(
+          '[document.activeElement.id,document.activeElement.value,document.activeElement.selectionStart,document.activeElement.selectionEnd]',
+        ),
+        ['identityName', 'Keep this text', 5, 9],
+      )
+      await click('[data-page=settings]')
+      await text('is verified')
+      await click(button('install'))
+      await text('Finish your history edits')
+      assert.deepEqual(opened, [])
+      await click(button('reveal'))
+      await expect(
+        'document.querySelector("main").getAttribute("aria-busy")==="false"',
+      )
+      assert.equal(reveals.length, 1)
+      assert.deepEqual(opened, [])
+      assert.deepEqual(await fs.readFile(reveals[0]), payload)
+      await click('[data-page=profile]')
+      await text('Save signing profile')
+      assert.equal(
+        await js('document.querySelector("#identityName").value'),
+        'Keep this text',
+      )
+      await click(button('reloadDraft'))
+      await expect(
+        'document.querySelector("#identityName").value!=="Keep this text"',
+      )
+      await click('[data-page=settings]')
+      await text('is verified')
+      return
+    }
+    if (stage === 'allowed' || stage === 'postponed') {
+      await text('is verified')
+      assert.equal(requests.length, 1)
+      assert.deepEqual(opened, [])
+      if (stage === 'allowed') await click(button('later'))
+      await text('Saved for later.')
+      assert.equal(
+        await js('document.querySelector("[data-action=install]").disabled'),
+        false,
+      )
+      return
+    }
     if (stage === 'cleared') {
       await text('Open a Git repository')
       assert.equal(
@@ -150,12 +417,19 @@ function install(data, shell) {
         'document.querySelector("[data-switch=notify]").getAttribute("aria-checked")==="true"',
       )
       await click('[data-switch=autoCheck]')
-      await text('Nightly v' + nightly + ' is available')
+      await text('Nightly v' + nightly + ' is verified')
       await click('[data-page=workspace]')
       await text('Preview history')
       await expect('!document.querySelector("#updateNotice").hidden')
       await click('#updateNotice [data-section=updates]')
       await text('Nightly selected')
+      const folder = (await fs.readdir(data)).find((name) =>
+        name.startsWith('Git Autopen '),
+      )
+      const [installer] = await fs.readdir(path.join(data, folder))
+      await fs.writeFile(path.join(data, folder, installer), 'altered')
+      await click(button('check'))
+      await text('Nightly v' + nightly + ' is available')
       await click(button('download'))
       await expect('document.querySelector("progress")?.value > 0')
       // The fixture closes this window while the transfer is in progress.
@@ -268,6 +542,25 @@ function install(data, shell) {
     await expect('!document.querySelector("#updateNotice").hidden')
     await click('#updateNotice ' + tab('updates'))
     await text('Stable v' + latest + ' is available')
+    await click(button('runningNotes'))
+    await expect('document.querySelector("#releaseNotes").open')
+    assert.ok(
+      await js(
+        'document.querySelector("#releaseNotes h3").innerText.includes("v' +
+          version +
+          '")',
+      ),
+    )
+    await screenshot('running-notes')
+    await click(button('closeNotes'))
+    await click(button('offeredNotes'))
+    await expect('document.querySelector("#releaseNotes").open')
+    assert.equal(
+      await js('document.querySelector("#releaseNotes p").textContent'),
+      'Review edits <img src=x> safely.',
+    )
+    assert.ok(await js('!document.querySelector("#releaseNotes img")'))
+    await click(button('closeNotes'))
     assert.deepEqual(requests, Array(4).fill(stableFeed))
     assert.deepEqual(opened, [])
     await click(tab('general'))
@@ -461,6 +754,6 @@ function install(data, shell) {
     await expect('document.body.classList.contains("rail-hidden")')
     assert.equal(requests.length, 7)
   }
-  return { exercise }
+  return { exercise, requests, nightly }
 }
 module.exports = { install }

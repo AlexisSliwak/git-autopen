@@ -1,6 +1,13 @@
 const { randomUUID } = require('node:crypto')
 const { constants } = require('node:fs')
-const { lstat, open, rename, unlink, mkdir } = require('node:fs/promises')
+const {
+  lstat,
+  open,
+  opendir,
+  rename,
+  unlink,
+  mkdir,
+} = require('node:fs/promises')
 const path = require('node:path')
 
 // Imports and app state are small, regular UTF-8 files. Limit reads even if a
@@ -38,9 +45,28 @@ async function readJSON(file, limit = 256 * 1024) {
   }
 }
 
-async function writeJSON(file, data) {
+// Only the channel's single-instance owner may sweep its private directory,
+// before starting any writes. Shared settings and export folders can be live.
+async function cleanInterruptedWrites(directory) {
+  if (!(await lstat(directory)).isDirectory())
+    throw new Error('Invalid data directory.')
+  let failure
+  const temporary =
+    /^\.autopen-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/
+  for await (const entry of await opendir(directory)) {
+    if (!entry.isFile() || !temporary.test(entry.name)) continue
+    try {
+      await unlink(path.join(directory, entry.name))
+    } catch (error) {
+      if (error.code !== 'ENOENT') failure ||= error
+    }
+  }
+  if (failure) throw failure
+}
+
+async function writeJSON(file, data, limit = 256 * 1024) {
   const body = JSON.stringify(data, null, 2) + '\n'
-  if (Buffer.byteLength(body) > 256 * 1024)
+  if (Buffer.byteLength(body) > limit)
     throw new Error('This file is too large.')
   const dir = path.dirname(file)
   await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -60,4 +86,4 @@ async function writeJSON(file, data) {
   }
 }
 
-module.exports = { readJSON, writeJSON }
+module.exports = { readJSON, writeJSON, cleanInterruptedWrites }

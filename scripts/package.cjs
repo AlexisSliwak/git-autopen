@@ -2,6 +2,7 @@ const { readFileSync } = require('node:fs')
 const path = require('node:path')
 const { build } = require('electron-builder')
 const { extractFile, listPackage } = require('@electron/asar')
+const manifest = require('../package.json')
 const { packageIdentity } = require('./release.cjs')
 
 const { appId, ...metadata } = packageIdentity(
@@ -66,8 +67,10 @@ async function afterPack({ appOutDir, packager }) {
     'desktop/session.cjs',
     'desktop/storage.cjs',
     'desktop/diagnostics.cjs',
+    'desktop/drafts.cjs',
     'desktop/updater.cjs',
     'desktop/releases.cjs',
+    'desktop/release-info.cjs',
     'desktop/renderer/index.html',
     'desktop/renderer/style.css',
     'desktop/renderer/icons.css',
@@ -104,7 +107,17 @@ build({
   publish: 'never',
   config: {
     appId,
-    productName: metadata.productName,
+    // FPM uses productName for the /opt directory. Chromium's setuid
+    // sandbox splits that path at spaces. Keep the human name in the
+    // desktop entry and Electron metadata (including the user data path).
+    productName:
+      process.platform === 'linux' ? metadata.name : metadata.productName,
+    linux: { desktop: { entry: { Name: metadata.productName } } },
+    // Scope RPM directory ownership to this channel. The package manager
+    // can then remove empty folders without deleting unexpected files.
+    rpm: {
+      fpm: [...manifest.build.rpm.fpm, '--directories=/opt/' + metadata.name],
+    },
     extraMetadata: metadata,
     mac,
     pkg: { mustClose: [appId] },

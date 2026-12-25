@@ -1,12 +1,15 @@
 const path = require('node:path')
+const { watch } = require('node:fs')
 const { app, dialog, shell } = require('electron')
 const { Preferences, decodePreferences } = require('./preferences.cjs')
 const { Session, layout } = require('./session.cjs')
 const { Diagnostics } = require('./diagnostics.cjs')
+const { Drafts, decodeDraft, draftFormat, draftLimit } = require('./drafts.cjs')
 const { profileExport, profileDraft } = require('./profile-transfer.cjs')
-const { readJSON, writeJSON } = require('./storage.cjs')
+const { readJSON, writeJSON, cleanInterruptedWrites } = require('./storage.cjs')
 const { Updater } = require('./updater.cjs')
 const { repo, linuxPackageType } = require('./releases.cjs')
+const { whatsNew } = require('./release-info.cjs')
 
 async function confirm(win, title, message, detail, action) {
   const { response } = await dialog.showMessageBox(win, {
@@ -22,7 +25,7 @@ async function confirm(win, title, message, detail, action) {
   return response === 1
 }
 
-async function chooseJSON(win, name) {
+async function chooseJSON(win, name, limit) {
   const { filePaths, canceled } = await dialog.showOpenDialog(win, {
     title: 'Import ' + name,
     properties: ['openFile'],
@@ -30,17 +33,18 @@ async function chooseJSON(win, name) {
   })
   if (canceled) return null
   try {
-    const data = await readJSON(filePaths[0])
+    const data = await readJSON(filePaths[0], limit)
     if (!data) throw new Error()
     return data
   } catch {
     throw new Error(
-      'Could not read this file. Choose an accessible Git Autopen JSON export under 256 KB.',
+      'Could not read this file. Choose an accessible Git Autopen JSON export under ' +
+        (limit === draftLimit ? '16 MiB.' : '256 KB.'),
     )
   }
 }
 
-async function saveJSON(win, name, value) {
+async function saveJSON(win, name, value, limit, source) {
   const { filePath, canceled } = await dialog.showSaveDialog(win, {
     title: 'Export ' + name,
     defaultPath: 'git-autopen-' + name + '.json',
@@ -48,10 +52,14 @@ async function saveJSON(win, name, value) {
     properties: ['showOverwriteConfirmation'],
   })
   if (canceled) return null
+  if (source && !path.relative(source, filePath))
+    throw new Error(
+      'Choose a separate file to keep the original recovery copy.',
+    )
   if (path.extname(filePath).toLowerCase() !== '.json')
     throw new Error('Choose a filename ending in .json and export again.')
   try {
-    await writeJSON(filePath, value)
+    await writeJSON(filePath, value, limit)
     return true
   } catch {
     throw new Error(
@@ -61,19 +69,20 @@ async function saveJSON(win, name, value) {
 }
 
 class Controls {
-  constructor(workspace, window) {
+  constructor(workspace, window, hasEdits) {
     this.workspace = workspace
     this.window = window
+    this.hasEdits = hasEdits
     const data = app.getPath('userData')
     // The selected channel must survive an install in either direction. Keep
     // session paths, logs and pending Git transactions private to each build.
     const settings = app.isPackaged
       ? path.join(app.getPath('appData'), 'Git Autopen Preferences')
       : data
-    this.preferences = new Preferences(path.join(settings, 'preferences.json'))
+    this.preferences = Preferences.inDirectory(settings)
     this.session = new Session(path.join(data, 'session.json'))
     this.log = new Diagnostics(path.join(data, 'diagnostics.json'))
-    this.transfers = new Set()
+    this.drafts = new Drafts(data)
     this.updater = new Updater({
       version: app.getVersion(),
       device: {
@@ -85,7 +94,9 @@ class Controls {
             : undefined,
       },
       downloads: app.getPath('downloads'),
+      receipt: path.join(data, 'verified-download.json'),
       fetch: (...args) => fetch(...args),
+      readPermissions: () => this.readPermissions(),
       record: (action, result) => this.log.record(action, result),
       changed: (update) => {
         const win = this.window()
@@ -95,16 +106,43 @@ class Controls {
     })
   }
   async load() {
+    try {
+      await cleanInterruptedWrites(app.getPath('userData'))
+    } catch (error) {
+      if (error.code !== 'ENOENT')
+        this.session.warning =
+          'Some temporary recovery files could not be cleared. Check access to your app data folder.'
+    }
     await Promise.all([
-      this.preferences.load(),
+      this.preferences.initialize(),
       this.session.load(),
       this.log.load(),
+      this.updater.load(),
     ])
     this.log.record('start', 'complete')
+    if (this.preferences.needsConsent) {
+      const { response } = await dialog.showMessageBox({
+        type: 'question',
+        title: 'Git Autopen updates',
+        message: 'Check automatically for Git Autopen updates?',
+        detail:
+          'Git Autopen can check GitHub for releases on your selected channel at launch and every six hours while open. Repository and key data stay on this device. Downloads need separate permission. You can check manually or change your choice in Settings → Updates.',
+        buttons: ['Manual checks only', 'Check automatically'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      })
+      try {
+        await this.preferences.change('global', 'autoCheck', response === 1)
+      } catch (error) {
+        this.session.warning = error.message
+      }
+    }
     const { restore } = this.preferences.data.global
     if (restore && this.session.repository) {
       try {
         await this.workspace.restore(this.session.repository)
+        await this.drafts.open(this.workspace.projectKey())
         this.log.record('restore', 'complete')
       } catch {
         this.session.warning =
@@ -114,6 +152,7 @@ class Controls {
       }
     } else if (!restore) this.session.layout.page = 'workspace'
     this.updater.configure(this.preferences.data.global)
+    this.watchPermissions()
     this.timer = setInterval(
       async () => {
         // The other channel may have disabled background requests.
@@ -124,10 +163,39 @@ class Controls {
     )
     this.timer.unref()
   }
-  async prepareClose(dirty, editingHistory = false) {
+  async readPermissions() {
+    const current = new Preferences(this.preferences.file)
+    await current.load()
+    return current.data.global
+  }
+  watchPermissions() {
+    // Atomic replacement changes the inode. Watch the shared directory so an
+    // opt-out in the other channel also stops an in-flight automatic transfer.
+    const file = this.preferences.file
+    try {
+      this.watcher = watch(
+        path.dirname(file),
+        { persistent: false },
+        (_, name) => {
+          if (name && name !== path.basename(file)) return
+          clearTimeout(this.reloadTimer)
+          const timer = setTimeout(async () => {
+            const permissions = await this.readPermissions()
+            if (this.watcher && this.reloadTimer === timer)
+              this.updater.configure(permissions)
+          }, 100)
+          this.reloadTimer = timer
+        },
+      )
+      this.watcher.on('error', () => this.watcher?.close())
+    } catch {
+      // Every automatic request also reloads the shared preferences.
+    }
+  }
+  async confirmClose(dirty, editingHistory) {
     const downloading = this.updater.status.phase === 'downloading'
     if (dirty || editingHistory || downloading) {
-      const accepted = await confirm(
+      return confirm(
         this.window(),
         'Close Git Autopen',
         'Close this workspace?',
@@ -141,14 +209,39 @@ class Controls {
           .join('\n\n'),
         'Close workspace',
       )
-      if (!accepted) return false
     }
-    this.updater.cancel()
-    await Promise.all([...this.transfers, this.saveSession(), this.log.writing])
     return true
+  }
+  async prepareClose() {
+    this.updater.cancel()
+    if (!this.drafts.offer) {
+      try {
+        await this.drafts.discard()
+      } catch {
+        // A new window can reuse this process on macOS. Protect the copy
+        // there too, even when the user chose to discard before closing.
+        await this.drafts.open(this.drafts.key)
+        await dialog.showMessageBox(this.window(), {
+          type: 'warning',
+          title: 'Recovery copy kept',
+          message: 'Git Autopen could not remove the recovery copy.',
+          detail:
+            'The last saved draft may be offered next time you open this repository. Check access to your app data folder before discarding it.',
+          buttons: ['Close'],
+        })
+      }
+    }
+    await Promise.all([
+      ...this.updater.transfers,
+      this.saveSession(),
+      this.log.writing,
+    ])
   }
   stop() {
     clearInterval(this.timer)
+    clearTimeout(this.reloadTimer)
+    this.watcher?.close()
+    this.watcher = null
     this.updater.cancel()
   }
   saveSession() {
@@ -159,7 +252,10 @@ class Controls {
   }
   view() {
     return {
+      draftKey: this.drafts.key,
+      recoveryDraft: this.drafts.offer,
       preferences: this.preferences.view(this.workspace.projectKey()),
+      runningNotes: whatsNew(app.getVersion()),
       update: this.updater.view(),
       layout: this.session.layout,
       sessionWarning: this.session.warning,
@@ -181,6 +277,22 @@ class Controls {
     await this.saveSession()
     return this.view()
   }
+  async checkInstall() {
+    await this.sync()
+    if (this.preferences.warning) throw new Error(this.preferences.warning)
+    if (this.workspace.pending)
+      throw new Error(
+        'Inspect the interrupted rewrite in this workspace before installing or switching builds.',
+      )
+    if (this.drafts.offer)
+      throw new Error(
+        'Recover or discard the unfinished draft before installing. Choose Later to keep the download.',
+      )
+    if (this.hasEdits())
+      throw new Error(
+        'Finish your history edits and save your signing profile before installing. Choose Later to keep the download.',
+      )
+  }
   register(handle) {
     const win = this.window
     handle('layout', async (data) => {
@@ -189,6 +301,73 @@ class Controls {
       return this.session.warning
     })
     handle('settings', () => this.sync())
+    handle('readDraft', () => this.drafts.read())
+    handle('acceptDraft', () => {
+      this.drafts.accept()
+      this.workspace.review = null
+    })
+    handle('recoverProfileOnly', async () => {
+      const local = this.drafts.offer
+      if (
+        !(await confirm(
+          win(),
+          'Recover signing profile only',
+          'The history edits no longer match this checkout.',
+          local
+            ? 'Save a private copy of the profile and history edits first. Only the profile will reopen now. Import that file when the original branch and commits are available.'
+            : 'The original file will keep all history edits. You can import it again when the branch and commits match. Review the profile before saving it.',
+          local ? 'Save copy and recover profile…' : 'Recover profile',
+        ))
+      )
+        return null
+      if (!local) return true
+      return saveJSON(
+        win(),
+        'draft',
+        { format: draftFormat, ...this.drafts.read() },
+        draftLimit,
+        this.drafts.file,
+      )
+    })
+    handle('discardRecovery', async () => {
+      if (
+        !this.drafts.offer ||
+        !(await confirm(
+          win(),
+          'Discard recovery copy',
+          'Discard the unfinished work for this repository?',
+          'This permanently removes the local draft. The saved signing profile and Git history stay unchanged.',
+          'Discard draft',
+        ))
+      )
+        return null
+      await this.drafts.discard()
+      return true
+    })
+    handle('exportDraft', (data) => {
+      this.workspace.directory()
+      const draft = this.drafts.offer ? this.drafts.read() : decodeDraft(data)
+      return saveJSON(
+        win(),
+        'draft',
+        { format: draftFormat, ...draft },
+        draftLimit,
+        this.drafts.file,
+      )
+    })
+    handle('importDraft', async () => {
+      this.workspace.directory()
+      if (this.drafts.offer || this.hasEdits())
+        throw new Error(
+          'Finish, export or discard your current draft before importing another one.',
+        )
+      const input = await chooseJSON(win(), 'draft', draftLimit)
+      if (input === null) return null
+      if (input.format !== draftFormat)
+        throw new Error('Choose a Git Autopen draft export.')
+      this.workspace.review = null
+      return decodeDraft(input)
+    })
     handle('preferences', (scope, key, value) =>
       this.edit(() =>
         this.preferences.change(scope, key, value, this.workspace.projectKey()),
@@ -200,7 +379,7 @@ class Controls {
           win(),
           'Restore defaults',
           'Restore default preferences for both channels?',
-          'This turns on automatic GitHub checks and update notices, and resets shortcuts, channel and appearance overrides. Your signing profiles, Git history, recent folders and recovery records will stay intact.',
+          'This switches to Stable and manual checks, turns off background downloads and resets shortcuts, notices and appearance overrides. Your profiles, Git history, recent folders and recovery records will stay intact.',
           'Restore defaults',
         ))
       )
@@ -225,6 +404,8 @@ class Controls {
             (settings.channel === 'stable' ? 'Stable' : 'Nightly') +
             '\nAutomatic GitHub checks: ' +
             (settings.autoCheck ? 'On' : 'Off') +
+            '\nAutomatic installer downloads: ' +
+            (settings.autoDownload ? 'On' : 'Off') +
             '\nRestore last repository: ' +
             (settings.restore ? 'On' : 'Off') +
             '\nThis also replaces shortcuts and appearance overrides. Signing profiles and recovery records stay intact.',
@@ -285,9 +466,11 @@ class Controls {
     })
     handle('download', async () => {
       await this.sync()
-      const transfer = this.updater.download()
-      this.transfers.add(transfer)
-      transfer.finally(() => this.transfers.delete(transfer))
+      this.updater.download()
+      return this.view()
+    })
+    handle('later', async () => {
+      await this.updater.later()
       return this.view()
     })
     handle('cancelUpdate', () => {
@@ -295,17 +478,21 @@ class Controls {
       return this.view()
     })
     handle('install', async (revealOnly) => {
-      await this.sync()
+      if (revealOnly === true) await this.sync()
+      else await this.checkInstall()
       return this.updater.open(
-        (asset) =>
-          confirm(
+        async (asset) => {
+          const accepted = await confirm(
             win(),
             'Open verified download',
             'Open the Git Autopen ' + asset.version + ' installer?',
             asset.name +
               '\n\nThe SHA-256 matches the GitHub release. Finish any work before installing. Review the publisher and any warnings from your operating system.',
             'Open installer',
-          ),
+          )
+          if (accepted) await this.checkInstall()
+          return accepted
+        },
         (file) => shell.openPath(file),
         (file) => shell.showItemInFolder(file),
         revealOnly === true,

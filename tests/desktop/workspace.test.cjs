@@ -3,7 +3,12 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
-const { Workspace, engineEnvironment } = require('../../desktop/workspace.cjs')
+const {
+  Workspace,
+  engineEnvironment,
+  nativeEngine,
+} = require('../../desktop/workspace.cjs')
+const { setTimeout: delay } = require('node:timers/promises')
 
 const fingerprint = 'A'.repeat(40)
 const tip = 'b'.repeat(40)
@@ -33,6 +38,68 @@ const newTip = 'c'.repeat(40)
 const backup = 'refs/git-autopen/backups/test/main'
 const receipt = ['refs/heads/main', tip, newTip, backup, ''].join('\0')
 const binding = 'repository-and-worktree-id'
+
+test('cancelable reads preserve engine framing, refusals and output limits', async (t) => {
+  const { root } = await workspace(t)
+  const controller = new AbortController()
+  const execute = nativeEngine(process.execPath, () => controller.signal)
+  const run = (code) => execute(root, '--eval', code)
+  assert.deepEqual(await run('process.stdout.write("Zoë\\0東京\\0")'), [
+    'Zoë',
+    '東京',
+  ])
+  assert.deepEqual(await run(''), [])
+  await assert.rejects(
+    run('process.stdout.write("partial")'),
+    /incomplete response/,
+  )
+  await assert.rejects(
+    run('console.error("Original refusal"); process.exitCode = 2'),
+    { message: 'Original refusal' },
+  )
+  await assert.rejects(
+    run('process.stdout.write(Buffer.alloc(16 * 1024 * 1024 + 1, 97))'),
+    /exceeds the read limit/,
+  )
+  const unavailable = nativeEngine(
+    path.join(root, 'absent'),
+    () => controller.signal,
+  )
+  await assert.rejects(unavailable(root, 'graph'), /engine is unavailable/)
+  controller.abort()
+  await assert.rejects(run('require("node:fs").writeFileSync("ran", "")'))
+  assert.deepEqual(await fs.readdir(root), [])
+})
+
+test('canceling an engine read also stops the child doing the work', async (t) => {
+  const { root } = await workspace(t)
+  const controller = new AbortController()
+  const execute = nativeEngine(process.execPath, () => controller.signal)
+  // A child with independent stdio keeps running if only its parent is killed.
+  const worker = `
+    const fs = require('node:fs')
+    fs.writeFileSync('started', '')
+    setTimeout(() => fs.writeFileSync('finished', ''), 1000)
+  `
+  const running = execute(
+    root,
+    '--eval',
+    `
+    require('node:child_process').spawn(process.execPath,
+      ['--eval', ${JSON.stringify(worker)}], { stdio: 'ignore' })
+  `,
+  )
+  const stopped = assert.rejects(running)
+  for (let n = 0; n < 200; n++) {
+    if ((await fs.readdir(root)).includes('started')) break
+    await delay(25)
+  }
+  controller.abort()
+  await stopped
+  await delay(1200)
+  assert.deepEqual(await fs.readdir(root), ['started'])
+})
+
 async function workspace(t, graph = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'autopen-window-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))

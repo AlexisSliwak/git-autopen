@@ -1,4 +1,4 @@
-const { execFile } = require('node:child_process')
+const { execFile, spawn } = require('node:child_process')
 const { promisify, isDeepStrictEqual } = require('node:util')
 const { createHash } = require('node:crypto')
 const {
@@ -58,16 +58,108 @@ async function engineEnvironment() {
   throw new Error('Install Git 2.45 or newer, then reopen Git Autopen.')
 }
 
-function nativeEngine(executable) {
+class ReadLimitError extends Error {}
+
+// Only cancelable reads own a process group. Stopping the engine alone would
+// leave a long Git search running after every retry. Writes still use execFile.
+function startRead(executable, args, options) {
+  const { signal, cwd, env, maxBuffer, timeout } = options
+  signal.throwIfAborted()
+  const windows = process.platform === 'win32'
+  const child = spawn(executable, args, {
+    cwd,
+    env,
+    windowsHide: true,
+    detached: !windows,
+  })
+  const result = new Promise((resolve, reject) => {
+    let failure
+    const stop = (error) => {
+      if (failure) return
+      failure = error
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null)
+        return
+      if (windows) {
+        const root = process.env.SystemRoot
+        if (!root || !path.isAbsolute(root)) return child.kill()
+        const kill = path.join(root, 'System32', 'taskkill.exe')
+        execFile(
+          kill,
+          ['/PID', String(child.pid), '/T', '/F'],
+          { windowsHide: true },
+          (err) => {
+            if (err) child.kill()
+          },
+        )
+      } else {
+        try {
+          process.kill(-child.pid, 'SIGTERM')
+        } catch {
+          child.kill()
+        }
+      }
+    }
+    const cancel = () => stop(signal.reason)
+    signal.addEventListener('abort', cancel, { once: true })
+    const timer =
+      timeout &&
+      setTimeout(
+        () =>
+          stop(Object.assign(new Error('Read timed out.'), { killed: true })),
+        timeout,
+      )
+    const collect = (stream) => {
+      const chunks = []
+      let size = 0
+      stream.on('error', stop)
+      stream.on('data', (chunk) => {
+        if (failure) return
+        size += chunk.length
+        if (size > maxBuffer)
+          stop(
+            new ReadLimitError(
+              'Engine output exceeds the read limit of 16 MiB. Try a narrower query.',
+            ),
+          )
+        else chunks.push(chunk)
+      })
+      return () => Buffer.concat(chunks).toString('utf8')
+    }
+    const stdout = collect(child.stdout)
+    const stderr = collect(child.stderr)
+    child.once('error', stop)
+    child.once('close', (code) => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
+      if (failure) reject(failure)
+      else if (code !== 0)
+        reject(
+          Object.assign(new Error('Engine read failed.'), {
+            code,
+            stderr: stderr(),
+          }),
+        )
+      else resolve({ stdout: stdout() })
+    })
+  })
+  result.child = child
+  return result
+}
+
+function nativeEngine(executable, readSignal = () => undefined) {
   return async (cwd, action, ...args) => {
+    // Commit detail reads can overlap a foreground request.
+    const signal = action === 'detail' ? undefined : readSignal()
     const env = await engineEnvironment()
     let stdout
     try {
       const editing = action === 'edit-preview' || action === 'edit-apply'
       const input = editing ? args.pop() : null
-      const processResult = exec(executable, [action, ...args], {
+      const start = signal ? startRead : exec
+      const processResult = start(executable, [action, ...args], {
         cwd,
         env,
+        signal,
         encoding: 'utf8',
         windowsHide: true,
         maxBuffer: 16 * 1024 * 1024,
@@ -88,6 +180,7 @@ function nativeEngine(executable) {
         stdout = (await processResult).stdout
       }
     } catch (error) {
+      if (error instanceof ReadLimitError) throw error
       if (error.code === 2 && error.stderr?.trim())
         throw new Error(error.stderr.trim())
       if (action === 'discover-keys' && error.killed)

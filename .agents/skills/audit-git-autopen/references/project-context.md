@@ -72,18 +72,31 @@ tests, and the isolated settings-window.cjs fixture via `npm run test:ui`.
 Check that worktree overrides inherit changed defaults and reset never deletes
 profiles, recent folders or pending records. Race saves from both channels and
 check recovery after a writer exits. Reopen a moved, replaced or cleared
-repository. Check desktop/session.cjs against disconnected displays and confirm
-desktop/workspace.cjs verifies the original binding without restoring approval.
+repository. Check desktop/session.cjs against disconnected displays, collapsed
+navigation and resized inspectors. Confirm desktop/workspace.cjs verifies the
+original binding without restoring approval. Trace draft snapshots from the
+history editor through desktop/drafts.cjs and desktop/storage.cjs. In the
+drafts-window.cjs fixture, interrupt a preview and crash the renderer. Compare
+the recovered input, saved profile and refs. Move the tip before reopening,
+try malformed exports and verify an unresolved copy survives a failed restore.
+Check recovery after a fetch moves the selection past its old page. Reword a
+restored batch override with a multiline body. Confirm profile-only recovery
+keeps the entire draft in a separate file. Cancel close during autosave, deny
+deletion, and check startup cleanup against unrelated temporary files.
 Check that an imported executable hint cannot select a process. Inspect the
 serialized diagnostic log for raw input, paths and tool output.
 
 Trace startup, six-hour and manual checks from preferences through
 desktop/controls.cjs, desktop/updater.cjs and desktop/releases.cjs to the exact
-installer named by scripts/release.cjs. Check fresh defaults, saved opt-outs,
-unreadable preferences, notice dismissal and explicit consent before opening.
-Test a lower Stable version when returning from Nightly, an old request completing
-after a switch, notifications disabled, a canceled transfer and an altered
-download. Check both the running and pending channel. Use fixture responses,
+installer named by scripts/release.cjs. Count requests before consent, after
+both launch choices, during v1 preference migration and after a second window
+withdraws permission during a request. Check that v0.4.0 can still read its
+preferences.json after a new build creates preferences-v2.json. Reset each
+format independently. Check manual requests, muted notices, separate download
+consent and focus during transfers. Test a lower Stable version when returning
+from Nightly, stale responses, the desktop/release-info.cjs compatibility marker,
+and a postponed installer changed on disk. A receipt never authorizes opening.
+Check both the running and pending channel and both release summaries. Use fixture responses,
 disposable data and substituted OS actions. Never launch a downloaded installer
 or dispatch a release for an audit. Compare the README, History guide, and
 docs/releasing.md with the behavior exercised.
@@ -92,7 +105,7 @@ docs/releasing.md with the behavior exercised.
 
 **Anchors:** src/process.rs start_piped, bounded_line, capture_with_input, and check_status; src/git.rs command/capture/capture_config/capture_with_input, src/git/write.rs CommitWriter/ScratchFile and src/git/verify.rs signatures_match_profile, src/git/transaction.rs Transaction::exchange/Drop, src/git/batch.rs BatchCatFile::read_commit/Drop (OID/framing checks and termination before wait); src/gpg.rs sign_payload; src/history.rs run and HistoryResult::write_to; src/engine.rs main.
 
-The Electron main process serializes actions except for bounded read-only details. The engine owns Git, GnuPG and OpenSSH child processes. Trace failure messages through stderr, the IPC result and the renderer.
+The Electron main process serializes foreground actions. Bounded detail reads, recovery saves and background updates can overlap them. Check that cancellation reaches the active read and its Git subprocesses or the active transfer, never a publication. Cancel a finder read and a refresh after apply, undo or branch creation. Compare the reported outcome with refs and backups. The engine owns Git, GnuPG and OpenSSH child processes. Trace failure messages through stderr, the IPC result and the renderer.
 
 Follow payload writes, stdin closure, stdout/stderr draining, child wait/kill paths, and batch framing (OID/type/size/content/separator). Assess early exit, broken pipe, malformed output, large commit payloads, and cancellation without inferring a demonstrated hang from a coding pattern alone. Preserve the parent-first walk and persistent reader; measure process counts, memory and runtime on synthetic histories before recommending optimizations. Planning tracks visited OIDs. Apply stores new OIDs by changed-entry index and reads those commits again. Measure a sparse rewrite as well as a rewrite affecting most of the history.
 
@@ -105,6 +118,8 @@ Use captured stdout/stderr, exit status, raw objects, and ref snapshots together
 **Anchors:** Cargo.toml (dependency-free, edition 2024, MSRV 1.85, unsafe forbidden, release settings), rust-toolchain.toml (currently 1.97.1), .github/workflows/ci.yml, .github/workflows/release.yml, tests/integration/ scenarios and tests/support/mod.rs TestContext/key/temp cleanup helpers.
 
 CI checks Rust on Windows and Ubuntu plus Ubuntu MSRV. Desktop CI packages on Windows, Linux and macOS and runs real window scenarios on Windows and Linux. Release reuses CI before packaging. Trace .github/workflows/release.yml through scripts/release.cjs and scripts/package.cjs. Check tag and lockfile agreement, scheduled deduplication, manual main-only nightlies, native engine bytes and ASAR channel metadata. Verify the seven installer links and filenames, SHA256SUMS, provenance and latest/prerelease flags against docs/releasing.md. Check OS signing separately. Use `npm run format:check`, `npm test`, `npm run test:ui` with a display and `npm run dist` on the platform under review. On Linux, run `bash scripts/verify-linux-installers.sh` to check runtime dependencies, conflicting RPM build ID links and the DEB and RPM update markers. Manual release dispatch publishes a real nightly and is outside audit scope.
+
+Check the channel-specific Linux installation path for spaces that break the fallback sandbox. Check RPM directory ownership and build/rpm-after-remove.tpl against a same-path reinstall, downgrade to a different path and final removal. Verify launcher targets and preservation of unrelated files. Inspect build/installer.nsh against the pinned NSIS templates. Ensure setup waits for the running app, uninstallation removes the cached installer and shortcuts, and only confirmed channel records can be deleted. Include silent removal, upgrade, directory junctions and the other channel. Use disposable environments for authorized package tests.
 
 Verify fixture subprocess environments isolate Git config, keyrings, repository overrides, and identities, and inspect cleanup on Windows/Unix. Real test keys are temporary. Never substitute personal keys to overcome a failed fixture. In tests/desktop/window-fixture.cjs native picker, clipboard and dialog responses are substituted. Exercise scrolled progress, keyboard focus after preview and errors, long paths and backup refs, and failed reads at minimum window size. If AUTOPEN_TEST_SCREENSHOT is set, check the requested PNG contains the painted initial view. Check assertions behind claims about topology, bytes, rollback, SHA-256, and subkeys. An uncovered scenario is a coverage gap unless a concrete defect is established.
 

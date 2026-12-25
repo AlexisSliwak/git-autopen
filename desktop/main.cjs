@@ -11,7 +11,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { Workspace, nativeEngine } = require('./workspace.cjs')
 const { Controls, confirm } = require('./controls.cjs')
-const { windowBounds } = require('./session.cjs')
+const { windowBounds, layout } = require('./session.cjs')
 const history = require('./history.cjs')
 
 const documentPath = path.join(__dirname, 'renderer', 'index.html')
@@ -23,6 +23,7 @@ let quitting = false
 let dirty = false
 let editingHistory = false
 let detailReads = 0
+let rendererLost = false
 const active = () => win && !win.isDestroyed()
 const engineName =
   'autopen-engine' + (process.platform === 'win32' ? '.exe' : '')
@@ -31,7 +32,27 @@ const executable = path.join(
   'engine',
   engineName,
 )
-const engine = nativeEngine(executable)
+// Only operations that cannot change a repository may be stopped mid-read.
+const cancelable = new Set([
+  'preview',
+  'previewEdits',
+  'graph',
+  'diff',
+  'verify',
+  'keys',
+  'discover',
+  'backups',
+  'resolve',
+  'reflog',
+  'stashes',
+  'relation',
+  'tree',
+  'blob',
+  'blame',
+])
+let read,
+  sequence = 0
+const engine = nativeEngine(executable, () => read?.controller.signal)
 
 function trusted(event) {
   return (
@@ -49,15 +70,43 @@ function handle(channel, action) {
       return { error: 'Wait for the current operation to finish.' }
     busy = true
     try {
+      if (
+        controls.drafts.offer &&
+        ['preview', 'previewEdits', 'save'].includes(channel)
+      )
+        throw new Error(
+          'Recover or discard the earlier draft before editing or signing.',
+        )
+      if (cancelable.has(channel)) {
+        read = { id: ++sequence, controller: new AbortController() }
+        event.sender.send('autopen:reading', read.id)
+      }
       const value = await action(...args)
+      read?.controller.signal.throwIfAborted()
       if (channel !== 'check' && channel !== 'download')
         controls.log.record(channel, value === null ? 'canceled' : 'complete')
       return { value }
     } catch (error) {
+      if (read?.controller.signal.aborted) {
+        const preview = channel === 'preview' || channel === 'previewEdits'
+        if (preview) workspace.review = null
+        controls.log.record(channel, 'canceled')
+        return {
+          error: preview
+            ? 'Canceled. Git history is unchanged. Try again when you’re ready.'
+            : 'Read canceled.',
+        }
+      }
       controls.log.record(channel, 'failed')
       return { error: error.message }
     } finally {
       busy = false
+      if (read) {
+        read = null
+        if (active() && !rendererLost)
+          event.sender.send('autopen:reading', null)
+      }
+      if (rendererLost) recoverWindow()
     }
   })
 }
@@ -74,6 +123,14 @@ async function open(dir, options) {
   chosenProgram = null
   chosenPublic = null
   controls.session.warning = ''
+  if (!controls.drafts.offer) {
+    try {
+      await controls.drafts.discard()
+    } catch (error) {
+      controls.session.warning = error.message
+    }
+  }
+  await controls.drafts.open(workspace.projectKey())
   await controls.saveSession()
   return { ...state, ...controls.view() }
 }
@@ -119,6 +176,19 @@ function selectionPath(data) {
 
 function register() {
   controls.register(handle)
+  ipcMain.on('autopen:cancelRead', (event, id) => {
+    if (trusted(event) && read && read.id === id) read.controller.abort()
+  })
+  ipcMain.handle('autopen:saveDraft', async (event, key, data) => {
+    if (!trusted(event) || closing || key !== workspace.projectKey())
+      return { error: 'The workspace changed. Reopen the original folder.' }
+    try {
+      await controls.drafts.save(key, data)
+      return { value: true }
+    } catch (error) {
+      return { error: error.message }
+    }
+  })
   ipcMain.on('autopen:draftChanged', (event, edited, historyEdited) => {
     if (trusted(event) && typeof edited === 'boolean') {
       dirty = edited
@@ -448,6 +518,50 @@ function register() {
   })
 }
 
+function forgetWindow() {
+  dirty = false
+  editingHistory = false
+  workspace.review = null
+  workspace.reversal = null
+  chosenProgram = null
+  chosenPublic = null
+}
+
+// A renderer can disappear while a Git transaction is still in progress.
+// Let the main process settle its result before reopening the workspace.
+async function recoverWindow() {
+  if (busy || closing || !active()) return
+  busy = true
+  rendererLost = false
+  forgetWindow()
+  try {
+    const key = workspace.projectKey()
+    if (key) await controls.drafts.open(key)
+    controls.session.warning =
+      'The window stopped unexpectedly. Review recovered work and check Backups before retrying a rewrite.'
+    const { response } = await dialog.showMessageBox({
+      type: 'warning',
+      title: 'Git Autopen',
+      message: 'The workspace window stopped unexpectedly.',
+      detail:
+        'Reopen to check saved drafts and any interrupted Git operation. Recent typing may have been lost.',
+      buttons: ['Reopen workspace', 'Quit'],
+      defaultId: 0,
+      cancelId: 1,
+    })
+    busy = false
+    if (response === 0) await win.loadFile(documentPath)
+    else app.quit()
+  } catch {
+    busy = false
+    dialog.showErrorBox(
+      'Could not reopen Git Autopen',
+      'Restart the app and reopen your repository to check for recovered work.',
+    )
+    app.quit()
+  }
+}
+
 function createWindow() {
   closing = false
   const geometry = windowBounds(
@@ -472,6 +586,12 @@ function createWindow() {
   })
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event) => event.preventDefault())
+  win.webContents.on('render-process-gone', () => {
+    if (closing) return
+    rendererLost = true
+    read?.controller.abort()
+    recoverWindow()
+  })
   win.webContents.on('will-attach-webview', (event) => event.preventDefault())
   win.webContents.session.setPermissionRequestHandler(
     (_contents, _permission, callback) => callback(false),
@@ -483,20 +603,35 @@ function createWindow() {
   }
   for (const event of ['move', 'resize', 'maximize', 'unmaximize'])
     win.on(event, rememberWindow)
+  const resizeInspector = (event, inspectorWidth) => {
+    if (!trusted(event) || closing) return
+    controls.session.layout = layout({
+      ...controls.session.layout,
+      inspectorWidth,
+    })
+    rememberWindow()
+  }
+  ipcMain.on('autopen:inspectorWidth', resizeInspector)
   win.on('close', async (event) => {
     event.preventDefault()
     if (busy || closing) return
-    closing = true
-    clearTimeout(saveTimer)
+    // Keep accepting autosaves while the user can still cancel the close.
+    busy = true
     try {
-      if (!(await controls.prepareClose(dirty, editingHistory))) {
+      const accepted = await controls.confirmClose(dirty, editingHistory)
+      busy = false
+      if (!accepted || rendererLost) {
         quitting = false
-        closing = false
+        if (rendererLost) recoverWindow()
         return
       }
+      closing = true
+      clearTimeout(saveTimer)
+      await controls.prepareClose()
       if (active()) win.destroy()
       if (quitting) app.quit()
     } catch {
+      busy = false
       closing = false
       quitting = false
       dialog.showErrorBox(
@@ -506,12 +641,10 @@ function createWindow() {
     }
   })
   win.on('closed', () => {
+    ipcMain.removeListener('autopen:inspectorWidth', resizeInspector)
     clearTimeout(saveTimer)
     win = null
-    dirty = false
-    editingHistory = false
-    workspace.review = null
-    chosenProgram = null
+    forgetWindow()
   })
   win.once('ready-to-show', () => {
     if (controls.session.maximized) win.maximize()
@@ -536,7 +669,11 @@ else {
         path.join(app.getPath('userData'), 'recent-repositories.json'),
       )
       await workspace.load()
-      controls = new Controls(workspace, () => win)
+      controls = new Controls(
+        workspace,
+        () => win,
+        () => dirty || editingHistory,
+      )
       await controls.load()
       register()
       Menu.setApplicationMenu(

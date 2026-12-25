@@ -440,6 +440,7 @@ const historyFinder = (() => {
   })
   dialog.addEventListener('close', () => {
     if (dialog.open) return
+    if (busy) dialog.querySelector('#cancelRead')?.click()
     context = null
     stack = []
     items = []

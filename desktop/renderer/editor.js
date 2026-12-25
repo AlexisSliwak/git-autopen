@@ -1,5 +1,7 @@
 'use strict'
 
+class HistoryDraftMismatch extends Error {}
+
 const historyEditor = (() => {
   const datesApi =
     typeof module !== 'undefined' ? require('./graph.js') : commitGraph
@@ -72,6 +74,70 @@ const historyEditor = (() => {
       paths: new Set(),
       files: null,
     }
+  }
+  function snapshot(s) {
+    const d = s.editor
+    if (!d?.dirty) return null
+    const { scope, order, filter, query } = s
+    return {
+      branch: s.data.branch,
+      tip: s.data.head,
+      request: { scope, order, filter, query },
+      count: s.data.rows.length,
+      ids: d.rows.map((row) => row.id),
+      order: d.order.map((row) => row.id),
+      operation: d.operation,
+      common: d.common,
+      overrides: [...d.overrides],
+      scope: d.overrides.has(d.scope) ? d.scope : 'all',
+      groupMessage: d.groupMessage,
+      paths: [...d.paths],
+    }
+  }
+  function restore(saved, rows) {
+    const byId = new Map(rows.map((row) => [row.id, row]))
+    const selected = saved.ids.map((id) => byId.get(id))
+    if (selected.some((row) => !row))
+      throw new HistoryDraftMismatch(
+        'Some selected commits are missing. Open the original branch or export the draft.',
+      )
+    const overrides = new Map(saved.overrides)
+    return {
+      ...create(selected),
+      dirty: true,
+      operation: saved.operation,
+      order: saved.order.map((id) => byId.get(id)),
+      scope: saved.scope,
+      common: saved.common,
+      overrides,
+      // Graph rows contain only subjects. Load full messages as their
+      // overrides are opened, without reading the whole batch on recovery.
+      pendingDetails: new Set(overrides.keys()),
+      groupMessage: saved.groupMessage,
+      paths: new Set(saved.paths),
+    }
+  }
+  async function readRow(d, id) {
+    const row = await api.detail(id)
+    const index = d.rows.findIndex((item) => item.id === id)
+    d.rows[index] = row
+    d.pendingDetails?.delete(id)
+    return row
+  }
+  async function splitFiles(row) {
+    if (row.parents.length > 1)
+      throw new Error('Merge commits cannot be split. Choose a regular commit.')
+    const data = await api.diff({
+      base: row.parents[0] || '',
+      target: row.id,
+      ignore: false,
+      context: 0,
+    })
+    if (data.clipped)
+      throw new Error(
+        'The diff is truncated. Choose a smaller commit to split.',
+      )
+    return data.files
   }
   const active = (d) =>
     d.scope === 'all' ? d.common : d.overrides.get(d.scope) || d.inspected
@@ -421,32 +487,26 @@ const historyEditor = (() => {
     if (key === 'operation') {
       if (value === 'split' && !d.files)
         return run('Reading changed files…', async () => {
-          const row = d.rows[0]
-          if (row.parents.length > 1)
-            throw new Error(
-              'Merge commits cannot be split. Choose a regular commit.',
-            )
-          const data = await api.diff({
-            base: row.parents[0] || '',
-            target: row.id,
-            ignore: false,
-            context: 0,
-          })
-          if (data.clipped)
-            throw new Error(
-              'The diff is truncated. Choose a smaller commit to split.',
-            )
-          d.files = data.files
+          d.files = await splitFiles(d.rows[0])
           d.operation = value
+          d.dirty = true
+          scheduleDraft()
         })
       d.operation = value
+      d.dirty = true
     } else if (key === 'scope') {
-      if (value === 'all' || d.overrides.has(value)) d.scope = value
+      if (
+        value === 'all' ||
+        (d.overrides.has(value) && !d.pendingDetails?.has(value))
+      )
+        d.scope = value
       else
         return run('Reading commit details…', async () => {
-          const row = await api.detail(value)
-          const index = d.rows.findIndex((item) => item.id === value)
-          d.rows[index] = row
+          const row = await readRow(d, value)
+          if (d.overrides.has(value)) {
+            d.scope = value
+            return
+          }
           const f = forRow(row)
           if (d.common.mode !== 'keep')
             Object.assign(f, {
@@ -537,6 +597,17 @@ const historyEditor = (() => {
     refresh()
     document.querySelector('.inspector .scroll-pane').scrollTop = top
   }
-  return { view, create, input, change, request, command }
+  return {
+    view,
+    create,
+    input,
+    change,
+    request,
+    command,
+    snapshot,
+    restore,
+    readRow,
+    splitFiles,
+  }
 })()
 if (typeof module !== 'undefined') module.exports = historyEditor

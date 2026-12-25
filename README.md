@@ -30,11 +30,19 @@ Each release includes `SHA256SUMS` and [GitHub build provenance](docs/releasing.
 
 ### Update or switch channels
 
-Open **Settings → Updates** to see the running version and channel. New installations target **Stable**. Select **Nightly** for prereleases or switch back to **Stable** at any time. The choice persists across both installed apps. A pending switch leaves the running app unchanged until you install and open the selected build.
+Open **Settings → Updates** to see the running version, channel and **What’s New**. New installations target **Stable**. Select **Nightly** for prereleases or switch back to **Stable** at any time. Stable and Nightly builds with the same preferences format share that choice. A pending switch leaves the running app unchanged until you install and open the selected build.
 
-By default, Git Autopen checks GitHub at startup and every six hours while open. A banner and a dot next to **Settings** indicate an available update. Choose **View update** or dismiss the banner for that version in the current window. **Check automatically** and **Update notifications** have separate switches. Upgrades preserve saved settings, including a previous choice of manual checks. **Check for updates** always works on demand. Signing works offline.
+At first launch, choose **Manual checks only** or allow Git Autopen to check GitHub at startup and every six hours while open. If an older build enabled checks by default, the app asks for consent once. An earlier opt-out stays in effect. The new format copies your previous settings once. Version 0.4.0 keeps its own settings, so review automatic checks in that version separately. **Check for updates** works on demand. Signing works offline.
 
-Select **Download and verify** to get the installer for your platform. Git Autopen checks its size and SHA-256 against the GitHub release and checks it again before opening or revealing it. Finish your work, select **Open installer**, confirm, then follow the system prompts. If the system cannot open it, select **Show in folder** and choose your package installer. Downloads and installation always require your action.
+**Check automatically**, **Download automatically** and **Update notifications** have separate switches. Background downloads require both automatic checks and download permission. Turn either off to stop an automatic transfer. **View update** opens the release summary and installer controls. You can dismiss the banner for that version in the current window.
+
+Read **What’s New** for the offered version. If the release cannot confirm compatibility with your settings and recovery data, keep your current build and check again later. Choose **Download and verify** for a manual download. Git Autopen checks the native installer’s size and SHA-256 against GitHub. **Later** leaves it in Downloads. After reopening, check again to verify and reuse it. Older installers stay in Downloads until you remove them.
+
+Finish your edits and resolve any pending rewrite before installing. To keep a draft for later, [export it](docs/history.md#recover-unfinished-edits) before discarding the local copy. Choose **Open installer**, confirm, follow the system prompts and start the installed app. Git Autopen rechecks the file before opening or revealing it. You can use **Show in folder** while editing to locate the verified file without launching it. After an interruption, check the installed version before retrying.
+
+### Uninstall
+
+Use **Installed apps** on Windows, move the app from Applications to the Trash on macOS, or remove `git-autopen-desktop` or `git-autopen-nightly` with your Linux package manager. Local data stays by default. The interactive Windows uninstaller can also remove that channel’s recent folders, session, diagnostics, download record, drafts and pending rewrite records. Review any interrupted rewrite first. Deletion requires a second confirmation. Shared preferences, repositories, keys, downloaded installers and the other channel stay in place.
 
 ## Explore a repository
 
@@ -70,14 +78,15 @@ If you set `GIT_AUTOPEN_GIT`, use the absolute path to the Git executable. Unset
 The workspace follows your system’s light or dark appearance. Open **Settings** from the opening screen or sidebar, or press `Ctrl+,` (`⌘,` on macOS).
 
 - **General** sets spacing, the time zone for commits and backups, and the match field for new profiles. **Project overrides** apply to the open worktree. Choose **Use global** to follow the shared setting again. Changing a default leaves saved signing profiles alone.
-- **Reopen last workspace** restores the last trusted repository and view after checking the worktree and Git directories. A moved or replaced repository needs a fresh folder selection. Window placement, size and sidebar visibility are remembered. Every signing session needs a fresh preview. **History guide → Clear recent list** removes up to eight remembered folders and prevents the current folder from reopening automatically.
+- **Reopen last workspace** restores the last trusted repository and view after checking the worktree and Git directories. A moved or replaced repository needs a fresh folder selection. Window placement, size, sidebar visibility and inspector width are remembered. Every signing session needs a fresh preview. **History guide → Clear recent list** removes up to eight remembered folders and prevents the current folder from reopening automatically.
+- **History guide → Unfinished work** lets you export or import unsaved profile and history edits. Keep these JSON files private. After a crash, reopen the same worktree in the same channel and choose **Recover draft**. Recovery checks the branch, tip and selected commits and requires a fresh review. If the branch moved, you can save a copy of the draft and recover just the signing profile. See [Recover unfinished edits](docs/history.md#recover-unfinished-edits).
 - **Shortcuts** lets you reassign commands, press Backspace to remove a binding or Escape to cancel. Signing always requires an explicit review.
 - **Manage preferences** exports or imports a JSON backup of shared settings, shortcuts and worktree overrides. If another channel changes preferences while you edit, reopen Settings and review the latest values before retrying. **Restore defaults** keeps signing profiles, recent folders, recovery records and Git history intact.
 - **Support** opens a bug report or feature request in your browser. Review the local diagnostic log before copying it. It holds the last 80 event times, actions and outcomes. No paths, identities, keys, Git output or error text are logged. Nothing is attached to a report automatically.
 
 ## Preview and apply
 
-For selected changes, choose **Review changes** in the editor. Inspect the before and after values under **Affected commits**. Check the branch, tip, additional descendants, signature counts and new commit count under **Branch impact**. **Back to edit** returns to your draft. **Apply edits…** opens the native confirmation.
+For selected changes, choose **Review changes** in the editor. You can cancel a slow read or preview and keep editing. Canceling a refresh after a rewrite leaves the completed rewrite and its backup in place. Inspect the before and after values under **Affected commits**. Check the branch, tip, additional descendants, signature counts and new commit count under **Branch impact**. **Back to edit** returns to your draft. **Apply edits…** opens the native confirmation. Let a confirmed rewrite finish.
 
 ![Read-only review comparing the original and proposed commit messages beside the branch impact, signing key and backup details](docs/review.png)
 

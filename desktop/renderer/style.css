@@ -452,6 +452,8 @@ kbd {
   border-top: 1px solid var(--edge);
 }
 .local-status {
+  flex-wrap: wrap;
+  row-gap: 4px;
   padding: 10px 12px 19px;
   color: var(--muted);
   font-size: 11px;
@@ -472,6 +474,7 @@ kbd {
   color: var(--dim);
   margin-left: auto;
   text-align: right;
+  text-wrap: balance;
   overflow-wrap: anywhere;
 }
 
@@ -815,6 +818,15 @@ body.rail-hidden {
 .notice span {
   min-width: 0;
 }
+.draft-notice .actions {
+  flex: none;
+  margin: 0;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#draftProblem {
+  margin: 8px 16px;
+}
 .status-chip {
   border: 1px solid var(--green-line);
   background: var(--green-wash);
@@ -1065,6 +1077,9 @@ dialog .actions {
 }
 .busy-line i {
   animation: spin 1s linear infinite;
+}
+#cancelRead {
+  margin-left: auto;
 }
 @keyframes spin {
   to {

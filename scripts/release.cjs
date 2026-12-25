@@ -3,6 +3,7 @@ const { execFileSync } = require('node:child_process')
 const { appendFileSync, readdirSync, statSync } = require('node:fs')
 const path = require('node:path')
 const manifest = require('../package.json')
+const { dataMarker, whatsNew } = require('../desktop/release-info.cjs')
 
 function nextPatch(version) {
   const parts = version.split('.')
@@ -109,6 +110,13 @@ function installerNotes(version, repository) {
     'Verify your download with [SHA256SUMS](' +
       base +
       'SHA256SUMS) before opening it.',
+    '',
+    dataMarker,
+    '## What’s new',
+    '',
+    whatsNew(version),
+    '',
+    '## Release details',
     '',
   ].join('\n')
 }

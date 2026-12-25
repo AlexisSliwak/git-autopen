@@ -32,9 +32,15 @@ const events = new Set([
   'exportPreferences',
   'importProfile',
   'exportProfile',
+  'acceptDraft',
+  'recoverProfileOnly',
+  'discardRecovery',
+  'exportDraft',
+  'importDraft',
   'feedback',
   'check',
   'download',
+  'later',
   'install',
 ])
 const results = new Set(['complete', 'failed', 'canceled'])

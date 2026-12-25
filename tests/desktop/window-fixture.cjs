@@ -13,13 +13,27 @@ clipboard.writeText = async (value) => {
 }
 const stage = process.env.AUTOPEN_TEST_SESSION
 const testData = process.env.AUTOPEN_TEST_DATA
+if (stage === 'draft-relocated') {
+  const unlink = fs.unlink
+  fs.unlink = async (file) => {
+    if (
+      path.dirname(file) === testData &&
+      path.basename(file).startsWith('draft-')
+    )
+      throw Object.assign(new Error('Read-only data folder'), {
+        code: 'EACCES',
+      })
+    return unlink(file)
+  }
+}
 let settingsFixture
 app.setVersion(require('../../package.json').version)
 app.setPath('userData', testData)
 app.setPath('downloads', testData)
-if (stage)
+if (stage) {
   settingsFixture = require('./settings-window.cjs').install(testData, shell)
-else
+  if (stage === 'switch-nightly') app.setVersion(settingsFixture.nightly)
+} else
   global.fetch = async () => {
     // Signing and history editing must keep working when startup checks fail.
     throw new Error('Offline desktop fixture.')
@@ -38,14 +52,40 @@ dialog.showOpenDialog = async (_win, options) => ({
         ? path.join(testData, 'git-autopen-signing-profile.json')
         : options.title === 'Import preferences'
           ? path.join(testData, 'git-autopen-preferences.json')
-          : options.title === 'Choose an SSH public key'
-            ? process.env.AUTOPEN_TEST_SSH_PUB
-            : process.env.AUTOPEN_TEST_GPG,
+          : options.title === 'Import draft'
+            ? path.join(testData, 'git-autopen-draft.json')
+            : options.title === 'Choose an SSH public key'
+              ? process.env.AUTOPEN_TEST_SSH_PUB
+              : process.env.AUTOPEN_TEST_GPG,
   ],
 })
 const dialogs = []
+let permissionPrompts = 0
 dialog.showMessageBox = async (win, options) => {
+  if (!options && win.title === 'Git Autopen') {
+    assert.equal(stage, 'draft-crash')
+    assert.match(win.message, /stopped unexpectedly/)
+    assert.equal(win.buttons[win.defaultId], 'Reopen workspace')
+    return { response: win.defaultId }
+  }
+  if (!options && win.title === 'Git Autopen updates') {
+    permissionPrompts++
+    assert.equal(win.defaultId, 0)
+    assert.equal(win.cancelId, 0)
+    assert.match(win.detail, /GitHub.*at launch and every six hours/)
+    assert.match(win.detail, /separate permission/)
+    assert.deepEqual(win.buttons, ['Manual checks only', 'Check automatically'])
+    assert.equal(settingsFixture?.requests.length ?? 0, 0)
+    return {
+      response: ['configure', 'allow', 'withdraw'].includes(stage) ? 1 : 0,
+    }
+  }
   dialogs.push(options)
+  if (options.title === 'Recovery copy kept') {
+    assert.equal(stage, 'draft-relocated')
+    assert.match(options.detail, /next time/)
+    return { response: 0 }
+  }
   assert.equal(options.defaultId, 0)
   assert.equal(options.cancelId, 0)
   if (historyTest) {
@@ -69,11 +109,20 @@ dialog.showMessageBox = async (win, options) => {
     return { response: 1 }
   }
   if (stage) {
+    if (options.title === 'Recover signing profile only') {
+      assert.match(options.detail, /history/i)
+      return { response: stage === 'draft-profile' ? 1 : 0 }
+    }
     if (options.title === 'Open verified download') {
       const attempts = dialogs.filter((item) => item.title === options.title)
       return { response: attempts.length === 1 ? 0 : 1 }
     }
     if (options.title === 'Close Git Autopen') {
+      if (stage === 'draft-crash') {
+        await new Promise((resolve) => setTimeout(resolve, 550))
+        return { response: 0 }
+      }
+      if (stage === 'draft-relocated') return { response: 1 }
       if (options.detail.includes('Unsaved signing profile'))
         return { response: 0 }
       assert.match(options.detail, /download will be canceled/)
@@ -86,6 +135,8 @@ dialog.showMessageBox = async (win, options) => {
         'Update signing profile',
         'Clear recent repositories',
         'Unsaved signing profile',
+        'Unsaved history edits',
+        'Discard recovery copy',
       ].includes(options.title),
       options.title,
     )
@@ -114,7 +165,8 @@ app.once('browser-window-created', (_event, win) => {
     exercise(win).then(
       () => {
         console.log('Desktop workflow passed')
-        if (stage) win.close()
+        if (stage === 'draft-crash') app.exit(0)
+        else if (stage) win.close()
         else app.exit(0)
       },
       (error) => {
@@ -124,7 +176,12 @@ app.once('browser-window-created', (_event, win) => {
     ),
   )
 })
-if (stage) app.on('window-all-closed', () => app.quit())
+if (stage)
+  app.on('window-all-closed', () => {
+    if (stage === 'draft-relocated')
+      assert.equal(dialogs.at(-1).title, 'Recovery copy kept')
+    app.quit()
+  })
 require('../../desktop/main.cjs')
 
 async function capture(win, file) {
@@ -204,6 +261,7 @@ async function exercise(win) {
       waitFor,
       capture,
       stage,
+      permissionPrompts,
       dialogs,
     })
   await text('Open a Git repository')

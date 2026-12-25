@@ -191,6 +191,7 @@ fn electron_pages_history_and_reverses_only_the_confirmed_rewrite() {
         .checked("exercise paged history, undo and redo");
     let edited = c.rev_parse("HEAD");
     assert_ne!(tip, edited);
+    assert_eq!(c.rev_parse("refs/heads/review/after-edit"), edited);
     assert_eq!(c.rev_parse("HEAD^{tree}"), tree);
     assert!(c.raw_commit("HEAD").ends_with("\n\nReviewed archive\n"));
     assert_eq!(c.rev_parse("HEAD^"), c.rev_parse(&format!("{tip}^")));
@@ -296,6 +297,100 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
         "verified"
     );
     assert_eq!(c.rev_parse("review/starting-point"), tip);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_recovers_drafts_without_restoring_a_review_or_changing_git() {
+    let context = TestContext::configured("author");
+    let slow = context.compile_fixture(
+        "slow-git",
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(3)); }",
+        &[],
+    );
+    context.commit(
+        "Earlier subject\n\nKeep the whole body.",
+        MATCHING,
+        MATCHING,
+    );
+    let original = context.commit("Draft source\n\nKeep this too.", MATCHING, MATCHING);
+    let saved = || {
+        context
+            .git_ok(["config", "--get", "autopen.profile"])
+            .stdout
+    };
+    let profile = saved();
+    let exercise = |stage: &str| {
+        let mut command = window(&context);
+        if stage == "draft-profile" {
+            // Exercise the alternate choice without consuming the original recovery copy.
+            let other = context.root.join("profile-recovery");
+            std::fs::create_dir(&other).unwrap();
+            for entry in std::fs::read_dir(context.root.join("desktop-data")).unwrap() {
+                let path = entry.unwrap().path();
+                if path.ends_with("width")
+                    || (path.extension().is_some_and(|ext| ext == "json")
+                        && !path.ends_with("git-autopen-draft.json"))
+                {
+                    std::fs::copy(&path, other.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+            command.env("AUTOPEN_TEST_DATA", other);
+        }
+        let output = command
+            .env_remove("AUTOPEN_TEST_SCREENSHOT")
+            .env("AUTOPEN_TEST_SLOW_GIT", &slow)
+            .env("AUTOPEN_TEST_SESSION", stage)
+            .checked("recover unfinished history and profile drafts");
+        assert!(stdout_text(&output).contains("Desktop workflow passed"));
+        assert_eq!(saved(), profile);
+        assert!(context.backup_refs().is_empty());
+    };
+    exercise("draft-crash");
+    let newer = context.commit("A later change", MATCHING, MATCHING);
+    exercise("draft-stale");
+    exercise("draft-profile");
+    assert_eq!(context.rev_parse("HEAD"), newer);
+    context.git_ok(["update-ref", "refs/heads/main", &original, &newer]);
+    exercise("draft-recover");
+    exercise("draft-cleared");
+    // A fetch can push the original selection past the first page of All branches.
+    let tree = context.rev_parse("HEAD^{tree}");
+    let mut fetched = original.clone();
+    for n in 1..=240 {
+        fetched = graph::fixture(&context, &tree, &[&fetched], &format!("Fetched {n}"));
+    }
+    context.git_ok(["update-ref", "refs/remotes/origin/topic", &fetched]);
+    exercise("draft-relocated");
+    exercise("draft-kept");
+    assert_eq!(context.rev_parse("HEAD"), original);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_remembers_update_permission_and_verifies_postponed_downloads() {
+    let context = TestContext::configured("author");
+    let original = context.commit("Keep working during downloads", MATCHING, MATCHING);
+    for (folder, stages) in [
+        ("manual", &["decline", "declined"][..]),
+        ("automatic", &["allow", "allowed", "postponed"][..]),
+        (
+            "switch",
+            &["switch-stable", "switch-nightly", "switch-back"][..],
+        ),
+        ("withdraw", &["withdraw"][..]),
+    ] {
+        for stage in stages {
+            let output = window(&context)
+                .env("AUTOPEN_TEST_DATA", context.root.join(folder))
+                .env_remove("AUTOPEN_TEST_SCREENSHOT")
+                .env("AUTOPEN_TEST_SESSION", stage)
+                .checked("check update consent, focus and installer retention");
+            assert!(stdout_text(&output).contains("Desktop workflow passed"));
+            assert_eq!(context.rev_parse("HEAD"), original);
+            assert!(context.backup_refs().is_empty());
+        }
+    }
 }
 
 #[cfg(feature = "desktop-smoke")]

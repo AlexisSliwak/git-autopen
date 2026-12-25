@@ -10,6 +10,7 @@ const {
   unlink,
 } = require('node:fs/promises')
 const path = require('node:path')
+const { releaseInfo } = require('./release-info.cjs')
 
 const project = 'AlexisSliwak/git-autopen'
 const repo = 'https://github.com/' + project
@@ -96,15 +97,26 @@ function matches(release, channel) {
   )
 }
 
-function selectRelease(releases, channel, device) {
+function selectRelease(releases, channel, device, installed) {
   let latest
   for (const release of releases) {
     if (!matches(release, channel)) continue
     if (!latest || newer(release.tag_name.slice(1), latest.tag_name.slice(1)))
       latest = release
   }
-  if (!latest || !Array.isArray(latest.assets)) throw new ReleaseError(invalid)
+  if (!latest) throw new ReleaseError(invalid)
   const version = latest.tag_name.slice(1)
+  // Earlier releases can have a different installer matrix. A current build
+  // needs no asset, and an incompatible switch must explain the data risk.
+  if (
+    installed &&
+    installed.includes('-nightly.') === latest.prerelease &&
+    !newer(version, installed)
+  )
+    return { version }
+  const info = releaseInfo(latest.body)
+  if (installed && !info.compatible) return { version, ...info }
+  if (!Array.isArray(latest.assets)) throw new ReleaseError(invalid)
   const suffix = assetSuffix(device)
   const name = 'git-autopen-' + version + '-' + suffix
   const url = repo + '/releases/download/v' + version + '/' + name
@@ -123,6 +135,7 @@ function selectRelease(releases, channel, device) {
     throw new ReleaseError(invalid)
   return {
     version,
+    ...info,
     name,
     size: asset.size,
     sha256: asset.digest.slice(7),
@@ -184,10 +197,10 @@ async function metadata(fetch, url, signal) {
   }
 }
 
-async function findRelease(fetch, channel, device, signal) {
+async function findRelease(fetch, channel, device, signal, installed) {
   if (channel === 'stable') {
     const release = await metadata(fetch, api + '/latest', signal)
-    return selectRelease([release], channel, device)
+    return selectRelease([release], channel, device, installed)
   }
   if (channel !== 'nightly') throw new ReleaseError(invalid)
   // Stable releases may outnumber nightlies. Only a page with a published
@@ -200,7 +213,7 @@ async function findRelease(fetch, channel, device, signal) {
     )
     if (!Array.isArray(releases)) throw new ReleaseError(invalid)
     if (releases.some((r) => matches(r, channel)))
-      return selectRelease(releases, channel, device)
+      return selectRelease(releases, channel, device, installed)
     if (releases.length < 100) break
   }
   throw new ReleaseError(
@@ -275,6 +288,7 @@ module.exports = {
   findRelease,
   downloadRelease,
   verifyDownload,
+  versionNumbers,
   newer,
   selectRelease,
   offline,

@@ -66,6 +66,7 @@
       ]
     },
     "rpm": {
+      "afterRemove": "build/rpm-after-remove.tpl",
       "fpm": [
         "--depends=libgbm.so.1()(64bit)",
         "--depends=libasound.so.2()(64bit)",
@@ -81,6 +82,10 @@
           "to": "engine/autopen-engine.exe"
         }
       ]
+    },
+    "nsis": {
+      "include": "build/installer.nsh",
+      "deleteAppDataOnUninstall": false
     },
     "mac": {
       "target": "pkg",

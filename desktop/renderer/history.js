@@ -64,7 +64,6 @@ const historyWorkspace = (() => {
     scroll: 0,
     tab: 'details',
     expanded: false,
-    inspectorWidth: null,
     showBranch: false,
     branchName: '',
     comparison: null,
@@ -91,6 +90,79 @@ const historyWorkspace = (() => {
   }
   function changedDraft() {
     api.draftChanged(!!model.draft?.dirty, !!s.editor)
+    scheduleDraft(true)
+  }
+  async function restoreDraft(saved) {
+    // Reload trusted commit data. A changed branch must never retarget edits.
+    const request = saved.request
+    const data = await api.graph({ ...request, offset: 0, snapshot: '' })
+    if (data.branch !== saved.branch || data.head !== saved.tip || data.shallow)
+      throw new HistoryDraftMismatch(
+        'This draft belongs to ' +
+          shortBranch(saved.branch) +
+          ' at ' +
+          short(saved.tip) +
+          '. Reopen that branch and tip, or export the draft to keep the text.',
+      )
+    const missing = new Set(saved.ids)
+    for (const row of data.rows) missing.delete(row.id)
+    // New refs can push unchanged selections beyond their old page in All
+    // branches. Search to the draft format's limit, still on one snapshot.
+    const limit = request.scope === 'all' ? 100000 : saved.count
+    while (missing.size && data.more && data.rows.length < limit) {
+      const page = await api.graph({
+        ...request,
+        offset: data.rows.length,
+        snapshot: data.snapshot,
+      })
+      if (!page.rows.length || page.snapshot !== data.snapshot)
+        throw new Error(
+          'History changed while recovering your draft. Refresh history and retry.',
+        )
+      const rows = page.rows.slice(0, limit - data.rows.length)
+      for (const row of rows) missing.delete(row.id)
+      data.rows.push(...rows)
+      data.more = page.more || rows.length < page.rows.length
+    }
+    const editor = historyEditor.restore(saved, data.rows)
+    if (editor.scope !== 'all') {
+      await historyEditor.readRow(editor, editor.scope)
+    } else if (editor.rows.length === 1) {
+      const full = await historyEditor.readRow(editor, editor.rows[0].id)
+      if (editor.operation === 'split' || editor.paths.size) {
+        editor.files = await historyEditor.splitFiles(full)
+        const current = new Set(
+          editor.files.flatMap((f) => [f.path, f.from]).filter(Boolean),
+        )
+        if (
+          [...editor.paths].some((value) => !current.has(value)) ||
+          editor.files.some(
+            (file) =>
+              file.from &&
+              editor.paths.has(file.from) !== editor.paths.has(file.path),
+          )
+        )
+          throw new HistoryDraftMismatch(
+            'The split files changed. Export your draft and review the file selection again.',
+          )
+      }
+    }
+    clearTimeout(loader)
+    counter++
+    s = {
+      ...initial(),
+      ...request,
+      data,
+      editor,
+      tab: 'edit',
+      search: request.query,
+      searchMode: request.filter || 'loaded',
+      focus: saved.ids[0],
+      selected: new Set(saved.ids),
+      expanded: innerWidth < 990,
+    }
+    if (editor.rows.length === 1) retain(editor.rows[0])
+    index()
   }
   async function discard() {
     return !s.editor || (await api.discardHistory())
@@ -755,8 +827,7 @@ const historyWorkspace = (() => {
       viewport.setAttribute('aria-activedescendant', 'commit-' + s.focus)
     else viewport.removeAttribute('aria-activedescendant')
   }
-  // Remember the requested width while this history is open. A smaller
-  // window only limits the rendered width, so making it wider restores it.
+  // Keep the requested width when the current display can only fit less.
   function sizeInspector(requested) {
     const handle = document.querySelector('#paneDivider')
     if (!handle?.offsetWidth) return
@@ -765,13 +836,13 @@ const historyWorkspace = (() => {
     const max = Math.max(min, split.clientWidth - 320)
     const bounded = (n) => Math.max(min, Math.min(max, Math.round(n)))
     if (requested !== undefined)
-      s.inspectorWidth = requested === null ? null : bounded(requested)
-    if (s.inspectorWidth === null)
+      model.inspectorWidth = requested === null ? null : bounded(requested)
+    if (model.inspectorWidth === null)
       split.style.removeProperty('--inspector-width')
     else
       split.style.setProperty(
         '--inspector-width',
-        bounded(s.inspectorWidth) + 'px',
+        bounded(model.inspectorWidth) + 'px',
       )
     const width = split.querySelector('#inspector').offsetWidth
     handle.setAttribute('aria-valuemin', min)
@@ -797,7 +868,12 @@ const historyWorkspace = (() => {
       if (handle.hasPointerCapture(event.pointerId))
         sizeInspector(origin - event.clientX)
     })
-    handle.addEventListener('dblclick', () => sizeInspector(null))
+    const remember = () => api.inspectorWidth(model.inspectorWidth)
+    handle.addEventListener('lostpointercapture', remember)
+    handle.addEventListener('dblclick', () => {
+      sizeInspector(null)
+      remember()
+    })
     handle.addEventListener('keydown', (event) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return
       const width = Number(handle.getAttribute('aria-valuenow'))
@@ -812,6 +888,7 @@ const historyWorkspace = (() => {
       event.preventDefault()
       event.stopPropagation()
       sizeInspector(sizes[event.key])
+      remember()
     })
   }
   function mount() {
@@ -993,7 +1070,9 @@ const historyWorkspace = (() => {
           epoch === counter &&
           id === s.focus &&
           !model.busy &&
-          model.page === 'history'
+          model.page === 'history' &&
+          s.tab === 'details' &&
+          !s.showBranch
         ) {
           s.issue = error.message
           inspector()
@@ -1098,6 +1177,8 @@ const historyWorkspace = (() => {
     })
   }
   function openEditor(sign = false, many = !sign) {
+    if (model.recoveryDraft)
+      return toast('Recover or discard the earlier draft first.')
     if (s.editor) {
       s.tab = 'edit'
       refresh()
@@ -1117,6 +1198,7 @@ const historyWorkspace = (() => {
         selection.length === 1 ? await api.detail(selection[0].id) : null
       if (fresh) retain(fresh)
       s.editor = historyEditor.create(fresh ? [fresh] : selection, sign)
+      s.editor.dirty = sign
       s.issue = ''
       s.review = null
       s.tab = 'edit'
@@ -1342,8 +1424,10 @@ const historyWorkspace = (() => {
               reset()
               resetPlan()
               s.result = result
-              toast('History updated. The original branch tip is backed up.')
-              await load()
+              await refreshAfterWrite(
+                'History updated. The original branch tip is backed up.',
+                () => load(),
+              )
             } catch (error) {
               s.review = null
               adopt(await api.state())
@@ -1354,7 +1438,8 @@ const historyWorkspace = (() => {
       default:
         if (action.startsWith('diff-'))
           return diffViewer.command(s, action, button, inspector)
-        return historyEditor.command(s, action, button, inspector)
+        historyEditor.command(s, action, button, inspector)
+        if (s.editor?.dirty) scheduleDraft()
     }
   }
   function click(event) {
@@ -1382,7 +1467,10 @@ const historyWorkspace = (() => {
       if (s.searchMode === 'loaded') localFilter()
     }
     if (el.id === 'newBranchName') s.branchName = el.value
-    if (el.closest('#editForm')) historyEditor.input(s, el)
+    if (el.closest('#editForm')) {
+      historyEditor.input(s, el)
+      if (s.editor?.dirty) scheduleDraft()
+    }
     if (el.id === 'diffFind') diffViewer.find(el.value)
   }
   function change(el) {
@@ -1419,7 +1507,10 @@ const historyWorkspace = (() => {
       case 'diffWhitespace':
         return openFiles(false, { ignore: el.checked })
       default:
-        if (el.closest('#editForm')) historyEditor.change(s, el, inspector)
+        if (el.closest('#editForm')) {
+          historyEditor.change(s, el, inspector)
+          if (s.editor?.dirty) scheduleDraft()
+        }
     }
   }
   function submit(form) {
@@ -1439,8 +1530,9 @@ const historyWorkspace = (() => {
         if (await api.branch(s.focus, name)) {
           s.showBranch = false
           s.branchName = ''
-          if (!s.editor) await load()
-          toast('Created ' + name + '. Your checkout is unchanged.')
+          const outcome = 'Created ' + name + '. Your checkout is unchanged.'
+          if (s.editor) toast(outcome)
+          else await refreshAfterWrite(outcome, () => load())
         }
       })
     if (form.id === 'editForm') return command('previewEdit')
@@ -1561,6 +1653,8 @@ const historyWorkspace = (() => {
     key,
     discard,
     changedDraft,
+    snapshot: () => historyEditor.snapshot(s),
+    restoreDraft,
     savedProfileChanged,
     identities: (match) => signingKeys.identities(s.data?.rows || [], match),
     invalidate,

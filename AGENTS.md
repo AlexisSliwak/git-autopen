@@ -45,15 +45,21 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   preload. Keep the public workflow in the desktop app. The historical command
   driver under `tests/support/driver/` exists for regression tests only.
 - Restore a session only after checking the recent folder and its worktree
-  binding. Never restore approval of a rewrite. Imported profiles are drafts.
+  binding. Keep recovery drafts separate from saved work and pending Git
+  transactions. Recheck the branch, tip and selection before recovering edits.
+  Never restore approval of a rewrite. Imported profiles are drafts.
   A path in a file cannot authorize running a program.
 - Keep global preferences separate from repository profiles and recovery data.
   Resetting preferences must preserve both. Record only known action and outcome
   codes with timestamps in diagnostics. Never log IPC values or tool output.
-- Keep update checks optional. Bind downloads to the chosen channel, published
-  GitHub asset and native target. Verify the digest before offering a package and
-  before opening it. Require user action for installation. Keep repository and
-  key data out of network requests.
+- Ask before automatic GitHub checks. Require separate consent for background
+  downloads and honor withdrawal in both channels. Bind downloads to the chosen
+  channel, published asset and native target. Check data compatibility and
+  verify the digest before offering a package and before opening it. Require
+  user action for installation. Keep repository and key data out of requests.
+- Background work must preserve focus, selection and input. Allow cancellation
+  only at safe boundaries. Keep user data on uninstall by default. Confirm
+  deletion separately and restrict it to records owned by that channel.
 
 ## History guarantees
 

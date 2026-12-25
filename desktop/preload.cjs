@@ -44,10 +44,18 @@ for (const name of [
   'exportProfile',
   'importProfile',
   'discardDraft',
+  'saveDraft',
+  'readDraft',
+  'acceptDraft',
+  'recoverProfileOnly',
+  'discardRecovery',
+  'exportDraft',
+  'importDraft',
   'feedback',
   'check',
   'download',
   'cancelUpdate',
+  'later',
   'install',
 ]) {
   methods[name] = async (...args) => {
@@ -59,6 +67,12 @@ for (const name of [
 methods.onUpdate = (receive) => {
   ipcRenderer.on('autopen:update', (_event, update) => receive(update))
 }
+methods.onReading = (receive) => {
+  ipcRenderer.on('autopen:reading', (_event, id) => receive(id))
+}
+methods.cancelRead = (id) => ipcRenderer.send('autopen:cancelRead', id)
+methods.inspectorWidth = (width) =>
+  ipcRenderer.send('autopen:inspectorWidth', width)
 methods.draftChanged = (edited, editingHistory) => {
   ipcRenderer.send(
     'autopen:draftChanged',

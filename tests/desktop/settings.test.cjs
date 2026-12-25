@@ -10,7 +10,11 @@ const {
   defaults,
   decodePreferences,
 } = require('../../desktop/preferences.cjs')
-const { readJSON, writeJSON } = require('../../desktop/storage.cjs')
+const {
+  readJSON,
+  writeJSON,
+  cleanInterruptedWrites,
+} = require('../../desktop/storage.cjs')
 const { Session, layout, windowBounds } = require('../../desktop/session.cjs')
 const { Diagnostics } = require('../../desktop/diagnostics.cjs')
 const {
@@ -30,27 +34,118 @@ async function reopen(file) {
   return settings
 }
 
-test('fresh installs check Stable automatically and respect saved check and notice opt-outs', async (t) => {
+test('fresh installs ask once, default to Stable, and persist both update choices', async (t) => {
   const file = await storage(t)
   const store = await reopen(file)
   assert.equal(store.data.global.channel, 'stable')
-  assert.equal(store.data.global.autoCheck, true)
+  assert.equal(store.needsConsent, true)
+  assert.equal(store.data.global.autoCheck, false)
+  assert.equal(store.data.global.autoDownload, false)
   assert.equal(store.data.global.notify, true)
   await store.change('global', 'channel', 'nightly')
   await store.change('global', 'autoCheck', false)
   const manual = await reopen(file)
+  assert.equal(manual.needsConsent, false)
   assert.equal(manual.data.global.autoCheck, false)
   assert.equal(manual.data.global.notify, true)
   await store.change('global', 'autoCheck', true)
+  await store.change('global', 'autoDownload', true)
   await store.change('global', 'notify', false)
   const next = await reopen(file)
   assert.equal(next.data.global.channel, 'nightly')
   assert.equal(next.data.global.notify, false)
   assert.equal(next.data.global.autoCheck, true)
+  assert.equal(next.data.global.autoDownload, true)
+  assert.equal(next.needsConsent, false)
   await next.change('global', 'channel', 'stable')
   assert.equal((await reopen(file)).data.global.channel, 'stable')
   if (process.platform !== 'win32')
     assert.equal((await fs.stat(file)).mode & 0o777, 0o600)
+})
+
+test('upgrading keeps the older build’s preferences and a reset in either version isolated', async (t) => {
+  const directory = path.dirname(await storage(t))
+  const file = path.join(directory, 'preferences.json')
+  const global = { ...defaults, channel: 'nightly', density: 'compact' }
+  delete global.autoDownload
+  const legacy = {
+    format: 'git-autopen-preferences-v1',
+    global,
+    projects: { [project]: { dates: 'utc' } },
+  }
+  await writeJSON(file, legacy)
+  const store = Preferences.inDirectory(directory)
+  await store.initialize()
+  assert.equal(store.needsConsent, false)
+  assert.equal(store.view(project).effective.dates, 'utc')
+  assert.equal(store.data.global.autoCheck, false)
+  assert.equal(store.data.global.autoDownload, false)
+  assert.deepEqual(await readJSON(file), legacy)
+  const reset = structuredClone(legacy)
+  reset.global.channel = 'stable'
+  reset.global.autoCheck = true
+  await writeJSON(file, reset)
+  const fresh = Preferences.inDirectory(directory)
+  await fresh.initialize()
+  assert.equal(fresh.data.global.channel, 'nightly')
+  assert.equal(fresh.needsConsent, false)
+  await fresh.reset()
+  assert.deepEqual(await readJSON(file), reset)
+  await fs.writeFile(fresh.file, '{')
+  await fresh.initialize()
+  assert.match(fresh.warning, /could not be read/)
+  assert.equal(fresh.data.global.autoCheck, false)
+})
+
+test('an ambiguous older check setting stays off until an explicit choice in the new build', async (t) => {
+  const directory = path.dirname(await storage(t))
+  const file = path.join(directory, 'preferences.json')
+  const global = { ...defaults, autoCheck: true }
+  delete global.autoDownload
+  await writeJSON(file, {
+    format: 'git-autopen-preferences-v1',
+    global,
+    projects: {},
+  })
+  const store = Preferences.inDirectory(directory)
+  await store.initialize()
+  assert.equal(store.needsConsent, true)
+  assert.equal(store.data.global.autoCheck, false)
+  await store.change('global', 'autoCheck', false)
+  await store.initialize()
+  assert.equal(store.needsConsent, false)
+  assert.equal((await readJSON(file)).global.autoCheck, true)
+})
+
+test('legacy default-on checks need consent, while a prior opt-out is remembered', async (t) => {
+  const file = await storage(t)
+  for (const autoCheck of [true, false]) {
+    const global = { ...defaults, autoCheck, notify: false, channel: 'nightly' }
+    assert.throws(
+      () =>
+        decodePreferences({
+          format: 'git-autopen-preferences-v1',
+          global,
+          projects: {},
+        }),
+      /Invalid/,
+    )
+    delete global.autoDownload
+    await writeJSON(file, {
+      format: 'git-autopen-preferences-v1',
+      global,
+      projects: { [project]: { dates: 'utc' } },
+    })
+    const saved = await reopen(file)
+    assert.equal(saved.needsConsent, autoCheck)
+    assert.equal(saved.data.global.autoCheck, false)
+    assert.equal(saved.data.global.autoDownload, false)
+    assert.equal(saved.data.global.channel, 'nightly')
+    assert.equal(saved.data.global.notify, false)
+    assert.equal(saved.view(project).effective.dates, 'utc')
+    await saved.change('global', 'autoCheck', false)
+    assert.equal((await reopen(file)).needsConsent, false)
+  }
 })
 
 test('project choices override global values only in that worktree and inherit future changes again', async (t) => {
@@ -139,7 +234,7 @@ test('simultaneous writers cannot report success for a lost preference change', 
   const file = await storage(t)
   const [first, second] = await Promise.all([reopen(file), reopen(file)])
   const results = await Promise.allSettled([
-    first.change('global', 'autoCheck', false),
+    first.change('global', 'autoCheck', true),
     second.change('global', 'density', 'compact'),
   ])
   const rejected = results.filter((item) => item.status === 'rejected')
@@ -147,12 +242,12 @@ test('simultaneous writers cannot report success for a lost preference change', 
   assert.match(rejected[0].reason.message, /another window/i)
   const saved = await reopen(file)
   const won = results[0].status === 'fulfilled'
-  assert.equal(saved.data.global.autoCheck, !won)
+  assert.equal(saved.data.global.autoCheck, won)
   assert.equal(saved.data.global.density, won ? 'comfortable' : 'compact')
   if (won) await saved.change('global', 'density', 'compact')
-  else await saved.change('global', 'autoCheck', false)
+  else await saved.change('global', 'autoCheck', true)
   const updated = await reopen(file)
-  assert.equal(updated.data.global.autoCheck, false)
+  assert.equal(updated.data.global.autoCheck, true)
   assert.equal(updated.data.global.density, 'compact')
 })
 
@@ -208,8 +303,46 @@ test('invalid imports, oversized files and interrupted writes do not replace exi
   await broken.reset()
   const restored = await reopen(file)
   assert.equal(restored.warning, '')
-  assert.equal(restored.data.global.autoCheck, true)
+  assert.equal(restored.data.global.autoCheck, false)
+  assert.equal(restored.needsConsent, false)
   assert.equal(restored.data.global.notify, true)
+})
+
+test('a newer preferences format cannot be replaced by a reset or import', async (t) => {
+  const file = await storage(t)
+  const newer = { format: 'git-autopen-preferences-v3', projects: { extra: 1 } }
+  await writeJSON(file, newer)
+  const store = await reopen(file)
+  assert.match(store.warning, /newer version/)
+  assert.equal(store.needsConsent, false)
+  assert.equal(store.data.global.autoCheck, false)
+  await assert.rejects(store.reset(), /newer version/)
+  await assert.rejects(store.replace(store.data), /newer version/)
+  assert.deepEqual(await readJSON(file), newer)
+})
+
+test('startup cleanup only removes the channel’s exact temporary files', async (t) => {
+  const dir = path.dirname(await storage(t))
+  const temp = () => '.autopen-' + randomUUID() + '.tmp'
+  const stale = temp()
+  const foreign = [
+    '.autopen-notes.tmp',
+    stale.replace('-4', '-g'),
+    'draft.json',
+  ]
+  const nested = path.join(dir, temp())
+  await fs.mkdir(nested)
+  for (const name of [stale, ...foreign])
+    await fs.writeFile(path.join(dir, name), 'draft')
+  await fs.writeFile(path.join(nested, stale), 'keep')
+  const alias = path.join(dir, 'alias')
+  await fs.symlink(nested, alias, 'junction')
+  await assert.rejects(cleanInterruptedWrites(alias))
+  await cleanInterruptedWrites(dir)
+  await assert.rejects(fs.stat(path.join(dir, stale)), { code: 'ENOENT' })
+  for (const name of foreign)
+    assert.equal(await fs.readFile(path.join(dir, name), 'utf8'), 'draft')
+  assert.equal(await fs.readFile(path.join(nested, stale), 'utf8'), 'keep')
 })
 
 test('imports reject directories, malformed UTF-8 and links to unrelated files', async (t) => {
@@ -362,6 +495,7 @@ test('session stores the last safe view, sidebar state and normal bounds, exclud
     page: 'settings',
     section: 'updates',
     collapsed: true,
+    inspectorWidth: 455,
     review: 'forged approval',
   })
   await session.save(win, repository)
@@ -370,6 +504,12 @@ test('session stores the last safe view, sidebar state and normal bounds, exclud
   assert.deepEqual(next.bounds, normal)
   assert.equal(next.maximized, true)
   assert.equal(next.layout.collapsed, true)
+  assert.equal(next.layout.inspectorWidth, 455)
+  for (const bad of [0, -1, 1e8, '455', 450.1])
+    assert.equal(
+      layout({ ...next.layout, inspectorWidth: bad }).inspectorWidth,
+      null,
+    )
   assert.equal(next.layout.section, 'updates')
   assert.deepEqual(next.repository, repository)
   assert.ok(!(await fs.readFile(file, 'utf8')).includes('forged approval'))

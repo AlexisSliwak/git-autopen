@@ -108,7 +108,7 @@ The following conditions stop a rewrite.
 - A merge, cherry-pick, revert, rebase, `am`, sequenced operation, or bisect is in progress, even if the worktree is clean.
 - The repository is shallow.
 - Replacement objects or legacy grafts are active.
-- A commit has an unsupported header beginning with `gpgsig`.
+- A commit inspected during planning has an unsupported header beginning with `gpgsig`.
 - An affected nonmatching descendant already has a commit signature.
 - Changing a tagged parent would invalidate an embedded signed merge tag.
 - Signing or editing would accidentally collapse distinct commits on different paths through a merge.
@@ -138,11 +138,28 @@ If a rewrite was interrupted, Git may already have completed the transaction. Re
 
 ## Implementation
 
-The planner reads a parent-first revision walk in batches of up to 128 IDs and
-tracks which parents have changed. Selective editing binds the reviewed request, original profile, affected IDs and signature actions to a digest. The signer comes from the same profile snapshot, which the engine checks again before moving the branch. It reconstructs split and reordered trees in memory and checks the final tree before publishing. The graph reads bounded pages against a snapshot of the selected refs and query.
+The desktop runs separate `autopen-engine serve` workers for commit details and
+other frequent reads, including previews. A worker checks the repository binding
+before reusing a session and its object reader. Read workers reject writes.
+Writes run in fresh processes and retire both read workers. The graph reads
+bounded pages against a snapshot of the selected refs and query.
 
-The persistent `git cat-file --batch-command --buffer` reader queues up to 128 requests. Signing previews retain headers and drain messages. Editing reads full bytes for selected transformations. Apply rereads the commits that need to change.
-Both paths check the object ID, announced length and separator.
+Branch-wide signing walks the complete history parent first. For selective edits,
+the planner can read the tip directly when it is the only commit to edit.
+Otherwise it can start at a selected commit or the oldest commit in a structural
+range and follow descendants to the tip. For multiple selections it can exclude
+history before a common ancestor. It falls back to the full walk when it cannot
+safely narrow the range. It checks branch membership and binds the request,
+profile, affected IDs and signature actions to the review digest. Apply rechecks
+the profile and final tree before publication.
+
+The persistent `git cat-file --batch-command --buffer` reader queues up to 128
+requests and checks each object ID, length and separator. Signing previews retain
+headers and drain messages, then reread signed matches for verification. Edits
+read full commits for selected transformations. Apply rereads changed commits.
+For a single truncated preview with more than 1 MiB left to read, the engine
+closes the reader and starts a new one on demand. This avoids reading the rest
+of a large object just to reach the next request.
 
 `src/history/commit.rs` rebuilds headers in the owned commit buffer. It preserves
 non-UTF-8 data, folded and valueless unknown headers, unchanged parent spelling,

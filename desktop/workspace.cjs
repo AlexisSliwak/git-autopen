@@ -4,11 +4,30 @@ const { createHash } = require('node:crypto')
 const { access, readFile, unlink, stat } = require('node:fs/promises')
 const { constants } = require('node:fs')
 const path = require('node:path')
+const { tmpdir } = require('node:os')
 const history = require('./history.cjs')
 const { readJSON, writeJSON } = require('./storage.cjs')
 const exec = promisify(execFile)
 
-async function engineEnvironment() {
+let cachedEnvironment
+function engineEnvironment() {
+  const git = process.env.GIT_AUTOPEN_GIT
+  const search = process.env.PATH
+  if (
+    !cachedEnvironment ||
+    cachedEnvironment.git !== git ||
+    cachedEnvironment.search !== search
+  ) {
+    const promise = findEngineEnvironment().then(Object.freeze)
+    cachedEnvironment = { git, search, promise }
+    promise.catch(() => {
+      if (cachedEnvironment?.promise === promise) cachedEnvironment = undefined
+    })
+  }
+  return cachedEnvironment.promise
+}
+
+async function findEngineEnvironment() {
   const env = { ...process.env }
   // A desktop folder selection must remain authoritative when launched from a Git hook or a shell.
   for (const name of Object.keys(env)) {
@@ -53,7 +72,37 @@ async function engineEnvironment() {
 
 class ReadLimitError extends Error {}
 
-// Only cancelable reads own a process group. Stopping the engine alone would
+const maxBuffer = 16 * 1024 * 1024
+const limitError = () =>
+  new ReadLimitError(
+    'Engine output exceeds the read limit of 16 MiB. Try a narrower query.',
+  )
+
+function killTree(child) {
+  const windows = process.platform === 'win32'
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+  if (windows) {
+    const root = process.env.SystemRoot
+    if (!root || !path.isAbsolute(root)) return child.kill()
+    const kill = path.join(root, 'System32', 'taskkill.exe')
+    execFile(
+      kill,
+      ['/PID', String(child.pid), '/T', '/F'],
+      { windowsHide: true },
+      (err) => {
+        if (err) child.kill()
+      },
+    )
+  } else {
+    try {
+      process.kill(-child.pid, 'SIGTERM')
+    } catch {
+      child.kill()
+    }
+  }
+}
+
+// Cancelable reads own a process group. Stopping the engine alone would
 // leave a long Git search running after every retry. Writes still use execFile.
 function startRead(executable, args, options) {
   const { signal, cwd, env, maxBuffer, timeout } = options
@@ -70,27 +119,7 @@ function startRead(executable, args, options) {
     const stop = (error) => {
       if (failure) return
       failure = error
-      if (!child.pid || child.exitCode !== null || child.signalCode !== null)
-        return
-      if (windows) {
-        const root = process.env.SystemRoot
-        if (!root || !path.isAbsolute(root)) return child.kill()
-        const kill = path.join(root, 'System32', 'taskkill.exe')
-        execFile(
-          kill,
-          ['/PID', String(child.pid), '/T', '/F'],
-          { windowsHide: true },
-          (err) => {
-            if (err) child.kill()
-          },
-        )
-      } else {
-        try {
-          process.kill(-child.pid, 'SIGTERM')
-        } catch {
-          child.kill()
-        }
-      }
+      killTree(child)
     }
     const cancel = () => stop(signal.reason)
     signal.addEventListener('abort', cancel, { once: true })
@@ -108,12 +137,7 @@ function startRead(executable, args, options) {
       stream.on('data', (chunk) => {
         if (failure) return
         size += chunk.length
-        if (size > maxBuffer)
-          stop(
-            new ReadLimitError(
-              'Engine output exceeds the read limit of 16 MiB. Try a narrower query.',
-            ),
-          )
+        if (size > maxBuffer) stop(limitError())
         else chunks.push(chunk)
       })
       return () => Buffer.concat(chunks).toString('utf8')
@@ -139,8 +163,207 @@ function startRead(executable, args, options) {
   return result
 }
 
-function nativeEngine(executable, readSignal = () => undefined) {
-  return async (cwd, action, ...args) => {
+function requestFrame(args, input) {
+  const parts = [...args, input ?? ''].map((value) => Buffer.from(value))
+  const size = parts.reduce((total, part) => total + 4 + part.length, 4)
+  if (size > maxBuffer) throw limitError()
+  const frame = Buffer.allocUnsafe(size + 4)
+  frame.writeUInt32BE(size)
+  let offset = frame.writeUInt32BE(args.length, 4)
+  for (const part of parts) {
+    offset = frame.writeUInt32BE(part.length, offset)
+    offset += part.copy(frame, offset)
+  }
+  return frame
+}
+
+// One outstanding frame per pipe. A canceled or malformed frame retires the
+// whole process group so its remaining bytes cannot reach a later request.
+class ReadWorker {
+  queue = Promise.resolve()
+  generation = 0
+
+  constructor(executable) {
+    this.executable = executable
+  }
+
+  request(args, input, options) {
+    const generation = this.generation
+    const response = this.queue.then(() => {
+      options.signal?.throwIfAborted()
+      if (generation !== this.generation) throw new Error('Repository closed.')
+      const frame = requestFrame(args, input)
+      if (this.child && this.env !== options.env) this.retire()
+      if (!this.child) this.start(options.env)
+      return this.exchange(frame, options)
+    })
+    this.queue = response.catch(() => {})
+    return response
+  }
+
+  start(env) {
+    const child = spawn(this.executable, ['serve'], {
+      cwd: tmpdir(),
+      env,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    })
+    this.env = env
+    this.child = child
+    this.closed = new Promise((resolve) => child.once('close', resolve))
+    const fail = (error) => {
+      if (child === this.child) this.retire(error)
+    }
+    child.on('error', fail)
+    for (const stream of [child.stdin, child.stdout, child.stderr])
+      stream.on('error', fail)
+    child.stdout.on('data', (bytes) => {
+      if (child !== this.child) return
+      if (this.pending) this.pending.receive(bytes)
+      else fail(new Error('Unexpected engine output.'))
+    })
+    child.stderr.on('data', (bytes) => {
+      if (child === this.child) this.pending?.diagnostic(bytes)
+    })
+    child.once('close', (code) => {
+      fail(
+        Object.assign(new Error('Engine read failed.'), {
+          code,
+          stderr: this.pending?.stderr(),
+        }),
+      )
+    })
+  }
+
+  exchange(frame, { signal, timeout }) {
+    return new Promise((resolve, reject) => {
+      const header = Buffer.alloc(5)
+      let received = 0
+      let payload
+      const diagnostics = []
+      let size = 0
+      const cancel = () => this.retire(signal.reason)
+      const timer =
+        timeout &&
+        setTimeout(
+          () =>
+            this.retire(
+              Object.assign(new Error('Read timed out.'), { killed: true }),
+            ),
+          timeout,
+        )
+      const finish = (error) => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', cancel)
+        this.pending = null
+        if (error) reject(error)
+        else resolve(payload.toString('utf8'))
+      }
+      this.pending = {
+        finish,
+        stderr: () => Buffer.concat(diagnostics).toString('utf8'),
+        diagnostic: (bytes) => {
+          size += bytes.length
+          if (size > maxBuffer) this.retire(limitError())
+          else diagnostics.push(bytes)
+        },
+        receive: (bytes) => {
+          if (!payload) {
+            const n = bytes.copy(header, received)
+            received += n
+            if (received < 5) return
+            const length = header.readUInt32BE(1)
+            if (length > maxBuffer) return this.retire(limitError())
+            if (header[0] !== 0 && header[0] !== 2)
+              return this.retire(new Error('Invalid engine status.'))
+            payload = Buffer.allocUnsafe(length)
+            received = 0
+            bytes = bytes.subarray(n)
+          }
+          if (bytes.length > payload.length - received)
+            return this.retire(new Error('Unexpected engine output.'))
+          received += bytes.copy(payload, received)
+          if (received === payload.length) {
+            if (header[0] === 2)
+              finish(
+                Object.assign(new Error('Engine read failed.'), {
+                  code: 2,
+                  stderr: payload.toString('utf8'),
+                }),
+              )
+            else finish()
+          }
+        },
+      }
+      signal?.addEventListener('abort', cancel, { once: true })
+      this.child.stdin.write(frame)
+    })
+  }
+
+  retire(error) {
+    const child = this.child
+    if (!child) return this.closed
+    this.child = null
+    const pending = this.pending
+    // A cancelled read releases the main process for the next action. Wait
+    // for the child to exit before reporting cancellation or starting a retry.
+    if (pending)
+      this.closed.then(() =>
+        pending.finish(error ?? new Error('Repository closed.')),
+      )
+    if (error || child.stdin.writableLength) killTree(child)
+    else child.stdin.end()
+    return this.closed
+  }
+
+  close() {
+    this.generation++
+    return this.retire(this.pending && new Error('Repository closed.'))
+  }
+}
+
+const reads = new Set([
+  'inspect',
+  'detail',
+  'graph',
+  'diff',
+  'tree',
+  'blob',
+  'blame',
+  'resolve',
+  'reflog',
+  'stashes',
+  'relation',
+  'backups',
+  'verify',
+  'preview',
+  'edit-preview',
+  'reverse-preview',
+  'keys',
+  'discover-keys',
+  'outcome',
+  'branch-tip',
+])
+const writes = new Set([
+  'apply',
+  'edit-apply',
+  'reverse-apply',
+  'configure',
+  'branch',
+  'recover',
+])
+
+function nativeEngine(
+  executable,
+  readSignal = () => undefined,
+  { persistent = false } = {},
+) {
+  const detailWorker = new ReadWorker(executable)
+  const readWorker = new ReadWorker(executable)
+  let stopped = false
+  let generation = 0
+  const engine = async (cwd, action, ...args) => {
+    const current = generation
     // Commit detail reads can overlap a foreground request.
     const signal = action === 'detail' ? undefined : readSignal()
     const env = await engineEnvironment()
@@ -148,31 +371,42 @@ function nativeEngine(executable, readSignal = () => undefined) {
     try {
       const editing = action === 'edit-preview' || action === 'edit-apply'
       const input = editing ? args.pop() : null
-      const start = signal ? startRead : exec
-      const processResult = start(executable, [action, ...args], {
+      const options = {
         cwd,
         env,
         signal,
         encoding: 'utf8',
         windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
+        maxBuffer,
         ...(action === 'discover-keys' ? { timeout: 20000 } : {}),
-      })
-      if (editing) {
-        // An early refusal can close the pipe. Prefer the engine's actionable
-        // error in that case. A short write can never count as a valid preview.
-        let pipeError
-        processResult.child.stdin.once('error', (error) => {
-          pipeError = error
-        })
-        processResult.child.stdin.end(input)
-        const result = await processResult
-        if (pipeError) throw pipeError
-        stdout = result.stdout
+      }
+      if (persistent && reads.has(action)) {
+        if (stopped || generation !== current)
+          throw new Error('Repository closed.')
+        if (action === 'inspect' && !args.length) detailWorker.close()
+        const worker = action === 'detail' ? detailWorker : readWorker
+        stdout = await worker.request([cwd, action, ...args], input, options)
       } else {
-        stdout = (await processResult).stdout
+        const start = signal && !writes.has(action) ? startRead : exec
+        if (writes.has(action)) delete options.signal
+        const processResult = start(executable, [action, ...args], options)
+        if (editing) {
+          // An early refusal can close the pipe. Prefer the engine's actionable
+          // error in that case. A short write can never count as a valid preview.
+          let pipeError
+          processResult.child.stdin.once('error', (error) => {
+            pipeError = error
+          })
+          processResult.child.stdin.end(input)
+          const result = await processResult
+          if (pipeError) throw pipeError
+          stdout = result.stdout
+        } else {
+          stdout = (await processResult).stdout
+        }
       }
     } catch (error) {
+      if (signal?.aborted && !writes.has(action)) throw signal.reason
       if (error instanceof ReadLimitError) throw error
       if (error.code === 2 && error.stderr?.trim())
         throw new Error(error.stderr.trim())
@@ -190,12 +424,23 @@ function nativeEngine(executable, readSignal = () => undefined) {
           : 'The signing engine could not complete this operation. ' +
               (error.stderr?.trim() || error.code || ''),
       )
+    } finally {
+      if (persistent && writes.has(action)) await engine.close()
     }
     if (!stdout) return []
     if (!stdout.endsWith('\0'))
       throw new Error('The signing engine returned an incomplete response.')
     return stdout.slice(0, -1).split('\0')
   }
+  engine.close = () => {
+    generation++
+    return Promise.all([detailWorker.close(), readWorker.close()])
+  }
+  engine.stop = () => {
+    stopped = true
+    return engine.close()
+  }
+  return engine
 }
 
 function recoveryPath(storage, dir) {

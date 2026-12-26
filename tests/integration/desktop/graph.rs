@@ -42,6 +42,7 @@ fn navigator_reads_only_local_snapshot_files_and_head_movements() {
             .chunks_exact(5)
             .find(|f| f[3] == "directory")
             .unwrap();
+        assert_eq!(folder[0], "040000");
         assert_eq!(folder[1], "tree");
         let files = fields(engine(&c, &["tree", &folder[2]]));
         let read = |name: &str| {
@@ -456,4 +457,281 @@ fn graph_pages_reject_changed_snapshots_and_bound_untrusted_commit_messages() {
         &engine(&c, &["graph", "--all", "date", "", "", "0", ""]),
         "invalid object ID",
     );
+}
+
+fn frame(args: &[&str], input: &[u8]) -> Vec<u8> {
+    let mut body = (args.len() as u32).to_be_bytes().to_vec();
+    for field in args.iter().map(|arg| arg.as_bytes()).chain([input]) {
+        body.extend((field.len() as u32).to_be_bytes());
+        body.extend(field);
+    }
+    let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+    bytes.extend(body);
+    bytes
+}
+
+fn exchange(child: &mut std::process::Child, frame: &[u8], status: u8) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let input = child.stdin.as_mut().unwrap();
+    input.write_all(&frame[..2]).unwrap();
+    input.write_all(&frame[2..]).unwrap();
+    let output = child.stdout.as_mut().unwrap();
+    let mut header = [0; 5];
+    output.read_exact(&mut header).unwrap();
+    let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+    assert!(len <= 16 * 1024 * 1024);
+    let mut payload = vec![0; len];
+    output.read_exact(&mut payload).unwrap();
+    assert_eq!(header[0], status, "{}", String::from_utf8_lossy(&payload));
+    payload
+}
+
+#[test]
+fn serve_reuses_the_bound_reader_recovers_from_errors_and_releases_the_folder() {
+    use std::process::Stdio;
+    let c = TestContext::configured("author");
+    let base = edits::commit_file(&c, "folder/text", b"first", "base");
+    let tip = edits::commit_file(&c, "folder/text", &vec![b'x'; 300_000], "updated");
+    let blob = c.rev_parse("HEAD:folder/text");
+    let tree = c.rev_parse("HEAD^{tree}");
+    let cwd = c.repository.to_str().unwrap();
+    let id = &open(&c, &c.repository)[0];
+    let trace = c.root.join("serve.trace");
+    let mut child = desktop(&c, &c.root)
+        .arg("serve")
+        .env("GIT_TRACE", &trace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = |args: &[&str]| {
+        let mut fields = vec![cwd, args[0], id];
+        fields.extend_from_slice(&args[1..]);
+        frame(&fields, &[])
+    };
+    let inspect = exchange(&mut child, &frame(&[cwd, "inspect"], &[]), 0);
+    assert_eq!(
+        inspect,
+        desktop(&c, &c.repository).arg("inspect").run().stdout
+    );
+    for args in [
+        vec!["detail", &tip],
+        vec!["graph", "head", "topo", "", "", "0", ""],
+        vec!["blob", &blob],
+        vec!["tree", &tree],
+        vec!["diff", &base, &tip, "exact", "3"],
+        vec!["relation", &base, &tip],
+        vec!["resolve", &tip[..10]],
+        vec!["verify", &base, &tip, &base],
+        vec!["preview"],
+    ] {
+        let expected = engine(&c, &args);
+        assert_success(&expected, "one-shot read");
+        for _ in 0..2 {
+            assert_eq!(exchange(&mut child, &request(&args), 0), expected.stdout);
+        }
+    }
+    let log = fs::read_to_string(&trace).unwrap();
+    assert_eq!(log.matches("git version").count(), 1);
+    assert_eq!(log.matches("--show-toplevel").count(), 1);
+    assert_eq!(log.matches("cat-file --batch-command").count(), 1);
+    let error = exchange(&mut child, &request(&["tree", &blob]), 2);
+    assert!(String::from_utf8_lossy(&error).contains("not a tree"));
+    let detail = request(&["detail", &tip]);
+    assert!(!exchange(&mut child, &detail, 0).is_empty());
+    assert_eq!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .matches("cat-file --batch-command")
+            .count(),
+        2
+    );
+    // A single large preview may abandon its unread tail. The following
+    // request must open a fresh reader and see no bytes from that object.
+    let file = c.root.join("large-blob");
+    fs::write(&file, vec![b'x'; 4 * 1024 * 1024]).unwrap();
+    let oid = stdout_text(
+        &c.git(["hash-object", "-w", "--no-filters"])
+            .arg(file)
+            .checked("store large blob"),
+    );
+    let blob = ["blob", oid.trim()];
+    let expected = fields(engine(&c, &blob));
+    assert_eq!(&expected[..3], ["4194304", "1", "0"]);
+    assert_eq!(expected[3], "x".repeat(256 * 1024));
+    assert_eq!(
+        exchange(&mut child, &request(&blob), 0),
+        engine(&c, &blob).stdout
+    );
+    assert_eq!(
+        exchange(&mut child, &detail, 0),
+        engine(&c, &["detail", &tip]).stdout
+    );
+    assert_eq!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .matches("cat-file --batch-command")
+            .count(),
+        3
+    );
+    let invalid = frame(&[cwd, "edit-preview", id], b"not an edit");
+    assert!(String::from_utf8_lossy(&exchange(&mut child, &invalid, 2)).contains("Invalid edit"));
+    assert!(!exchange(&mut child, &detail, 0).is_empty());
+    assert!(exchange(&mut child, &frame(&[cwd, "close"], &[]), 0).is_empty());
+    let moved = c.root.join("moved");
+    fs::rename(&c.repository, &moved).unwrap();
+    fs::rename(&moved, &c.repository).unwrap();
+    assert!(!exchange(&mut child, &detail, 0).is_empty());
+    // A replacement must be detected even with both caches warm.
+    fs::rename(&c.repository, &moved).unwrap();
+    fs::create_dir(&c.repository).unwrap();
+    c.git_ok(["init", "-b", "main"]);
+    let changed = exchange(&mut child, &detail, 2);
+    assert!(String::from_utf8_lossy(&changed).contains("repository folder changed"));
+    assert!(!exchange(&mut child, &frame(&[cwd, "inspect"], &[]), 0).is_empty());
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn serve_rejects_branch_creation_and_preserves_the_read_session() {
+    use std::process::Stdio;
+    let c = TestContext::new();
+    let base = c.commit("original", MATCHING, MATCHING);
+    let tip = c.commit("one", MATCHING, MATCHING);
+    let backup = "refs/git-autopen/backups/1-2/main";
+    c.git_ok(["update-ref", backup, &base]);
+    let cwd = c.repository.to_str().unwrap();
+    let id = &open(&c, &c.repository)[0];
+    let trace = c.root.join("reverse.trace");
+    let mut child = desktop(&c, &c.root)
+        .arg("serve")
+        .env("GIT_TRACE", &trace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let detail = frame(&[cwd, "detail", id, &tip], &[]);
+    let before = exchange(&mut child, &detail, 0);
+    let refs = c.git_ok(["show-ref"]).stdout;
+    let create = frame(&[cwd, "branch", id, &tip, "from-worker"], &[]);
+    let error = exchange(&mut child, &create, 2);
+    assert!(String::from_utf8_lossy(&error).contains("read-only"));
+    assert_eq!(c.git_ok(["show-ref"]).stdout, refs);
+    assert_eq!(exchange(&mut child, &detail, 0), before);
+    let reverse = ["reverse-preview", "refs/heads/main", &tip, backup, &base];
+    let mut fields = vec![cwd, reverse[0], id];
+    fields.extend_from_slice(&reverse[1..]);
+    let expected = engine(&c, &reverse);
+    assert_success(&expected, "one-shot undo preview");
+    for _ in 0..2 {
+        assert_eq!(
+            exchange(&mut child, &frame(&fields, &[]), 0),
+            expected.stdout
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(trace)
+            .unwrap()
+            .matches("cat-file --batch-command")
+            .count(),
+        1
+    );
+    assert_eq!(c.git_ok(["show-ref"]).stdout, refs);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+
+    assert_success(&engine(&c, &["branch", &tip, "from-worker"]), "fresh write");
+    assert_eq!(c.rev_parse("refs/heads/from-worker"), tip);
+}
+
+#[test]
+fn serve_rejects_invalid_frames_without_losing_the_next_request() {
+    use std::process::Stdio;
+    let c = TestContext::new();
+    let mut child = desktop(&c, &c.root)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut invalid = frame(&["", "close"], &[]);
+    invalid[16] = 0xff;
+    for bad in [
+        vec![0; 4],
+        vec![0, 0, 0, 4, 255, 255, 255, 255],
+        invalid,
+        frame(&["", "close"], b"extra"),
+        frame(&["", "cl\0ose"], &[]),
+    ] {
+        assert!(
+            String::from_utf8_lossy(&exchange(&mut child, &bad, 2)).contains("Invalid desktop")
+        );
+    }
+    assert!(exchange(&mut child, &frame(&["", "close"], &[]), 0).is_empty());
+    exchange(&mut child, &(16_777_217u32.to_be_bytes()), 2);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn serve_refuses_a_retargeted_worktree_even_when_the_old_directories_survive() {
+    use std::process::Stdio;
+    let c = TestContext::new();
+    let tip = c.commit("main", MATCHING, MATCHING);
+    let linked = c.root.join("linked");
+    let other = c.root.join("other");
+    for path in [&linked, &other] {
+        c.git(["worktree", "add", "--detach"])
+            .arg(path)
+            .checked("create worktree");
+    }
+    let binding = &open(&c, &linked)[0];
+    let request = frame(&[linked.to_str().unwrap(), "detail", binding, &tip], &[]);
+    let mut child = desktop(&c, &c.root)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    exchange(&mut child, &request, 0);
+    fs::copy(other.join(".git"), linked.join(".git")).unwrap();
+    let error = exchange(&mut child, &request, 2);
+    assert!(String::from_utf8_lossy(&error).contains("repository folder changed"));
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn tree_display_matches_git_modes_and_clips_at_the_ls_tree_byte_budget() {
+    let c = TestContext::new();
+    let mut raw = Vec::new();
+    for entry in ["100664 a", "100770 b", "40000 c", "120000 d", "160000 e"] {
+        raw.extend(entry.as_bytes());
+        raw.push(0);
+        raw.extend([0x11; 20]);
+    }
+    let write = |raw: &[u8]| {
+        let output = c
+            .git(["hash-object", "-w", "--literally", "-t", "tree", "--stdin"])
+            .checked_with_input(raw, "write tree");
+        stdout_text(&output).trim().to_owned()
+    };
+    let tree = write(&raw);
+    let listing = fields(engine(&c, &["tree", &tree]));
+    let records = listing[1..]
+        .chunks_exact(5)
+        .map(|row| format!("{} {} {}\t{}\0", row[0], row[1], row[2], row[3]))
+        .collect::<String>();
+    assert_eq!(
+        records.as_bytes(),
+        c.git_ok(["ls-tree", "-z", &tree]).stdout
+    );
+    // The raw object fits, but rendering the OID and kind crosses 2 MiB.
+    raw.extend(b"100644 ");
+    raw.resize(2 * 1024 * 1024 - 21, b'z');
+    raw.push(0);
+    raw.extend([0x22; 20]);
+    let clipped = fields(engine(&c, &["tree", &write(&raw)]));
+    assert_eq!(clipped[0], "1");
+    assert_eq!(&clipped[1..], &listing[1..]);
 }

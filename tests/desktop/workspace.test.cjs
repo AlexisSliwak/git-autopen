@@ -71,34 +71,60 @@ test('cancelable reads preserve engine framing, refusals and output limits', asy
   assert.deepEqual(await fs.readdir(root), [])
 })
 
-test('canceling an engine read also stops the child doing the work', async (t) => {
-  const { root } = await workspace(t)
-  const controller = new AbortController()
-  const execute = nativeEngine(process.execPath, () => controller.signal)
-  // A child with independent stdio keeps running if only its parent is killed.
-  const worker = `
-    const fs = require('node:fs')
-    fs.writeFileSync('started', '')
-    setTimeout(() => fs.writeFileSync('finished', ''), 1000)
-  `
-  const running = execute(
-    root,
-    '--eval',
-    `
-    require('node:child_process').spawn(process.execPath,
-      ['--eval', ${JSON.stringify(worker)}], { stdio: 'ignore' })
-  `,
-  )
-  const stopped = assert.rejects(running)
-  for (let n = 0; n < 200; n++) {
-    if ((await fs.readdir(root)).includes('started')) break
-    await delay(25)
+// The grandchild owns this connection independently of its parent and stdio.
+// Kill latency varies under load. A leaked child keeps the connection open.
+async function readProbe(t, root) {
+  const endpoint =
+    process.platform === 'win32'
+      ? path.join('\\\\.\\pipe', path.basename(root))
+      : path.join(root, 'live.sock')
+  const started = Promise.withResolvers()
+  const closed = Promise.withResolvers()
+  const server = require('node:net').createServer((socket) => {
+    server.close()
+    t.after(() => socket.destroy())
+    socket.on('error', (error) => {
+      if (error.code !== 'ECONNRESET') closed.reject(error)
+    })
+    socket.once('close', closed.resolve)
+    started.resolve()
+  })
+  t.after(() => {
+    if (server.listening) server.close()
+  })
+  server.listen(endpoint)
+  await require('node:events').once(server, 'listening')
+  return {
+    code: 'require("node:net").connect(' + JSON.stringify(endpoint) + ')',
+    started: started.promise,
+    closed: closed.promise,
   }
-  controller.abort()
-  await stopped
-  await delay(1200)
-  assert.deepEqual(await fs.readdir(root), ['started'])
-})
+}
+
+test(
+  'canceling an engine read also stops the child doing the work',
+  { timeout: 20000 },
+  async (t) => {
+    const { root } = await workspace(t)
+    const controller = new AbortController()
+    const execute = nativeEngine(process.execPath, () => controller.signal)
+    const worker = await readProbe(t, root)
+    const running = execute(
+      root,
+      '--eval',
+      `
+    require('node:child_process').spawn(process.execPath,
+      ['--eval', ${JSON.stringify(worker.code)}], { stdio: 'ignore' })
+  `,
+    )
+    const stopped = assert.rejects(running)
+    await worker.started
+    controller.abort()
+    await stopped
+    await worker.closed
+    assert.deepEqual(await fs.readdir(root), [])
+  },
+)
 
 async function workspace(t, graph = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'autopen-window-'))
@@ -756,4 +782,136 @@ test('an invalid explicit Git path is actionable and never falls back to PATH', 
     process.env.GIT_AUTOPEN_GIT = invalid
     await assert.rejects(engineEnvironment(), /GIT_AUTOPEN_GIT.*absolute path/)
   }
+})
+
+test(
+  'persistent reads serialize frames, isolate detail, and restart after cancellation, limits and writes',
+  { timeout: 30000 },
+  async (t) => {
+    let execute
+    t.after(() => execute?.stop())
+    const { root } = await workspace(t)
+    const repo = path.join(root, 'repo')
+    await fs.mkdir(repo)
+    // Node runs "serve" in the neutral temporary directory. A one-shot write
+    // instead runs its action in the chosen working tree.
+    const variable = process.platform === 'win32' ? 'TEMP' : 'TMPDIR'
+    const previous = process.env[variable]
+    process.env[variable] = root
+    t.after(() => {
+      if (previous === undefined) delete process.env[variable]
+      else process.env[variable] = previous
+    })
+    await fs.writeFile(
+      path.join(repo, 'branch'),
+      'process.stdout.write("one-shot\\0")',
+    )
+    const worker = await readProbe(t, root)
+    await fs.writeFile(
+      path.join(root, 'serve'),
+      String.raw`
+    const { spawn } = require('node:child_process')
+    let data = Buffer.alloc(0)
+    process.stdin.on('data', chunk => {
+      data = Buffer.concat([data, chunk])
+      if (data.length < 4 || data.length < 4 + data.readUInt32BE()) return
+      if (data.length !== 4 + data.readUInt32BE()) process.exit(1)
+      let offset = 8
+      const parts = []
+      for (let i = 0; i <= data.readUInt32BE(4); i++) {
+        const n = data.readUInt32BE(offset)
+        offset += 4
+        parts.push(data.toString('utf8', offset, offset+n))
+        offset += n
+      }
+      data = Buffer.alloc(0)
+      const [cwd, action, binding, value] = parts
+      if (value === 'stop') {
+        spawn(process.execPath, ['--eval',
+          ${JSON.stringify(worker.code)}
+        ], {cwd, stdio:'ignore'})
+        return
+      }
+      if (value === 'timeout') return
+      if (value === 'crash') process.exit(1)
+      const header = Buffer.alloc(5)
+      const text = value === 'error' ? 'Original refusal' : [process.pid,action,value,''].join('\0')
+      header[0] = value === 'error' ? 2 : 0
+      header.writeUInt32BE(value === 'large' ? 16777217 : Buffer.byteLength(text),1)
+      process.stdout.write(header.subarray(0,2))
+      setImmediate(() => {
+        process.stdout.write(header.subarray(2))
+        if (value !== 'large') process.stdout.write(text)
+      })
+    })
+  `,
+    )
+    let controller = new AbortController()
+    execute = nativeEngine(process.execPath, () => controller.signal, {
+      persistent: true,
+    })
+    const run = (action, value) => execute(repo, action, binding, value)
+    const [pid] = await run('graph', 'first')
+    const [detail] = await run('detail', 'first')
+    assert.notEqual(pid, detail)
+    const values = ['Zoë', '東京', 'x'.repeat(128 * 1024)]
+    assert.deepEqual(
+      await Promise.all(values.map((value) => run('edit-preview', value))),
+      values.map((value) => [pid, 'edit-preview', value]),
+    )
+    await assert.rejects(run('graph', 'error'), { message: 'Original refusal' })
+    const stopped = assert.rejects(run('graph', 'stop'), { name: 'AbortError' })
+    await worker.started
+    assert.deepEqual(await run('detail', 'live'), [detail, 'detail', 'live'])
+    controller.abort()
+    await stopped
+    assert.throws(() => process.kill(Number(pid), 0), { code: 'ESRCH' })
+    await worker.closed
+    controller = new AbortController()
+    const [next] = await run('graph', 'again')
+    assert.notEqual(next, pid)
+    await assert.rejects(run('graph', 'large'), /exceeds the read limit/)
+    assert.notEqual((await run('graph', 'fresh'))[0], next)
+    await assert.rejects(run('graph', 'crash'), /could not complete/)
+    const [beforeTimeout] = await run('graph', 'new')
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const timedOut = assert.rejects(
+      run('discover-keys', 'timeout'),
+      /Key discovery timed out/,
+    )
+    await delay(10)
+    t.mock.timers.tick(20000)
+    t.mock.timers.reset()
+    await timedOut
+    const [fresh] = await run('graph', 'new')
+    assert.notEqual(fresh, beforeTimeout)
+    assert.deepEqual(await run('branch', 'topic'), ['one-shot'])
+    assert.notEqual((await run('graph', 'new'))[0], fresh)
+    assert.notEqual((await run('detail', 'new'))[0], detail)
+    await execute.close()
+    const [last] = await run('detail', 'reopened')
+    assert.ok(last)
+    await execute.stop()
+    await assert.rejects(run('detail', 'closed'))
+    assert.deepEqual(await fs.readdir(repo), ['branch'])
+  },
+)
+
+test('engine environment is shared only while Git and the search path match', async (t) => {
+  const search = process.env.PATH
+  const git = process.env.GIT_AUTOPEN_GIT
+  t.after(() => {
+    process.env.PATH = search
+    if (git === undefined) delete process.env.GIT_AUTOPEN_GIT
+    else process.env.GIT_AUTOPEN_GIT = git
+  })
+  const initial = await engineEnvironment()
+  assert.equal(await engineEnvironment(), initial)
+  process.env.PATH = search + path.delimiter + os.tmpdir()
+  const changed = await engineEnvironment()
+  assert.notEqual(initial, changed)
+  process.env.GIT_AUTOPEN_GIT = process.execPath
+  const explicit = await engineEnvironment()
+  assert.notEqual(changed, explicit)
+  assert.equal(explicit.GIT_AUTOPEN_GIT, process.execPath)
 })

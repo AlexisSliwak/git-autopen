@@ -213,18 +213,50 @@ impl Git {
     }
 
     pub fn prepare_history_rewrite(&self) -> Result<(String, String), String> {
-        // One fresh query establishes repository membership and its two boolean
-        // properties. Keep the arbitrary native path last so embedded newlines
-        // cannot be confused with field separators. Repeat this before apply.
-        let state = self.capture(&[
+        // Ask for the OID before switching rev-parse to symbolic output.
+        // Only accept the combined result when both native paths fit one line.
+        let output = self.capture(&[
             "rev-parse",
             "--is-bare-repository",
             "--is-shallow-repository",
+            "--path-format=absolute",
             "--git-path",
             "HEAD",
+            "--git-path",
+            "info/grafts",
+            "HEAD^{commit}",
+            "--symbolic-full-name",
+            "HEAD",
         ])?;
-        check_status(&state, "this command must run inside a Git repository")?;
-        let state = parse_repository_state(state.stdout)?;
+        let lines: Vec<_> = output.stdout.split_inclusive(|b| *b == b'\n').collect();
+        let (state, grafts, resolved) = match lines.as_slice() {
+            [bare, shallow, head, grafts, oid, branch]
+                if output.status.success()
+                    && branch.starts_with(b"refs/heads/")
+                    && output.stderr.is_empty() =>
+            {
+                (
+                    parse_repository_state([*bare, *shallow, *head].concat())?,
+                    Some(path_from_output(grafts.to_vec())?),
+                    Some((
+                        parse_one_line(branch.to_vec(), "current branch")?,
+                        parse_oid_output(oid.to_vec())?,
+                    )),
+                )
+            }
+            _ => {
+                let state = self.capture(&[
+                    "rev-parse",
+                    "--is-bare-repository",
+                    "--is-shallow-repository",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "HEAD",
+                ])?;
+                check_status(&state, "this command must run inside a Git repository")?;
+                (parse_repository_state(state.stdout)?, None, None)
+            }
+        };
         // HEAD's parent is the per-worktree Git directory, including linked worktrees.
         // These operation records can exist even when the index and worktree are clean.
         let git_dir = state
@@ -267,9 +299,19 @@ impl Git {
             );
         }
 
-        let grafts_output = self.capture(&["rev-parse", "--git-path", "info/grafts"])?;
-        check_status(&grafts_output, "could not inspect legacy graft state")?;
-        let grafts = path_from_output(grafts_output.stdout)?;
+        let grafts = match grafts {
+            Some(path) => path,
+            None => {
+                let output = self.capture(&[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "info/grafts",
+                ])?;
+                check_status(&output, "could not inspect legacy graft state")?;
+                path_from_output(output.stdout)?
+            }
+        };
         if grafts.try_exists().map_err(|error| {
             format!(
                 "could not inspect the legacy graft file {}: {error}",
@@ -299,6 +341,9 @@ impl Git {
             }
         }
 
+        if let Some(resolved) = resolved {
+            return Ok(resolved);
+        }
         let branch_output = self.capture(&["symbolic-ref", "--quiet", "HEAD"])?;
         if branch_output.status.code() == Some(1) {
             return Err("refusing to rewrite a detached HEAD; check out a branch first".to_owned());

@@ -23,10 +23,9 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   and propagate actionable errors with `Result`; avoid panics in production paths.
   Respect the toolchain in `rust-toolchain.toml`, the minimum Rust version in
   `Cargo.toml`, and the existing prohibition on unsafe code.
-- Keep byte transformations separate from Git, GnuPG and OpenSSH processes. Preserve
-  the parent-first walk and persistent batch reader; measure before adding work
-  inside a loop over history. Keep raw commit operations in `src/history/commit.rs`
-  and orchestration in `src/history.rs` and `src/history/edit.rs`.
+- Preserve parent-first order, bounded selective walks and the persistent batch
+  reader. Measure before adding work per commit. Keep raw commit operations in
+  `src/history/commit.rs` and orchestration in `src/history.rs` and `src/history/edit.rs`.
 - Keep pure byte operations in `src/crypto.rs` separate from process and agent I/O.
   Use `src/crypto/ed25519.rs` only for public verification. Finish and validate
   the tree and commit pack in `src/git/write.rs` before publishing. Hold its
@@ -48,6 +47,8 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   the Electron main process. Expose narrow operations through the sandboxed
   preload. Keep the public workflow in the desktop app. The historical command
   driver under `tests/support/driver/` exists for regression tests only.
+- Revalidate the repository binding before reusing an `autopen-engine serve`
+  reader. Keep desktop writes in fresh processes and retire read workers after writes.
 - Check the recent folder and worktree binding before restoring a session.
   Restore graph selections only from a matching Git snapshot. Keep drafts
   separate from saved work and pending Git transactions. Capture live edits

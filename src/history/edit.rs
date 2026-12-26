@@ -1,4 +1,4 @@
-//! Selective editing. First resolve the entire DAG and prove which existing
+//! Selective editing. Resolve the affected DAG and prove which existing
 //! signatures survive. Apply reconstructs that same plan from the immutable
 //! main-process request and checks its digest before creating any objects.
 mod request;
@@ -50,6 +50,9 @@ struct Plan {
     retired: HashSet<String>,
     impacts: Vec<String>,
     binding: Vec<u8>,
+    bounded: bool,
+    reachable: usize,
+    check_collapse: bool,
     selected: usize,
     affected: usize,
     descendants: usize,
@@ -101,16 +104,15 @@ impl Plan {
     }
 
     fn target(&self, oid: &str) -> Result<Target, String> {
-        self.positions
-            .get(oid)
-            .map(|replacement| {
-                replacement
-                    .clone()
-                    .unwrap_or_else(|| Target::Existing(oid.into()))
-            })
-            .ok_or_else(|| {
-                format!("Incomplete history. Parent {oid} was not visited before its child.")
-            })
+        // Every selected commit and reachable descendant is in the range.
+        // Parents outside it retain their original bytes and signatures.
+        match self.positions.get(oid) {
+            Some(Some(target)) => Ok(target.clone()),
+            None if !self.bounded => Err(format!(
+                "Incomplete history. Parent {oid} was not visited before its child."
+            )),
+            _ => Ok(Target::Existing(oid.into())),
+        }
     }
 
     fn record(&mut self, item: &Inspected, role: &str, signature: &str) {
@@ -207,12 +209,26 @@ impl Plan {
             .iter()
             .map(|id| self.target(id))
             .collect::<Result<_, _>>()?;
-        let changed_parent = meta.parents.iter().any(|id| self.positions[id].is_some());
+        let changed_parent = meta
+            .parents
+            .iter()
+            .any(|id| self.positions.get(id).is_some_and(Option::is_some));
+        // An ancestry path can omit an unchanged side of a merge. Its
+        // commits are absent from the normal per-object collision check.
+        if self.bounded
+            && meta.parents.len() > 1
+            && meta
+                .parents
+                .iter()
+                .any(|id| !self.positions.contains_key(id))
+        {
+            self.check_collapse = true;
+        }
         if changed_parent
             && meta
                 .mergetag_targets
                 .iter()
-                .any(|id| self.positions[id].is_some())
+                .any(|id| self.positions.get(id).is_some_and(Option::is_some))
         {
             return Err(format!(
                 "Cannot change {short}. A signed merge tag refers to a parent that would change."
@@ -368,34 +384,91 @@ fn inspect(
     }
 }
 
-fn build(git: &Git, request: &Request, profile: Option<&Profile>) -> Result<Plan, String> {
-    let mut group = structure::prepare(git, &request.operation, &request.ids)?;
+fn build(
+    git: &Git,
+    request: &Request,
+    profile: Option<&Profile>,
+    reader: &mut Option<BatchCatFile>,
+) -> Result<Plan, String> {
+    let batch = git.reader(reader)?;
+    let mut group = structure::prepare(batch, &request.operation, &request.ids)?;
     let mut interior = HashMap::new();
     if let Some(group) = &group {
         for pair in group.chain.windows(2) {
             interior.insert(pair[0].clone(), pair[1].clone());
         }
     }
-    let mut batch = git.cat_file_batch()?;
     let verifier = profile.map(|p| git.signature_verifier(p));
-    let mut plan = Plan::default();
-    git.walk_revision_chunks(&request.tip, |ids| {
-        batch.queue_commits(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
+    // Excluding the parents of a common ancestor cannot exclude a selection
+    // or its descendants. Only a single anchor permits ancestry filtering.
+    let anchor = group
+        .as_ref()
+        .map(|g| g.chain[0].clone())
+        .or_else(|| (request.ids.len() == 1).then(|| request.ids[0].clone()));
+    let anchor = anchor.as_deref();
+    let base = if anchor.is_none() {
+        git.common_base(&request.ids)?
+    } else {
+        None
+    };
+    // Preflight already proved that this is the current tip. No descendant
+    // can follow it, so even an octopus merge needs only one object read.
+    let tip_only = group.is_none() && anchor == Some(request.tip.as_str());
+    let mut excluded = if let Some(group) = &group {
+        group.parent.iter().cloned().collect()
+    } else if tip_only {
+        Vec::new()
+    } else if let Some(id) = anchor.or(base.as_deref()) {
+        match batch.read_commit_headers(id) {
+            Ok(raw) => commit::inspect(raw, None)
+                .map(|meta| meta.parents)
+                .unwrap_or_default(),
+            Err(_) => {
+                // A missing or non-commit selection must still give the
+                // usual branch-membership error. Discard the failed stream.
+                *batch = git.cat_file_batch()?;
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    if excluded.len() > BatchCatFile::MAX_REQUESTS {
+        excluded.clear(); // Bound the command line even for octopus merges.
+    }
+    let bounded = tip_only || !excluded.is_empty();
+    let mut plan = Plan {
+        bounded,
+        ..Plan::default()
+    };
+    let mut visit = |ids: Vec<String>| {
+        let queued: Vec<_> = ids.iter().map(String::as_str).collect();
+        batch.queue_commits(&queued)?;
         let mut items = Vec::with_capacity(ids.len());
         for id in ids {
-            let item = inspect(&mut batch, id.clone(), request, profile)
+            let item = inspect(batch, id.clone(), request, profile)
                 .map_err(|error| format!("Cannot edit {}. {error}", super::abbreviate(&id)))?;
-            if item.meta.parents.iter().any(|parent| interior.get(parent).is_some_and(|child| child != &id)) {
-                return Err(format!("Cannot change this range. Another child, {}, depends on an intermediate commit.", super::abbreviate(&id)));
+            if item
+                .meta
+                .parents
+                .iter()
+                .any(|parent| interior.get(parent).is_some_and(|child| child != &id))
+            {
+                return Err(format!(
+                    "Cannot change this range. Another child, {}, depends on an intermediate commit.",
+                    super::abbreviate(&id)
+                ));
             }
             items.push(item);
         }
         let mut verified = HashSet::new();
         if let Some(verifier) = &verifier {
             let signed = plan.verification_candidates(&items, request);
-            let matches = verifier.verify_oids(&signed, &mut batch)?;
+            let matches = verifier.verify_oids(&signed, batch)?;
             for (id, valid) in signed.into_iter().zip(matches) {
-                if valid { verified.insert(id.to_owned()); }
+                if valid {
+                    verified.insert(id.to_owned());
+                }
             }
         }
         for item in items {
@@ -403,9 +476,24 @@ fn build(git: &Git, request: &Request, profile: Option<&Profile>) -> Result<Plan
             plan.add(item, request, valid, &mut group)?;
         }
         Ok(())
-    })?;
+    };
+    if tip_only {
+        visit(vec![request.tip.clone()])?;
+    } else if bounded {
+        git.walk_edit_chunks(&request.tip, anchor, &excluded, visit)?;
+    } else {
+        git.walk_revision_chunks(&request.tip, visit)?;
+    }
     if plan.selected != request.ids.len() || group.is_some() {
         return Err("Some selected commits are outside the checked-out branch. Switch to their branch or narrow the selection.".into());
+    }
+    plan.reachable = if bounded {
+        git.reachable_count(&request.tip)?
+    } else {
+        plan.positions.len()
+    };
+    if plan.reachable < plan.positions.len() {
+        return Err("The revision walk exceeds the reachable commit count.".into());
     }
     Ok(plan)
 }
@@ -426,6 +514,11 @@ fn apply(
     let new_tip = plan.target(tip)?.resolve(&written)?.to_owned();
     if new_tip == tip {
         return Err("This edit produced the original branch tip. No refs were changed.".into());
+    }
+    if plan.check_collapse
+        && git.reachable_count(&new_tip)? != plan.reachable - plan.affected + written.len()
+    {
+        return Err("This edit would collapse distinct commits. Change their messages or metadata and preview again. No refs were changed.".into());
     }
     // Verify both installed objects through a reader opened after index-pack.
     let mut batch = git.cat_file_batch()?;
@@ -519,7 +612,12 @@ fn write_steps(
     Ok((written, pack))
 }
 
-pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<String>, String> {
+pub fn run(
+    git: &Git,
+    input: &str,
+    review: Option<Review<'_>>,
+    reader: &mut Option<BatchCatFile>,
+) -> Result<Vec<String>, String> {
     let request = Request::parse(input)?;
     let (branch, tip) = git.prepare_history_rewrite()?;
     if branch != request.branch || tip != request.tip {
@@ -538,7 +636,7 @@ pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<Str
         _ if needs_profile => return Err(NO_PROFILE.into()),
         _ => None,
     };
-    let mut plan = build(git, &request, profile.as_ref())?;
+    let mut plan = build(git, &request, profile.as_ref(), reader)?;
     let mut fields = vec![
         branch.clone(),
         tip.clone(),
@@ -547,7 +645,7 @@ pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<Str
             .as_ref()
             .map(|profile| profile.fingerprint.clone())
             .unwrap_or_default(),
-        plan.positions.len().to_string(),
+        plan.reachable.to_string(),
         plan.selected.to_string(),
         plan.affected.to_string(),
         plan.descendants.to_string(),
@@ -572,6 +670,7 @@ pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<Str
                     .into(),
             );
         }
+        *reader = None;
         let (new_tip, _pack) = apply(git, &mut plan, profile.as_ref(), &tip)?;
         super::recheck_tip(git, &branch, &tip)?;
         if git.profile_bytes()? != original_profile {

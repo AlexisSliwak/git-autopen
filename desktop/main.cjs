@@ -52,7 +52,9 @@ const cancelable = new Set([
 ])
 let read,
   sequence = 0
-const engine = nativeEngine(executable, () => read?.controller.signal)
+const engine = nativeEngine(executable, () => read?.controller.signal, {
+  persistent: true,
+})
 
 function trusted(event) {
   return (
@@ -127,6 +129,7 @@ async function switchRepository(dir, draft, options) {
     dir === null
       ? workspace.close()
       : await workspace.open(nativePath(dir), options)
+  if (dir === null) await engine.close()
   forgetWindow()
   controls.session.history = null
   controls.session.warning = ''
@@ -715,6 +718,7 @@ function createWindow() {
     }
   })
   win.on('closed', () => {
+    engine.close()
     ipcMain.removeListener('autopen:inspectorLayout', rememberInspector)
     clearTimeout(saveTimer)
     win = null
@@ -778,5 +782,8 @@ else {
     }
     quitting = true
   })
-  app.on('will-quit', () => controls?.stop())
+  app.on('will-quit', () => {
+    engine.stop()
+    controls?.stop()
+  })
 }

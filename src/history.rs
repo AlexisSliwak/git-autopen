@@ -133,7 +133,7 @@ struct RewritePlan {
 }
 
 pub fn run(git: &Git, profile: &Profile, apply: bool) -> Result<HistoryResult, String> {
-    run_checked(git, profile, apply, None)
+    run_checked(git, profile, apply, None, &mut None)
 }
 
 /// The desktop owns both the reviewed plan and the private recovery path.
@@ -147,9 +147,11 @@ pub fn run_checked(
     profile: &Profile,
     apply: bool,
     reviewed: Option<Review<'_>>,
+    reader: &mut Option<BatchCatFile>,
 ) -> Result<HistoryResult, String> {
     let (branch, original_tip) = git.prepare_history_rewrite()?;
-    let mut plan = build_plan(git, profile, branch, original_tip, apply)?;
+    let batch = git.reader(reader)?;
+    let mut plan = build_plan(git, profile, branch, original_tip, apply, batch)?;
     if let Some(reviewed) = &reviewed {
         if plan.summary.review_fields(profile)?.join("\n") != reviewed.token {
             return Err(
@@ -166,7 +168,6 @@ pub fn run_checked(
     let mut verifier = git.signature_verifier(profile);
     let mut signer = profile.signing_session(plan.summary.commits_to_sign)?;
     let mut rewritten_oids: Vec<String> = Vec::with_capacity(plan.entries.len());
-    let mut batch = git.cat_file_batch()?;
     let mut writer = git.commit_writer(plan.summary.original_tip.len(), plan.entries.len())?;
     for chunk in plan.entries.chunks(BatchCatFile::MAX_REQUESTS) {
         let requests: Vec<_> = chunk.iter().map(|entry| entry.oid.as_ref()).collect();
@@ -201,7 +202,7 @@ pub fn run_checked(
         }
     }
     drop(signer);
-    drop(batch);
+    *reader = None;
     let _pack = writer.finish()?;
     verifier.verify_signed()?;
 
@@ -245,6 +246,7 @@ pub fn reverse(
     source: &str,
     target: &str,
     receipt: Option<&Path>,
+    batch: &mut Option<BatchCatFile>,
 ) -> Result<Vec<String>, String> {
     let (actual_branch, actual_tip) = git.prepare_history_rewrite()?;
     if branch != actual_branch || current != actual_tip {
@@ -270,7 +272,8 @@ pub fn reverse(
     if !found.status.success() || found.stdout.trim_ascii_end() != target.as_bytes() {
         return Err("The backup changed or is no longer available. Refresh Backups.".into());
     }
-    let mut reader = git.cat_file_batch()?;
+    let reader = git.reader(batch)?;
+    reader.queue_commits(&[current, target])?;
     let tree = commit::tree(reader.read_commit_headers(current)?)?;
     if tree != commit::tree(reader.read_commit_headers(target)?)? {
         return Err(
@@ -307,8 +310,8 @@ fn build_plan(
     branch: String,
     original_tip: String,
     apply: bool,
+    batch: &mut BatchCatFile,
 ) -> Result<RewritePlan, String> {
-    let mut batch = git.cat_file_batch()?;
     let verifier = git.signature_verifier(profile);
     let mut positions = HashMap::new();
     let mut entries = Vec::new();
@@ -345,7 +348,7 @@ fn build_plan(
             .filter(|(_, metadata)| metadata.identity_matches && metadata.has_signature)
             .map(|(oid, _)| oid.as_str())
             .collect();
-        let verified = verifier.verify_oids(&signed, &mut batch)?;
+        let verified = verifier.verify_oids(&signed, batch)?;
         let mut verified = verified.into_iter();
         for (oid, metadata) in inspected {
             let identity_matches = metadata.identity_matches;
@@ -421,7 +424,6 @@ fn build_plan(
         }
         Ok(())
     })?;
-    drop(batch);
 
     Ok(RewritePlan {
         entries,

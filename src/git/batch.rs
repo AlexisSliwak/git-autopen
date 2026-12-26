@@ -18,13 +18,43 @@ pub struct BatchCatFile {
     pending: usize,
 }
 
+impl Git {
+    /// Read a single preview without letting an arbitrarily long tail block
+    /// following requests. Batched walks must always consume every record.
+    pub(super) fn preview_object(
+        &self,
+        slot: &mut Option<BatchCatFile>,
+        oid: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<(usize, Vec<u8>, bool), String> {
+        const MAX_DRAIN: usize = 1024 * 1024;
+        let batch = self.reader(slot)?;
+        batch.queue_commits(&[oid])?;
+        let (size, content) = batch.prefix_body(oid, kind, limit)?;
+        let rest = size - content.len();
+        if rest > MAX_DRAIN {
+            // Drop terminates the child before waiting on its unfinished pipe.
+            *slot = None;
+        } else {
+            batch.finish_prefix(oid, kind, rest)?;
+        }
+        Ok((size, content, rest != 0))
+    }
+}
+
 impl BatchCatFile {
     pub const MAX_REQUESTS: usize = 128;
 
     pub(super) fn start(git: &Git) -> Result<BatchCatFile, String> {
+        let mut command = git.command();
+        if git.repository.is_some() {
+            // The pinned directories are absolute. A long-lived child must not
+            // inherit a worktree as its Windows working directory.
+            command.current_dir(std::env::current_dir().map_err(|error| error.to_string())?);
+        }
         let (child, stdout) = start_piped(
-            git.command()
-                .args(["cat-file", "--batch-command", "--buffer"]),
+            command.args(["cat-file", "--batch-command", "--buffer"]),
             "git cat-file",
         )?;
         Ok(Self {
@@ -37,6 +67,10 @@ impl BatchCatFile {
     }
 
     pub fn queue_commits(&mut self, oids: &[&str]) -> Result<(), String> {
+        self.queue("contents", oids)
+    }
+
+    fn queue(&mut self, operation: &str, oids: &[&str]) -> Result<(), String> {
         if self.pending != 0 {
             return Err("git cat-file still has unread commits".to_owned());
         }
@@ -52,7 +86,8 @@ impl BatchCatFile {
         let mut request = String::new();
         for oid in oids {
             validate_oid(oid)?;
-            request.push_str("contents ");
+            request.push_str(operation);
+            request.push(' ');
             request.push_str(oid);
             request.push('\n');
         }
@@ -122,28 +157,63 @@ impl BatchCatFile {
         oid: &str,
         limit: usize,
     ) -> Result<(Vec<u8>, bool), String> {
-        let size = self.read_size(oid, "commit")?;
+        let (size, bytes) = self.prefix_body(oid, "commit", limit)?;
+        self.finish_prefix(oid, "commit", size - bytes.len())?;
+        Ok((bytes, size > limit))
+    }
+
+    fn prefix_body(
+        &mut self,
+        oid: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<(usize, Vec<u8>), String> {
+        let size = self.read_size(oid, kind)?;
         let mut content = vec![0; size.min(limit)];
         self.stdout
             .read_exact(&mut content)
-            .map_err(|error| format!("Could not read commit {oid}: {error}"))?;
-        let rest = (size - content.len()) as u64;
+            .map_err(|error| format!("Could not read {kind} {oid}: {error}"))?;
+        Ok((size, content))
+    }
+
+    fn finish_prefix(&mut self, oid: &str, kind: &str, rest: usize) -> Result<(), String> {
+        let rest = rest as u64;
         if std::io::copy(&mut self.stdout.by_ref().take(rest), &mut std::io::sink())
-            .map_err(|error| format!("Could not read commit {oid}: {error}"))?
+            .map_err(|error| format!("Could not read {kind} {oid}: {error}"))?
             != rest
         {
-            return Err(format!("Unexpected end of commit {oid}."));
+            return Err(format!("Unexpected end of {kind} {oid}."));
         }
-        self.finish_content(oid)?;
-        Ok((content, size > limit))
+        self.finish_content(oid)
+    }
+
+    pub fn info(&mut self, oid: &str) -> Result<(String, usize), String> {
+        self.queue("info", &[oid])?;
+        let (kind, size) = self.header(oid)?;
+        let result = (kind.to_owned(), size);
+        self.pending -= 1;
+        Ok(result)
+    }
+
+    pub(super) fn expect(&mut self, oid: &str, kind: &str) -> Result<(), String> {
+        if self.info(oid)?.0 != kind {
+            return Err(format!("The selected object is not a {kind}."));
+        }
+        Ok(())
     }
 
     fn read_size(&mut self, oid: &str, kind: &str) -> Result<usize, String> {
-        validate_oid(oid)?;
         if self.pending == 0 {
             self.queue_commits(&[oid])?;
         }
+        let (actual, size) = self.header(oid)?;
+        if actual != kind {
+            return Err(format!("The selected object is not a {kind}."));
+        }
+        Ok(size)
+    }
 
+    fn header(&mut self, oid: &str) -> Result<(&str, usize), String> {
         let header = &mut self.response_header;
         header.clear();
         self.stdout
@@ -153,7 +223,7 @@ impl BatchCatFile {
             .map_err(|error| format!("could not read git cat-file header: {error}"))?;
         if header.len() as u64 == MAX_HEADER_BYTES && header.last() != Some(&b'\n') {
             return Err(format!(
-                "git cat-file returned an overlong header for {kind} {oid}"
+                "git cat-file returned an overlong header for {oid}"
             ));
         }
         if header.pop() != Some(b'\n') {
@@ -164,6 +234,9 @@ impl BatchCatFile {
         }
         let header = std::str::from_utf8(header)
             .map_err(|_| "git cat-file returned a non-UTF-8 header".to_owned())?;
+        if header.strip_suffix(" missing") == Some(oid) {
+            return Err("The requested object is unavailable locally.".into());
+        }
         let mut fields = header.split_whitespace();
         let unexpected = || format!("git cat-file returned an unexpected header: {header}");
         let (Some(response_oid), Some(response_kind), Some(size), None) =
@@ -171,11 +244,15 @@ impl BatchCatFile {
         else {
             return Err(unexpected());
         };
-        if response_oid != oid || response_kind != kind {
+        if !response_oid.eq_ignore_ascii_case(oid)
+            || !matches!(response_kind, "commit" | "tree" | "blob" | "tag")
+        {
             return Err(unexpected());
         }
-        size.parse()
-            .map_err(|_| format!("git cat-file returned an invalid size: {size}"))
+        let size = size
+            .parse()
+            .map_err(|_| format!("git cat-file returned an invalid size: {size}"))?;
+        Ok((response_kind, size))
     }
 
     fn finish_content(&mut self, oid: &str) -> Result<(), String> {

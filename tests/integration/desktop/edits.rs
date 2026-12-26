@@ -792,6 +792,72 @@ fn conflicting_reorder_and_incomplete_split_leave_objects_untouched() {
 }
 
 #[test]
+fn tip_edit_skips_the_range_walk_but_reviews_the_full_reachable_count() {
+    let c = TestContext::new();
+    let mut tip = c.commit("root", MATCHING, MATCHING);
+    let tree = c.rev_parse("HEAD^{tree}");
+    for n in 1..300 {
+        tip = graph::fixture(&c, &tree, &[&tip], &format!("commit {n}"));
+    }
+    c.git_ok(["update-ref", "refs/heads/main", &tip]);
+    let parent = c.rev_parse("HEAD^");
+    let input = edit(&c, &[row(&tip, "keep", "reword", "changed")]);
+    let trace = c.root.join("walk.trace");
+    let plan = fields(send(operation(&c, None).env("GIT_TRACE", &trace), &input));
+    assert_eq!(&plan[5..9], ["300", "1", "1", "0"]);
+    let binding = format!("{tip}\0edit\0\0{}\0\0{input}", plan[1..14].join("\0"));
+    let bytes = c.root.join("review");
+    fs::write(&bytes, binding).unwrap();
+    let digest = c
+        .git(["hash-object", "--no-filters"])
+        .arg(bytes)
+        .checked("compute review token");
+    assert_eq!(plan[0], stdout_text(&digest).trim());
+    let log = fs::read_to_string(trace).unwrap();
+    assert!(log.contains(&format!("rev-list --count {tip} --")), "{log}");
+    assert_eq!(log.matches("rev-list --reverse").count(), 0, "{log}");
+    let earlier = edit(&c, &[row(&parent, "keep", "reword", "earlier")]);
+    let trace = c.root.join("ancestor.trace");
+    let ancestor = fields(send(operation(&c, None).env("GIT_TRACE", &trace), &earlier));
+    assert_eq!(&ancestor[5..9], ["300", "1", "2", "1"]);
+    let log = fs::read_to_string(trace).unwrap();
+    let base = c.rev_parse("HEAD~2");
+    let range = format!("--ancestry-path={parent} {tip} --not {base} --");
+    assert!(log.contains(&range), "{log}");
+    assert_eq!(log.matches("rev-list --reverse").count(), 1);
+    assert_eq!(plan, apply(&c, &input));
+    assert_eq!(c.rev_parse("HEAD^"), parent);
+}
+
+#[test]
+fn bounded_edits_reject_unreachable_children_and_include_both_sides_of_a_merge() {
+    let c = TestContext::new();
+    c.commit("root", MATCHING, MATCHING);
+    let base = c.commit("shared", MATCHING, MATCHING);
+    let tree = c.rev_parse("HEAD^{tree}");
+    let left = graph::fixture(&c, &tree, &[&base], "left");
+    let right = graph::fixture(&c, &tree, &[&base], "right");
+    let other = graph::fixture(&c, &tree, &[&left], "outside");
+    let merge = graph::fixture(&c, &tree, &[&left, &right], "join");
+    c.git_ok(["update-ref", "refs/heads/main", &merge]);
+    let change = |id: &str| row(id, "keep", "prefix", "new ");
+    for rows in [
+        vec![change(&other)],
+        vec![change(&left), change(&other)],
+        vec![change(&"f".repeat(40))],
+    ] {
+        assert_refused(
+            &preview(&c, &edit(&c, &rows)),
+            "outside the checked-out branch",
+        );
+    }
+    let plan = apply(&c, &edit(&c, &[change(&left), change(&right)]));
+    assert_eq!(&plan[5..9], ["5", "2", "3", "1"]);
+    assert_eq!(c.rev_parse("HEAD^1^"), base);
+    assert_eq!(c.rev_parse("HEAD^2^"), base);
+}
+
+#[test]
 fn repacking_before_publication_cannot_break_a_split() {
     let c = TestContext::new();
     fs::write(c.repository.join("left"), "one").unwrap();

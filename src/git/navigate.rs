@@ -1,13 +1,13 @@
 //! Local object navigation. Keep ref names, reflog messages and file names
 //! out of revision arguments. Only exact object IDs reach the object readers.
-use super::{Git, parse_oid_output, validate_oid};
+use super::{BatchCatFile, Git, parse_oid_output, validate_oid};
 use crate::process::{bounded_output, check_status};
 
 const MAX_LIST: usize = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 256 * 1024;
 
 impl Git {
-    pub fn resolve_commit(&self, prefix: &str) -> Result<String, String> {
+    pub fn resolve_commit(&self, prefix: &str, batch: &mut BatchCatFile) -> Result<String, String> {
         if !(7..=64).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Enter at least seven hexadecimal characters from a commit ID.".into());
         }
@@ -28,7 +28,7 @@ impl Git {
         if !id.starts_with(&prefix) {
             return Err("Git returned an unexpected commit ID.".into());
         }
-        self.cat_file_batch()?.read_prefix(&id, 0)?;
+        batch.expect(&id, "commit")?;
         Ok(id)
     }
 
@@ -97,9 +97,14 @@ impl Git {
         Ok(fields)
     }
 
-    pub fn relation(&self, left: &str, right: &str) -> Result<Vec<String>, String> {
-        self.expect_object(left, "commit")?;
-        self.expect_object(right, "commit")?;
+    pub fn relation(
+        &self,
+        left: &str,
+        right: &str,
+        batch: &mut BatchCatFile,
+    ) -> Result<Vec<String>, String> {
+        batch.expect(left, "commit")?;
+        batch.expect(right, "commit")?;
         let counts = self.capture(&[
             "rev-list",
             "--left-right",
@@ -130,16 +135,6 @@ impl Git {
         Ok(result)
     }
 
-    fn expect_object(&self, id: &str, kind: &str) -> Result<(), String> {
-        validate_oid(id)?;
-        let output = self.capture(&["cat-file", "-t", id])?;
-        check_status(&output, "The requested object is unavailable locally")?;
-        if output.stdout.trim_ascii_end() != kind.as_bytes() {
-            return Err(format!("The selected object is not a {kind}."));
-        }
-        Ok(())
-    }
-
     /// Attribute a page of lines from the same blob the user inspected.
     /// Do not use the index, working tree, textconv or a configured ignore list.
     pub fn blame(
@@ -148,6 +143,7 @@ impl Git {
         blob: &str,
         path: &str,
         start: usize,
+        batch: &mut BatchCatFile,
     ) -> Result<Vec<String>, String> {
         if path.is_empty()
             || path.len() > 4096
@@ -160,7 +156,7 @@ impl Git {
         {
             return Err("Choose a file and line in the committed snapshot.".into());
         }
-        self.expect_object(id, "commit")?;
+        batch.expect(id, "commit")?;
         validate_oid(blob)?;
         let (listing, clipped) = bounded_output(
             self.command().args([
@@ -257,39 +253,58 @@ impl Git {
         Ok(fields)
     }
 
-    pub fn list_tree(&self, id: &str) -> Result<Vec<String>, String> {
-        self.expect_object(id, "tree")?;
-        let (bytes, clipped) = bounded_output(
-            self.command().args(["ls-tree", "--full-tree", "-z", id]),
-            MAX_LIST,
-            "Could not list the selected directory",
-        )?;
+    pub fn list_tree(
+        &self,
+        id: &str,
+        batch: &mut Option<BatchCatFile>,
+    ) -> Result<Vec<String>, String> {
+        let (_, bytes, clipped) = self.preview_object(batch, id, "tree", MAX_LIST)?;
+        let mut remaining = bytes.as_slice();
         let mut fields = vec![String::from(if clipped { "1" } else { "0" })];
         let invalid = "Git returned an invalid tree entry.";
-        for record in bytes.split_inclusive(|b| *b == 0) {
-            let Some(record) = record.strip_suffix(&[0]) else {
+        // Preserve stored order, byte names, and the original ls-tree -z budget.
+        let mut budget = MAX_LIST;
+        while !remaining.is_empty() {
+            let Some(end) = remaining
+                .iter()
+                .position(|b| *b == 0)
+                .filter(|end| end + 1 + id.len() / 2 <= remaining.len())
+            else {
                 if clipped {
                     break;
                 }
                 return Err(invalid.into());
             };
-            let tab = record.iter().position(|b| *b == b'\t').ok_or(invalid)?;
-            let mut parts = std::str::from_utf8(&record[..tab])
-                .map_err(|_| invalid)?
-                .split(' ');
-            let mode = parts.next().ok_or(invalid)?;
-            let kind = parts.next().ok_or(invalid)?;
-            let oid = parts.next().ok_or(invalid)?;
-            validate_oid(oid)?;
-            if !matches!(kind, "tree" | "blob" | "commit") || parts.next().is_some() {
-                return Err(invalid.into());
+            let entry = &remaining[..end];
+            let space = entry.iter().position(|b| *b == b' ').ok_or(invalid)?;
+            // Historical trees can carry extra permission bits. Like
+            // ls-tree, keep only the owner execute bit on regular files.
+            let raw_mode = std::str::from_utf8(&entry[..space]).map_err(|_| invalid)?;
+            let bits = u16::from_str_radix(raw_mode, 8).map_err(|_| invalid)?;
+            let (mode, kind) = match bits & 0o170000 {
+                0o040000 => ("040000", "tree"),
+                0o160000 => ("160000", "commit"),
+                0o120000 => ("120000", "blob"),
+                0o100000 if bits & 0o100 != 0 => ("100755", "blob"),
+                0o100000 => ("100644", "blob"),
+                _ => return Err(invalid.into()),
+            };
+            let name = &entry[space + 1..];
+            let cost = mode.len() + kind.len() + id.len() + name.len() + 4;
+            if cost > budget {
+                fields[0] = "1".into();
+                break;
             }
-            let name = String::from_utf8_lossy(&record[tab + 1..]);
+            budget -= cost;
+            let (raw, rest) = remaining[end + 1..].split_at(id.len() / 2);
+            remaining = rest;
+            let oid = crate::crypto::hex(raw);
+            let name = String::from_utf8_lossy(name);
             let lossy = matches!(name, std::borrow::Cow::Owned(_));
             fields.extend([
                 mode.into(),
                 kind.into(),
-                oid.into(),
+                oid,
                 name.into_owned(),
                 u8::from(lossy).to_string(),
             ]);
@@ -297,19 +312,12 @@ impl Git {
         Ok(fields)
     }
 
-    pub fn view_blob(&self, id: &str) -> Result<Vec<String>, String> {
-        self.expect_object(id, "blob")?;
-        let size = self.capture(&["cat-file", "-s", id])?;
-        check_status(&size, "Could not read the file size")?;
-        let size = std::str::from_utf8(size.stdout.trim_ascii_end())
-            .ok()
-            .and_then(|n| n.parse::<u64>().ok())
-            .ok_or("Git returned an invalid file size.")?;
-        let (bytes, clipped) = bounded_output(
-            self.command().args(["cat-file", "blob", id]),
-            MAX_TEXT,
-            "Could not read the file at this commit",
-        )?;
+    pub fn view_blob(
+        &self,
+        id: &str,
+        batch: &mut Option<BatchCatFile>,
+    ) -> Result<Vec<String>, String> {
+        let (size, bytes, clipped) = self.preview_object(batch, id, "blob", MAX_TEXT)?;
         // A UTF-8 character can straddle the preview boundary.
         let text = match std::str::from_utf8(&bytes) {
             Ok(text) => Some(text),

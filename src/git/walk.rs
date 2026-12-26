@@ -6,6 +6,32 @@ use std::process::{Command, Stdio};
 use super::{BatchCatFile, Git, validate_oid};
 
 impl Git {
+    pub fn walk_revision_chunks(
+        &self,
+        tip: &str,
+        visit: impl FnMut(Vec<String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.walk_edit_chunks(tip, None, &[], visit)
+    }
+
+    pub(crate) fn common_base(&self, ids: &[String]) -> Result<Option<String>, String> {
+        if !(2..=128).contains(&ids.len()) {
+            return Ok(None);
+        }
+        let mut args = vec!["merge-base", "--octopus"];
+        for id in ids {
+            validate_oid(id)?;
+            args.push(id);
+        }
+        let result = self.capture(&args)?;
+        // Missing objects and disconnected selections use the full walk,
+        // which also gives the normal out-of-branch diagnostic.
+        if !result.status.success() {
+            return Ok(None);
+        }
+        super::parse_oid_output(result.stdout).map(Some)
+    }
+
     pub(crate) fn reachable_count(&self, tip: &str) -> Result<usize, String> {
         validate_oid(tip)?;
         self.capture_text(&["rev-list", "--count", tip, "--"])?
@@ -13,17 +39,38 @@ impl Git {
             .map_err(|_| "Git returned an invalid reachable commit count.".into())
     }
 
-    pub fn walk_revision_chunks(
+    pub(crate) fn walk_edit_chunks(
         &self,
         tip: &str,
-        visit: impl FnMut(Vec<String>) -> Result<(), String>,
+        anchor: Option<&str>,
+        excluded: &[String],
+        mut visit: impl FnMut(Vec<String>) -> Result<(), String>,
     ) -> Result<(), String> {
-        walk(
-            self.command()
-                .args(["rev-list", "--reverse", "--topo-order", tip, "--"]),
-            tip,
-            visit,
-        )
+        let mut command = self.command();
+        command.args(["rev-list", "--reverse", "--topo-order"]);
+        if let Some(anchor) = anchor {
+            validate_oid(anchor)?;
+            command.arg(format!("--ancestry-path={anchor}"));
+        }
+        command.arg(tip);
+        if !excluded.is_empty() {
+            command.arg("--not");
+            for id in excluded {
+                validate_oid(id)?;
+                command.arg(id);
+            }
+        }
+        let mut empty = true;
+        let found = walk(command.arg("--"), tip, |chunk| {
+            empty = false;
+            visit(chunk)
+        })?;
+        // An unreachable selection can produce an empty range. Let the
+        // planner diagnose it, but never accept a partial listing.
+        if !found && (!empty || excluded.is_empty()) {
+            return Err(format!("git rev-list omitted the branch tip {tip}"));
+        }
+        Ok(())
     }
 }
 
@@ -31,7 +78,7 @@ fn walk(
     command: &mut Command,
     tip: &str,
     visit: impl FnMut(Vec<String>) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     validate_oid(tip)?;
     let mut child = command
         .stdin(Stdio::null())
@@ -57,10 +104,7 @@ fn walk(
             "could not enumerate commit history: git rev-list failed with {status}"
         ));
     }
-    if !found_tip {
-        return Err(format!("git rev-list omitted the branch tip {tip}"));
-    }
-    Ok(())
+    Ok(found_tip)
 }
 
 fn read_chunks(

@@ -1,12 +1,21 @@
 //! Private desktop transport. Each response field is UTF-8 followed by NUL.
+//! In serve mode each request contains a counted list of length-prefixed
+//! arguments (cwd first) and a length-prefixed stdin block. Responses start
+//! with a status byte. Frame and field lengths are big-endian u32 values.
 //! Native executable paths are selected or reused within the engine.
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use autopen_core::{git::Git, gpg, history, process::check_status, profile::MatchField, signing};
+use autopen_core::{
+    git::{BatchCatFile, Git},
+    gpg, history,
+    process::check_status,
+    profile::MatchField,
+    signing,
+};
 
 fn main() -> ExitCode {
     match run(&mut io::stdout().lock()) {
@@ -37,15 +46,57 @@ fn run(output: &mut impl Write) -> Result<(), String> {
     let (action, args) = args
         .split_first()
         .ok_or("Open Git Autopen to select a repository.")?;
-    let mut git = Git::discover()?;
-    git.require_repository()?;
+    let git = Git::discover()?;
+    if action == "serve" && args.is_empty() {
+        return serve(git, io::stdin().lock(), output);
+    }
+    let (expected, args) = binding(action, args)?;
+    let cwd = env::current_dir().map_err(|error| error.to_string())?;
+    let mut session = Session::open(git, &cwd, expected)?;
+    dispatch(&mut session, action, args, io::stdin().lock(), output)
+}
+
+fn binding<'a>(
+    action: &OsStr,
+    args: &'a [OsString],
+) -> Result<(Option<&'a str>, &'a [OsString]), String> {
     let (expected, args) = if action == "inspect" && args.is_empty() {
         (None, args)
     } else {
         let (id, args) = args.split_first().ok_or("Open a repository first.")?;
         (Some(text(id)?), args)
     };
-    let (root, identity) = git.bind_repository(expected)?;
+    Ok((expected, args))
+}
+
+struct Session {
+    git: Git,
+    root: PathBuf,
+    identity: String,
+    batch: Option<BatchCatFile>,
+}
+
+impl Session {
+    fn open(mut git: Git, cwd: &Path, expected: Option<&str>) -> Result<Self, String> {
+        let (root, identity) = git.bind_at(cwd, expected)?;
+        Ok(Self {
+            git,
+            root,
+            identity,
+            batch: None,
+        })
+    }
+}
+
+fn dispatch(
+    session: &mut Session,
+    action: &OsStr,
+    args: &[OsString],
+    input: impl Read,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    let git = &session.git;
+    let batch = &mut session.batch;
     let fields = match (text(action)?, args) {
         ("inspect", []) => {
             let branch = git.capture(&["symbolic-ref", "--quiet", "HEAD"])?;
@@ -60,10 +111,15 @@ fn run(output: &mut impl Write) -> Result<(), String> {
                     .ok_or("HEAD points outside the local branches")?
                     .to_owned()
             };
-            let root = root.into_os_string().into_string().map_err(
-                |_| "The repository path cannot be displayed reliably. Choose a Unicode path.",
-            )?;
-            let mut fields = vec![identity, root, branch];
+            let root = session
+                .root
+                .clone()
+                .into_os_string()
+                .into_string()
+                .map_err(
+                    |_| "The repository path cannot be displayed reliably. Choose a Unicode path.",
+                )?;
+            let mut fields = vec![session.identity.clone(), root, branch];
             match git.optional_profile() {
                 Ok(Some(profile)) => {
                     let program = profile.encoded_program()?;
@@ -96,22 +152,22 @@ fn run(output: &mut impl Write) -> Result<(), String> {
                 path: Path::new(path),
             };
             if action == "public-key" {
-                vec![selection.public_key(&git)?]
+                vec![selection.public_key(git)?]
             } else if action == "test-sign" {
-                selection.test(&git)?;
+                selection.test(git)?;
                 vec!["verified".into()]
             } else {
-                selection.save(&git)?;
+                selection.save(git)?;
                 return emit(output, &["saved".into()]).map_err(|error| {
                     format!("The configuration was saved, but could not write a response: {error}")
                 });
             }
         }
         ("keys", [mode, path]) => {
-            let program = signing::program(&git, text(mode)?, Path::new(path))?;
-            gpg::signing_fingerprints(&git, program.as_deref())?
+            let program = signing::program(git, text(mode)?, Path::new(path))?;
+            gpg::signing_fingerprints(git, program.as_deref())?
         }
-        ("discover-keys", [mode, path]) => signing::discover(&git, text(mode)?, Path::new(path))?,
+        ("discover-keys", [mode, path]) => signing::discover(git, text(mode)?, Path::new(path))?,
         ("preview", []) | ("apply", [_, _]) => {
             let profile = git.load_profile()?.ready()?;
             let reviewed = match args {
@@ -122,46 +178,54 @@ fn run(output: &mut impl Write) -> Result<(), String> {
                 [] => None,
                 _ => return Err("A local recovery path is required before signing.".into()),
             };
-            let result = history::run_checked(&git, &profile, reviewed.is_some(), reviewed)?;
+            let result = history::run_checked(git, &profile, reviewed.is_some(), reviewed, batch)?;
             let mut fields = result.review_fields(&profile)?;
             if let Some((new_tip, backup)) = result.publication() {
                 fields.extend([new_tip.to_owned(), backup.to_owned()]);
             }
             return emit(output, &fields).map_err(|error| result.output_error(error));
         }
-        ("graph", [scope, order, filter, query, offset, snapshot]) => {
-            git.graph(autopen_core::git::GraphQuery {
+        ("graph", [scope, order, filter, query, offset, snapshot]) => git.graph(
+            autopen_core::git::GraphQuery {
                 scope: text(scope)?,
                 order: text(order)?,
                 filter: text(filter)?,
                 query: text(query)?,
                 offset: text(offset)?.parse().map_err(|_| "Invalid graph offset")?,
                 snapshot: text(snapshot)?,
-            })?
-        }
-        ("detail", [oid]) => git.detail(text(oid)?)?,
-        ("resolve", [prefix]) => vec![git.resolve_commit(text(prefix)?)?],
+            },
+            batch,
+        )?,
+        ("detail", [oid]) => git.detail(text(oid)?, batch)?,
+        ("resolve", [prefix]) => vec![git.resolve_commit(text(prefix)?, git.reader(batch)?)?],
         ("reflog", []) => git.reflog("HEAD")?,
         ("stashes", []) => git.reflog("refs/stash")?,
-        ("relation", [left, right]) => git.relation(text(left)?, text(right)?)?,
-        ("tree", [oid]) => git.list_tree(text(oid)?)?,
-        ("blob", [oid]) => git.view_blob(text(oid)?)?,
+        ("relation", [left, right]) => {
+            git.relation(text(left)?, text(right)?, git.reader(batch)?)?
+        }
+        ("tree", [oid]) => git.list_tree(text(oid)?, batch)?,
+        ("blob", [oid]) => git.view_blob(text(oid)?, batch)?,
         ("blame", [oid, blob, path, start]) => git.blame(
             text(oid)?,
             text(blob)?,
             text(path)?,
             text(start)?.parse().map_err(|_| "Invalid starting line.")?,
+            git.reader(batch)?,
         )?,
-        ("diff", [base, oid, whitespace, context]) => {
-            git.diff(text(base)?, text(oid)?, text(whitespace)?, text(context)?)?
-        }
+        ("diff", [base, oid, whitespace, context]) => git.diff(
+            text(base)?,
+            text(oid)?,
+            text(whitespace)?,
+            text(context)?,
+            batch,
+        )?,
         ("verify", ids) if (1..=128).contains(&ids.len()) => {
             let profile = git.load_profile()?.ready()?;
             let ids = ids
                 .iter()
                 .map(|id| text(id))
                 .collect::<Result<Vec<_>, _>>()?;
-            let results = git.signatures_match_profile(&ids, &profile, &mut None)?;
+            let results = git.signatures_match_profile(&ids, &profile, batch)?;
             results
                 .into_iter()
                 .flat_map(|valid| {
@@ -187,12 +251,11 @@ fn run(output: &mut impl Write) -> Result<(), String> {
                 _ => return Err("Choose a local recovery path before editing.".into()),
             };
             let mut request = String::new();
-            io::stdin()
-                .lock()
+            input
                 .take(history::edit::MAX_REQUEST as u64 + 1)
                 .read_to_string(&mut request)
                 .map_err(|error| format!("Could not read the selected edits: {error}"))?;
-            let fields = history::edit::run(&git, &request, review)?;
+            let fields = history::edit::run(git, &request, review, batch)?;
             return emit(output, &fields).map_err(|error| {
                 if action == "edit-apply" {
                     format!("History was rewritten. Inspect {} at {} and the backup {} at {}. Could not send confirmation: {error}", fields[1], fields[14], fields[15], fields[2])
@@ -206,12 +269,13 @@ fn run(output: &mut impl Write) -> Result<(), String> {
                 return Err("A local recovery path is required before restoring history.".into());
             }
             let fields = history::reverse(
-                &git,
+                git,
                 text(branch)?,
                 text(current)?,
                 text(backup)?,
                 text(target)?,
                 receipt,
+                batch,
             )?;
             return emit(output, &fields).map_err(|error| {
                 if let Some(saved) = fields.get(4) {
@@ -291,4 +355,133 @@ fn run(output: &mut impl Write) -> Result<(), String> {
         _ => return Err("Unsupported desktop request. Open Git Autopen to continue.".into()),
     };
     emit(output, &fields).map_err(|error| format!("Could not send the desktop response: {error}"))
+}
+
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+const INVALID: &str = "Invalid desktop request frame.";
+
+fn number(bytes: &mut &[u8]) -> Result<usize, String> {
+    let (value, tail) = bytes.split_first_chunk::<4>().ok_or(INVALID)?;
+    *bytes = tail;
+    Ok(u32::from_be_bytes(*value) as usize)
+}
+
+fn framed_request(
+    git: &Git,
+    cache: &mut Option<Session>,
+    mut body: &[u8],
+) -> Result<Vec<u8>, String> {
+    let count = number(&mut body)?;
+    // The largest request verifies 128 IDs plus cwd, action and binding.
+    if !(2..=131).contains(&count) {
+        return Err(INVALID.into());
+    }
+    let mut fields = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = number(&mut body)?;
+        let (field, rest) = body.split_at_checked(len).ok_or(INVALID)?;
+        let field = std::str::from_utf8(field).map_err(|_| INVALID)?;
+        if field.contains('\0') {
+            return Err(INVALID.into());
+        }
+        fields.push(OsString::from(field));
+        body = rest;
+    }
+    let [cwd, action, args @ ..] = fields.as_slice() else {
+        return Err(INVALID.into());
+    };
+    let action_name = text(action)?;
+    if number(&mut body)? != body.len() || (!body.is_empty() && action_name != "edit-preview") {
+        return Err(INVALID.into());
+    }
+    if action_name == "close" && args.is_empty() {
+        *cache = None;
+        return Ok(Vec::new());
+    }
+    let cwd = Path::new(cwd);
+    if !cwd.is_absolute() {
+        return Err(INVALID.into());
+    }
+    // The main process may cancel this entire process group at any time.
+    // New actions stay one-shot until they are explicitly safe to interrupt.
+    if !matches!(
+        action_name,
+        "inspect"
+            | "detail"
+            | "graph"
+            | "diff"
+            | "tree"
+            | "blob"
+            | "blame"
+            | "resolve"
+            | "reflog"
+            | "stashes"
+            | "relation"
+            | "backups"
+            | "verify"
+            | "preview"
+            | "edit-preview"
+            | "reverse-preview"
+            | "keys"
+            | "discover-keys"
+            | "outcome"
+            | "branch-tip"
+    ) {
+        return Err("The persistent desktop worker is read-only.".into());
+    }
+    let (expected, args) = binding(action, args)?;
+    let matches = cache.as_ref().is_some_and(|session| {
+        expected == Some(session.identity.as_str())
+            && cwd == session.root
+            && session.git.verify_unchanged(cwd).is_ok()
+    });
+    if !matches {
+        *cache = None;
+        *cache = Some(Session::open(git.clone(), cwd, expected)?);
+    }
+    let session = cache.as_mut().ok_or(INVALID)?;
+    let mut output = Vec::new();
+    let result = dispatch(session, action, args, body, &mut output);
+    if result.is_err() {
+        // A failed read can leave a partial body or queued responses.
+        session.batch = None;
+    }
+    result.map(|()| output)
+}
+
+fn serve(git: Git, mut input: impl Read, output: &mut impl Write) -> Result<(), String> {
+    let mut cache = None;
+    let mut length = [0u8; 4];
+    loop {
+        if input
+            .read(&mut length[..1])
+            .map_err(|error| error.to_string())?
+            == 0
+        {
+            return Ok(());
+        }
+        input.read_exact(&mut length[1..]).map_err(|_| INVALID)?;
+        let len = u32::from_be_bytes(length) as usize;
+        let response = if len > MAX_FRAME {
+            Err("Desktop request exceeds 16 MiB.".to_owned())
+        } else {
+            let mut body = vec![0; len];
+            input.read_exact(&mut body).map_err(|_| INVALID)?;
+            framed_request(&git, &mut cache, &body)
+        };
+        let (status, payload) = match response {
+            Ok(bytes) => (0, bytes),
+            Err(message) => (2, message.into_bytes()),
+        };
+        let size = u32::try_from(payload.len()).map_err(|_| "Desktop response too large.")?;
+        output
+            .write_all(&[status])
+            .and_then(|()| output.write_all(&size.to_be_bytes()))
+            .and_then(|()| output.write_all(&payload))
+            .and_then(|()| output.flush())
+            .map_err(|error| format!("Could not send the desktop response: {error}"))?;
+        if len > MAX_FRAME {
+            return Ok(());
+        }
+    }
 }

@@ -1,8 +1,8 @@
 //! A structural edit replaces one contiguous, unsigned, linear interval.
-//! The full branch walk also proves that no intermediate member has another
+//! The descendant walk also proves that no intermediate member has another
 //! child. Other branches and tags continue pointing at their original objects.
 use super::commit::{self, Changes, MessageChange};
-use crate::git::{BatchCatFile, Git, PendingTrees, TreeBuilder};
+use crate::git::{BatchCatFile, PendingTrees, TreeBuilder};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) enum Operation {
@@ -44,7 +44,7 @@ struct Member {
 }
 
 pub(super) fn prepare(
-    git: &Git,
+    batch: &mut BatchCatFile,
     operation: &Operation,
     ids: &[String],
 ) -> Result<Option<Group>, String> {
@@ -64,7 +64,6 @@ pub(super) fn prepare(
         }
         _ => {}
     }
-    let mut batch = git.cat_file_batch()?;
     batch.queue_commits(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
     let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
     let mut children = HashMap::new();
@@ -138,7 +137,7 @@ pub(super) fn prepare(
         None
     };
     let final_tree = &records[&last].tree;
-    let mut builder = TreeBuilder::new(&mut batch, final_tree.len());
+    let mut builder = TreeBuilder::new(batch, final_tree.len());
     let mut steps = Vec::new();
     match operation {
         Operation::Squash(_) | Operation::Fixup => {

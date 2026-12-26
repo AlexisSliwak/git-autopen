@@ -6,18 +6,43 @@ Read before investigation; refresh paths and test symbols against the current ch
 
 ### History integrity and final ref transaction (keep coupled)
 
-`Git::prepare_history_rewrite` groups repository membership, bare/shallow flags
-and `--git-path HEAD` into one fresh `rev-parse` call per safety pass. Its parser
-requires exactly two boolean records then treats all remaining bytes as the native
-path; it must not split embedded path newlines. Other safety checks and the entire
-final pre-publication pass still run. Parser tests cover malformed flags and native
-path framing; linked-worktree coverage includes a newline path on Unix and Unicode
-on Windows. The bare-repository scenario checks pending-state refusal, object/ref
-preservation during preview, successful apply and idempotent repetition.
+Check both combined `rev-parse` queries. In src/git/repository.rs, discovery
+normally reads the bare flag, Git directory, common directory and worktree root
+together. Exercise separate lookups for bare repositories and ambiguous paths.
+In src/git.rs, `Git::prepare_history_rewrite` normally reads the bare and shallow
+flags, HEAD and graft paths, tip and symbolic branch together. Check fallback
+when the six records are ambiguous, Git emits diagnostics or HEAD is detached.
+Preserve embedded newlines in native paths. Repeat all safety checks before
+publication, including pending operations, replacements, grafts and tracked changes.
+Exercise linked worktrees with Unix newlines and Windows Unicode, and bare
+repositories with pending operations, read-only preview and idempotent apply.
 
 **Authority:** AGENTS.md History guarantees; README.md Preview and apply, Safety rules, Scope and recovery.
 
-**Trace:** src/engine.rs preview/apply -> Git::load_profile -> src/history.rs run/build_plan -> src/git.rs prepare_history_rewrite -> src/git/walk.rs walk_revision_chunks -> src/git/batch.rs BatchCatFile::read_commit_headers -> history/commit parse_metadata -> validated parent-entry indices and change flags. The validated revision stream arrives in bounded batches. A temporary OID lookup records whether each parent changed. Apply retains entries and ordered parent indices for changed commits only. Compare planner RSS separately from Git child memory and signing time. Apply rereads changed commits through another persistent batch reader, resolves changed parents by index and preserves unchanged parent headers, passes ownership of the original buffer to rewrite_commit (rebuilding headers separately and moving the message only when header size changes) -> gpg::sign_payload -> embed_signature -> CommitWriter::write_commit -> CommitWriter::finish -> batched signatures_match_profile. Planning retains headers only, drains the entire advertised body through the reader buffer, then checks its separator before parsing metadata; partial bodies fail even after headers are complete. Interrupted reads retry. Apply reads each full body into reserved capacity as bytes arrive and checks its exact length before the separator. Exercise both an empty message following a separator and EOF immediately after the final header newline, including signature verification and byte-exact descendant reconstruction. Header size remains unrestricted; memory savings concern messages, not unbounded/malformed header sections. Signature batches of at least 32 distinct OIDs use at most four workers, bounded by available CPU parallelism; smaller batches remain serial. Every started worker is joined before success/error returns and results preserve original request positions. Signing remains sequential. Writer completion and every verification batch must succeed before the safety/ref checks. Only after all entries complete does it rerun prepare_history_rewrite, compare branch and original tip, and call update_branch_with_backup. src/git/transaction.rs prepares an update through HEAD (locking HEAD and its referent), rechecks its symbolic branch while locked, and commits or aborts. Abort precedes process cleanup before requesting commit so Windows lockfiles are released. Once commit is requested, close/drain/wait rather than send abort; missing acknowledgement is reported as an uncertain outcome with the branch, backup, and tips.
+**Branch signing** follows src/engine.rs preview/apply through Git::load_profile,
+src/history.rs build_plan, src/git/walk.rs walk_revision_chunks and
+src/git/batch.rs BatchCatFile::read_commit_headers. Check that planning drains
+each message and validates the separator even after complete headers. Retry
+interrupted reads and reject truncated bodies. Header size is unrestricted.
+Verify signed identity matches before propagating changes parent first. Track
+each visited ID, retaining entries and ordered parent indices only for changed
+commits during apply.
+
+**Apply** rereads changed objects in full, resolves parent indices and calls
+rewrite_commit in src/history/commit.rs. Check unchanged parent spelling, an
+empty message and EOF after the last header newline. Follow Profile::signing_session,
+embed_signature and CommitWriter::write_commit. In src/git/verify.rs,
+SignatureVerifier::check_new checks rewritten bytes immediately. A mismatch
+must stop publication. Only unresolved signatures wait for CommitWriter::finish
+and verify_signed. Require both writer and verifier success before rechecking
+repository safety, branch, tip and reviewed profile.
+
+**Publication** goes through update_branch_with_backup and publish_tip in
+src/git.rs. In src/git/transaction.rs check that preparation locks HEAD and its
+referent, then rechecks the symbolic branch under lock. Abort before process
+cleanup to release Windows locks. Once commit is requested, close, drain and
+wait. A missing acknowledgement must report an uncertain outcome with the
+branch, backup and tips.
 
 **Questions:** Does every merge parent get mapped in original order? Can parsing/reconstruction change bytes outside parents/signatures, including continuation headers, non-UTF-8 messages, encoding, and timestamp metadata? Are SHA-1 and SHA-256 signature headers selected consistently? Can a verified matching descendant be incorrectly reused after a parent changes? Can an affected mergetag or a nonmatching signature escape planning refusal? Do merge tags for unchanged parents survive when a different parent changes? Is preview actually free of object writes as well as ref changes? Are unfinished operations refused even with a clean index/worktree, including in linked worktrees? Does a concurrent branch/tip/worktree change between planning and transaction violate the contract? Distinguish the safety recheck from what the transaction itself protects.
 
@@ -29,7 +54,22 @@ preservation during preview, successful apply and idempotent repetition.
 
 Trace desktop/renderer/history.js, graph.js, commit-menu.js, finder.js, diff.js and editor.js through the sandboxed preload to desktop/main.cjs, desktop/history.cjs, desktop/workspace.cjs and src/engine.rs. Confirm only validated operations and IDs reach the bound repository. In src/git/browse.rs and src/git/navigate.rs, inspect query and snapshot binding, literal path handling, read limits and disabled external diff and text conversion tools. Exercise paged, shallow, detached, bare, orphaned, stashed and merged histories. Check tagged trees, byte-oriented names, binary files, symlinks, submodules, old reflog entries and ambiguous IDs. Render repository content as inert text. Detail reads may finish out of order. Check that menu commands distinguish single and group edits, comparison pins bind to IDs, and graph navigation rechecks snapshots before restoring selections.
 
-Trace the stdin request and review digest through src/history/edit/request.rs and src/history/edit.rs. Check eligibility against actual reachability, including filtered and hidden selections. Keep required descendant rewrites, explicit replacements, renewals and removals distinct. Compare raw bytes and roots before and after. In src/history/structure.rs and src/git/trees.rs check range topology, side children, conflict refusal, tree ordering, mode bits, gitlinks and final tree equality. Ensure an edit cannot collapse unrelated commits. A new branch requires its own confirmation and leaves the checkout unchanged.
+Trace the request and review digest through src/history/edit/request.rs and
+src/history/edit.rs. In src/git/walk.rs check the ancestry path from a single
+selection or the oldest structural member to the tip. For 2–128 selected commits
+outside structural edits, the planner can exclude the parents of a common base
+without an ancestry filter.
+Check the full-walk fallback for roots, disconnected selections and excessive
+parent counts. Require every selected ID to be reachable, including hidden rows.
+Omitted parents retain their original IDs. When a merge side is omitted, check
+the new reachable count against the original count minus affected commits plus
+written commits. Probe convergence with a surviving sibling outside the walk.
+
+Keep required descendant rewrites, explicit replacements, renewals and removals
+distinct. Compare raw bytes and roots before and after. In src/history/structure.rs
+and src/git/trees.rs check range topology, side children, conflict refusal, tree
+ordering, mode bits, gitlinks and final tree equality. A new branch requires its
+own confirmation and leaves the checkout unchanged.
 
 Use tests/desktop/history.test.cjs, tests/desktop/workspace.test.cjs, tests/desktop/history-window.cjs and tests/integration/desktop/{graph,edits,keys}.rs. Cross-check docs/history.md and docs/signing.md. Confirm previews do not write objects or refs, editor cancellation retains drafts when promised, and neither signing nor editing approvals survive a repository switch. In selective edits, ensure the signer is decoded from the profile bytes in the review digest. Swap the executable while keeping the same fingerprint and verify the alternate program never runs and no refs move.
 
@@ -56,7 +96,7 @@ Trace these inputs to their consumers without dumping personal configuration or 
 | Folder selection | desktop/workspace.cjs open/request -> src/engine.rs -> src/git/repository.rs | The picker may resolve a subfolder. Move a nested checkout before confirmation and replace it with an identical clone. Check both repositories for profile, object and ref changes. |
 | Review and sign | desktop/workspace.cjs preview/apply -> native confirmation -> history::run_checked | Cancel preserves the preview. Apply consumes it and checks branch, tip, profile and counts including replacements and re-signatures. Check warnings with a second test key and a verified descendant whose parent changes. |
 | Uncertain publication | src/git/transaction.rs -> recovery file in app data -> Workspace.open/acknowledge -> engine outcome | Lose the acknowledgement after a real commit. Inspect branch and backup across navigation and restart. Confirm a partial record blocks another apply and that failed backup reads cannot appear empty. |
-| Undo or redo | Workspace.reverse -> native confirmation -> history::reverse -> Git::publish_tip | Require the last confirmed in-memory result. Switch worktrees, change HEAD, alter the backup or dirty the checkout. Check the locked source ref, identical tree, fresh backup, matching receipt and clearing of reversal authority on reopen. |
+| Undo or redo | Workspace.reverse -> native confirmation -> history::reverse -> Git::publish_tip | Require the last confirmed in-memory result. Check repeated previews reuse the reader and still recheck the backup. Switch worktrees, change HEAD, alter the backup or dirty the checkout. Check the locked source ref, identical tree, fresh backup, matching receipt and clearing of reversal authority on reopen. |
 | Match field / stored version | Signing profile -> Profile::encode/decode -> history/commit parse_metadata | Author default for new setup, committer for legacy v1, explicit mode for v2 OpenPGP and v3 SSH. Change an external profile while editing and verify stale saves fail before writing. |
 | autopen.profile | profile.rs CONFIG_KEY; git.rs local store/load | Require exactly one local value. Explicit config queries clear GIT_CONFIG so an alternate file cannot conflict with local profile access or global program discovery. |
 | GnuPG picker or saved program | gpg::discover explicit branch -> stored PathBuf | Explicit path is validated, then used for signing, public-key lookup and Git verification fallback; relative/native paths and platform encoding matter. |
@@ -66,7 +106,11 @@ Trace these inputs to their consumers without dumping personal configuration or 
 | SSH keys and agents | src/ssh.rs, src/profile.rs and desktop/profile-transfer.cjs | Inspect Git preferences, public-only duplicates, native .pub paths, picked agent identities, client capability checks, stalled listings, stale pairs, empty sockets, imported fingerprints and test signatures. Use disposable keys exclusively. Discovery must never launch a repository-provided key command. Verify public copy and export exclusions. |
 | Verification fallbacks | src/git/verify.rs, src/git.rs parse_signature_verification and src/ssh.rs verify_external | For unresolved OpenPGP signatures, check `git show` uses the configured GnuPG program and matches G or U with the primary fingerprint. For a matching non-Ed25519 SSH key or any configured `gpg.ssh.revocationFile`, check direct `ssh-keygen -Y verify` with a pinned allowed-signers file and principal. Exercise revoked keys, missing files and KRLs, including Ed25519. Reject malformed or foreign SSH envelopes without spawning a verifier. Check mixed histories and program overrides. |
 
-Inspect unset, empty, invalid, and conflicting inputs in isolated scenarios. The Electron main process retains the selection and reviewed plan. Each native operation loads current repository state in a fresh engine process. Settings discovered during setup and settings inherited per invocation must be distinguished.
+Inspect unset, empty, invalid and conflicting inputs in isolated scenarios.
+The Electron main process retains the selection and reviewed plan. Check
+engineEnvironment reuse against PATH and GIT_AUTOPEN_GIT changes. Distinguish
+the environment inherited when a worker starts from the repository state
+checked on each request. Desktop writes use fresh processes.
 
 ### Desktop settings, restoration and updates
 
@@ -119,13 +163,30 @@ docs/releasing.md with the behavior exercised.
 
 ### Process lifetime, resource cost, and operator evidence
 
-**Anchors:** src/process.rs start_piped, bounded_line, capture_with_input, and check_status; src/git.rs command/capture/capture_config/capture_with_input, src/git/write.rs CommitWriter/IndexPack, src/crypto.rs git_object_id and zlib_stored and src/git/verify.rs signatures_match_profile, src/git/transaction.rs Transaction::exchange/Drop, src/git/batch.rs BatchCatFile::read_commit/Drop (OID/framing checks and termination before wait); src/gpg.rs sign_payload; src/history.rs run and HistoryResult::write_to; src/engine.rs main.
+**Anchors:** src/process.rs start_piped, bounded_line, capture_with_input, and check_status; src/git.rs command/capture/capture_config/capture_with_input, src/git/write.rs CommitWriter/IndexPack, src/crypto.rs git_object_id and zlib_stored, src/git/verify.rs SignatureVerifier, src/git/transaction.rs Transaction::exchange/Drop, src/git/batch.rs BatchCatFile::read_commit/Drop (OID/framing checks and termination before wait); src/gpg.rs sign_payload; src/history.rs run and HistoryResult::write_to; src/engine.rs main, serve and framed_request.
 
-The Electron main process serializes foreground actions. Bounded detail reads, recovery saves and background updates can overlap them. Check that cancellation reaches the active read and its Git subprocesses or the active transfer, never a publication. Cancel a finder read and a refresh after apply, undo or branch creation. Compare the reported outcome with refs and backups. The engine owns Git, GnuPG and OpenSSH child processes. Trace failure messages through stderr, the IPC result and the renderer.
+Trace desktop/main.cjs through nativeEngine and ReadWorker in desktop/workspace.cjs.
+One `autopen-engine serve` worker handles detail reads independently while
+another serializes other eligible reads and previews. Check length-prefixed
+requests and status responses, the 16 MiB limits and recovery after a malformed
+request. Reuse a Session only after checking the root, directory identities and
+linked-worktree pointers. Check that dispatch errors discard the batch reader,
+writes retire both workers even on failure, and closing the repository releases
+its files.
+
+The Electron main process serializes foreground actions. Bounded detail reads, recovery saves and background updates can overlap them. Check that cancellation reaches the active read and its Git subprocesses or the active transfer, never a publication. Cancel a finder read and a refresh after apply, undo or branch creation. Compare the reported outcome with refs and backups. The engine owns Git, GnuPG and OpenSSH child processes. Trace failure messages through framed errors or stderr, the IPC result and the renderer.
 
 Follow payload writes, stdin closure, stdout/stderr draining, child wait/kill paths, and batch framing (OID/type/size/content/separator). Assess early exit, broken pipe, malformed output, large commit payloads, and cancellation without inferring a demonstrated hang from a coding pattern alone. Preserve the parent-first walk and persistent reader; measure process counts, memory and runtime on synthetic histories before recommending optimizations. Planning tracks visited OIDs. Apply stores new OIDs by changed-entry index and reads those commits again. Measure a sparse rewrite as well as a rewrite affecting most of the history.
 
-GnuPG status and errors are captured on stderr; sign_payload requires one SIG_CREATED record confirming a detached binary signature plus ASCII armor. Exercise a keyring with textmode enabled and verify that changing line endings invalidates the result. Multiple signing records (for example inherited local-user entries) produce an actionable error before the current object is written; Git verification establishes the configured primary fingerprint. History adds original commit context for metadata, reconstruction, signing, embedding, and object-write failures. Git verification returns machine output with status and primary fingerprint. Git batch and ref-transaction stderr are inherited directly; other Git failures pass through formatted captured stderr. The engine writes the diagnostic to stderr and exits 2. It emits a structured summary after the rewrite returns. Trace the specific error end to end and inspect whether a commit ID or operation context survives. No central logger exists to supply a missing correlation ID.
+For GnuPG subprocess signing, sign_payload requires one SIG_CREATED record
+confirming a detached binary signature plus ASCII armor. Test textmode and
+line-ending changes. Multiple records from inherited local-user entries must
+fail before writing that commit. Correlate original commit IDs with failures
+during reconstruction, signing, embedding and writing. Distinguish agent
+protocol errors from Git fallback status and primary fingerprint records.
+One-shot engine errors use stderr and exit code 2. A served request can return
+status 2 with an error payload and keep the worker alive. Check the next reply
+for leaked output and keep raw diagnostics out of the desktop log.
 
 Use captured stdout/stderr, exit status, raw objects, and ref snapshots together. Verify failures do not print success; printed old/new/backup values must match actual committed refs. Missing output alone does not show that no objects were written. Large-output/hang and pinentry cancellation scenarios require bounded isolated probes; if unavailable, record the unverified boundary. Redact sensitive material from diagnostics and reports.
 
@@ -166,11 +227,13 @@ Use the modules under `tests/integration/` through the single `integration` harn
 | Boundary | Checks to inspect |
 | --- | --- |
 | Commit bytes | Use strict Git validation and compare reconstructed bytes. Cover empty historical names and emails in all match modes, an absent message separator, non-UTF-8 messages, folded or valueless unknown headers, mixed-case merge parents and merge tags. Distinguish recognized signature headers from all other `gpgsig` prefixes. Check idempotency after reparenting. |
-| Plan and reconstruction memory | Compare preview RSS separately from Git child memory and signing time. Planning retains header metadata for a bounded batch. Check that preview discards completed batches and apply retains parent ranges only for changed commits. Inspect fallible reservations, folded signature width and whether the message moves when headers change size. Allocators can have transient peaks. |
-| Reader | Exercise repeated batches, pending reads, a mismatched OID, `usize::MAX` size, a 2 MiB valid body, interrupted input, and a short later response after complete headers. Bound the protocol header, require the final object separator and reap a child blocked writing on failure. |
+| Plan and reconstruction memory | Compare preview RSS separately from Git child memory and signing time. Branch signing retains header metadata per batch. Measure full verification bodies separately, including a single message over the 4 MiB grouping threshold. Check that preview discards completed batches and apply retains parent ranges only for changed commits. Inspect fallible reservations, folded signature width and whether the message moves when headers change size. Allocators can have transient peaks. |
+| Reader | Exercise repeated batches, pending reads, a mismatched OID, `usize::MAX` size, a 2 MiB valid body, interrupted input, and a short later response after complete headers. Bound the protocol header and require the final object separator before reusing a reader. For single previews with over 1 MiB unread, check retirement and restart. Reap a child blocked writing on failure. |
 | Writer | Check SHA-1 and SHA-256 pack counts, object IDs and trailer checksums. Compare pure Rust object IDs and Git::digest with Git. Verify TreeBuilder stages trees in memory and apply streams them before commits into one `git index-pack --stdin --keep` pack. Repack before publication and run `git fsck --strict`. Check that cleanup preserves a competing writer’s marker. Check inline verification before completion and deferred checks after installation. Compare a shorter descendant byte-for-byte. Exercise the writer-fault fixture with inherited `GIT_FLUSH=0`, oversized pipes, malformed or trailing output, a wrong checksum and a late failure. Check refs, cleanup, retry and long Windows temporary roots. |
 | Agent sessions | Use tests/integration/signing.rs and tests/integration/desktop/keys.rs to count first and subsequent signing calls, exercise offline-primary subkeys, Ed25519, RSA and ECDSA, and distinguish fallback from refusal. Check SSH agent reuse, file keys, malformed replies and disconnects. |
 | Verifier | Check public Ed25519 vectors, changed payloads, wrong keys and optional OpenPGP armor checksums. Verify RSA goes directly to Git without a public key export. Try signing an unsigned commit merged with its already signed twin. Count Git and OpenSSH fallback calls in tests/integration/signing.rs and tests/integration/desktop/edits.rs. Check that parallel verification launches at most one OpenSSH capability probe. Check serial groups of 0–3 and groups of 4+ capped by available parallelism and 16 workers. Exercise deduplication and original positions, missing/extra/reordered records, malformed later results, empty input and signed descendants on either side of batch indices 127/128. Check all workers finish after failure. Exercise UTF-16 and UTF-16LE log settings and a 312-character Windows temporary root. Writer and verifier must preserve stored `core.longpaths`. |
+| Read workers | Exercise tests/desktop/workspace.test.cjs and tests/integration/desktop/graph.rs. Count child launches on repeated detail reads. Cancel a queued or active read and confirm the active worker exits before reporting cancellation. Check that its descendants also exit. Exceed a frame limit, retarget a linked worktree, switch folders and write. Send a branch request directly to `serve` and verify that only a fresh process can create it. Check worker restart, binding and reader cleanup. |
+| Selective walk | In tests/integration/desktop/edits.rs check an unsigned tip over signed ancestors, merge parent order, sibling collapse, structural side children and out-of-branch selections. Check a single tip edit skips reverse traversal and reuses the object reader. Compare inspected IDs and outcomes for bounded and full walks. |
 | Repository state | Test bare and linked worktrees, native paths containing newlines or Unicode, commit-ID filenames, untracked submodule files, tracked submodule changes with `ignore=all`, replacement refs, grafts and unfinished operations. Snapshot all objects, including unreachable ones, before and after preview. The promisor test explicitly fetches only after verifying absence. Its Windows fixture clears its own object's read-only bit before removal. |
 | Publication | Switch HEAD immediately before the transaction, reject a prepared hook, and exercise normal hook stdout. Before the commit request, verify no tool ref movement or leftover locks and retry. Suppress the acknowledgement of a *real* successful commit to test uncertainty, branch, backup and tips. Test exact LF/CRLF acknowledgement framing, size bounds, malformed input and EOF. |
 | Discovery and config | Reject later fallback queries after a usable preferred program. Exercise automatic fallback past an unusable executable, explicit failure with the previous profile intact, native Windows verbatim/device paths and isolated global includes. Test local profile writes and loads under a conflicting `GIT_CONFIG`. |

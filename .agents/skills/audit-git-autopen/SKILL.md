@@ -14,7 +14,7 @@ Resolve the current repository root from the checkout, not an old app path. Refr
 AGENTS.md's History guarantees and README.md's Safety rules own these requirements:
 
 - Preview writes no objects or refs. Apply changes only the current branch and creates its backup; setup changes only the local profile, leaving future signing settings alone.
-- Match the exact selected author/committer identity. Verify OpenPGP against the primary fingerprint with signing subkeys supported. Require a matching SSH principal and the exact case-sensitive public fingerprint.
+- Match the exact selected author/committer identity. Verify OpenPGP against the primary fingerprint with signing subkeys supported. Require the pinned SSH public key, exact case-sensitive fingerprint and `git` namespace. Check the allowed principal when invoking OpenSSH.
 - Preserve bytes outside the reviewed fields and necessary parent and signature updates. Structural edits require explicit review. Preserve the final tree and reject accidental convergence or invalidation of protected signatures.
 - Verify every newly signed commit before a final safety and branch/tip recheck and an atomic backup/branch transaction with an expected old tip. Failures before the commit request may leave unreachable objects, but must not move refs. A missing acknowledgement after requesting commit is an uncertain outcome; report branch, backup, and tips for inspection.
 - Repeat signing is idempotent. Refuse affected nonmatching signed descendants and embedded signed merge tags instead of discarding signatures.

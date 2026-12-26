@@ -111,7 +111,11 @@ impl Git {
 
     /// IDs and reference targets are separate from free-form commit text.
     /// Bind later pages to the first page's exact refs, HEAD and query.
-    pub fn graph(&self, request: GraphQuery<'_>) -> Result<Vec<String>, String> {
+    pub fn graph(
+        &self,
+        request: GraphQuery<'_>,
+        batch: &mut Option<BatchCatFile>,
+    ) -> Result<Vec<String>, String> {
         if request.query.len() > 4096
             || request.query.contains(['\r', '\n', '\0'])
             || request.offset > i32::MAX as usize
@@ -120,31 +124,46 @@ impl Git {
             return Err("Invalid history page. Refresh the graph.".into());
         }
         let (refs, mut state) = self.refs()?;
-        let head = self.capture(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
-        let tip = if head.status.code() == Some(1) {
-            String::new()
-        } else {
-            check_status(&head, "Could not read HEAD")?;
-            parse_oid_output(head.stdout)?
-        };
-        let branch = self.capture(&["symbolic-ref", "--quiet", "HEAD"])?;
-        let branch = if branch.status.code() == Some(1) {
-            String::new()
-        } else {
-            check_status(&branch, "Could not read the current branch")?;
-            String::from_utf8_lossy(branch.stdout.trim_ascii_end()).into_owned()
-        };
         let flags = self.capture(&[
             "rev-parse",
             "--is-shallow-repository",
             "--is-bare-repository",
             "--show-object-format",
+            "HEAD^{commit}",
+            "--symbolic-full-name",
+            "HEAD",
         ])?;
-        check_status(&flags, "Could not inspect history format")?;
         let display = String::from_utf8_lossy(&flags.stdout);
-        let flags: Vec<_> = display.lines().collect();
-        let [shallow, bare, format] = flags.as_slice() else {
-            return Err("Unsupported repository format".into());
+        let flags_lines: Vec<_> = display.lines().collect();
+        let (shallow, bare, format, tip, branch) = match flags_lines.as_slice() {
+            [shallow, bare, format, tip, branch]
+                if flags.status.success() && branch.starts_with("refs/") =>
+            {
+                validate_oid(tip)?;
+                (shallow, bare, format, tip.to_string(), branch.to_string())
+            }
+            [shallow, bare, format, ..] => {
+                // Unborn HEAD still has a branch. Detached HEAD has only an ID.
+                let head = self.capture(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+                let tip = if head.status.code() == Some(1) {
+                    String::new()
+                } else {
+                    check_status(&head, "Could not read HEAD")?;
+                    parse_oid_output(head.stdout)?
+                };
+                let branch = self.capture(&["symbolic-ref", "--quiet", "HEAD"])?;
+                let branch = if branch.status.code() == Some(1) {
+                    String::new()
+                } else {
+                    check_status(&branch, "Could not read the current branch")?;
+                    String::from_utf8_lossy(branch.stdout.trim_ascii_end()).into_owned()
+                };
+                (shallow, bare, format, tip, branch)
+            }
+            _ => {
+                check_status(&flags, "Could not inspect history format")?;
+                return Err("Unsupported repository format".into());
+            }
         };
         let boundary_ids = if *shallow == "true" {
             self.shallow_boundaries()?
@@ -305,7 +324,7 @@ impl Git {
         if entries.is_empty() {
             return Ok(fields);
         }
-        let mut batch = self.cat_file_batch()?;
+        let batch = self.reader(batch)?;
         for chunk in entries.chunks(BatchCatFile::MAX_REQUESTS) {
             batch.queue_commits(chunk)?;
             for &id in chunk {
@@ -320,9 +339,12 @@ impl Git {
         Ok(fields)
     }
 
-    pub fn detail(&self, oid: &str) -> Result<Vec<String>, String> {
-        validate_oid(oid)?;
-        let (raw, truncated) = self.cat_file_batch()?.read_prefix(oid, 1024 * 1024)?;
+    pub fn detail(
+        &self,
+        oid: &str,
+        batch: &mut Option<BatchCatFile>,
+    ) -> Result<Vec<String>, String> {
+        let (_, raw, truncated) = self.preview_object(batch, oid, "commit", 1024 * 1024)?;
         Ok(display_fields(oid, &raw, truncated, true))
     }
 
@@ -332,9 +354,9 @@ impl Git {
         oid: &str,
         whitespace: &str,
         context: &str,
+        batch: &mut Option<BatchCatFile>,
     ) -> Result<Vec<String>, String> {
         validate_oid(oid)?;
-        let info = self.detail(oid)?;
         let mut command = self.command();
         command.args([
             "-c",
@@ -370,7 +392,7 @@ impl Git {
         }
         command.arg(format!("--unified={context}"));
         if base.is_empty() {
-            if !info[1].is_empty() {
+            if !self.detail(oid, batch)?[1].is_empty() {
                 return Err("Choose a parent to compare against.".into());
             }
         } else {
@@ -378,7 +400,9 @@ impl Git {
             if base.len() != oid.len() {
                 return Err("The two commit IDs do not use the same format.".into());
             }
-            self.cat_file_batch()?.read_prefix(base, 0)?;
+            let batch = self.reader(batch)?;
+            batch.expect(oid, "commit")?;
+            batch.expect(base, "commit")?;
             command.arg(base);
         }
         command.arg(oid).arg("--");
@@ -407,7 +431,7 @@ impl Git {
     pub fn branch_from(&self, oid: &str, name: &str) -> Result<(), String> {
         validate_oid(oid)?;
         self.local_branch_ref(name)?;
-        self.cat_file_batch()?.read_prefix(oid, 0)?;
+        self.cat_file_batch()?.expect(oid, "commit")?;
         self.check_repository()?;
         let result = self.capture(&["branch", "--no-track", "--", name, oid])?;
         check_status(&result, "Could not create the branch")

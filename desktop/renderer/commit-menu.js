@@ -40,6 +40,14 @@ function showCommitMenu(viewport, state, point, range, choose) {
       !!model.repo.profile && ['verify', 'Verify signature', 'shield-check'],
     null,
     ['files', 'Show changes', 'diff', 'D'],
+    !!state.selectionView && ['showContext', 'Reveal in graph', 'git-branch'],
+    !state.selectionView &&
+      selected.size > 0 && [
+        'selection',
+        'Show selected commits',
+        'list-checks',
+        'S',
+      ],
     row.tree && ['tree', 'Browse files', 'folder-open'],
     ['pin', pinned ? 'Unpin commit' : 'Pin for comparison', 'pin', 'P'],
     !!pin &&
@@ -53,6 +61,7 @@ function showCommitMenu(viewport, state, point, range, choose) {
     null,
     ['branch', 'Create branch here…', 'git-branch'],
     ['copyId', 'Copy commit ID', 'copy'],
+    ['copySummary', 'Copy ID and subject', 'copy'],
     ['copyMessage', 'Copy message', 'copy'],
   ]
   const menu = document.createElement('dialog')

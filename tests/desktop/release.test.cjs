@@ -44,6 +44,26 @@ test('a failed package still exits with an error after builder cleanup', () => {
   assert.equal(result.status, 1)
 })
 
+test('Windows packaging has a native icon for the taskbar and installer', async () => {
+  const file = manifest.build.win.icon
+  assert.equal(path.extname(file), '.ico')
+  const icon = await fs.readFile(path.resolve(__dirname, '../..', file))
+  assert.deepEqual([...icon.subarray(0, 4)], [0, 0, 1, 0])
+  const sizes = new Set()
+  const count = icon.readUInt16LE(4)
+  for (let i = 0; i < count; i++) {
+    const entry = 6 + i * 16
+    const bytes = icon.readUInt32LE(entry + 8)
+    const offset = icon.readUInt32LE(entry + 12)
+    assert.ok(offset >= 6 + count * 16)
+    assert.ok(bytes > 0 && offset + bytes <= icon.length)
+    assert.equal(icon[entry], icon[entry + 1])
+    // ICO encodes a 256-pixel dimension as zero.
+    sizes.add(icon[entry] || 256)
+  }
+  for (const size of [16, 32, 48, 256]) assert.ok(sizes.has(size))
+})
+
 test('stable publishing requires the exact tag and every version in sync', () => {
   const stable = { ...main, event: 'push', ref: 'refs/tags/v0.3.0' }
   assert.deepEqual(releasePlan(stable), {

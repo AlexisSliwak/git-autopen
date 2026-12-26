@@ -119,7 +119,7 @@ class Controls {
       ? path.join(app.getPath('appData'), 'Git Autopen Preferences')
       : data
     this.preferences = Preferences.inDirectory(settings)
-    this.session = new Session(path.join(data, 'session.json'))
+    this.session = new Session(path.join(data, 'session.json'), workspace)
     this.log = new Diagnostics(path.join(data, 'diagnostics.json'))
     this.drafts = new Drafts(data)
     this.updater = new Updater({
@@ -314,11 +314,13 @@ class Controls {
     this.watcher = null
     this.updater.cancel()
   }
+  sessionRepository() {
+    return this.preferences.data.global.restore
+      ? this.workspace.session()
+      : null
+  }
   saveSession() {
-    return this.session.save(
-      this.window(),
-      this.preferences.data.global.restore ? this.workspace.session() : null,
-    )
+    return this.session.save(this.window(), this.sessionRepository())
   }
   view() {
     return {
@@ -365,6 +367,9 @@ class Controls {
   }
   register(handle) {
     const win = this.window
+    handle('pinRecent', (dir, pinned) =>
+      this.session.pinRecent(win(), this.sessionRepository(), dir, pinned),
+    )
     handle('layout', async (data, history) => {
       this.session.layout = layout(data)
       this.session.rememberHistory(history)

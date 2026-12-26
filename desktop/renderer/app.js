@@ -193,14 +193,18 @@ async function refreshAfterWrite(outcome, refresh) {
     throw new Error(outcome + ' Could not refresh the view. ' + error.message)
   }
 }
+function adoptRecent(state) {
+  // Updating pins or removing an entry never re-inspects the checkout.
+  model.recent = state.recent
+  model.recentWarning = state.recentWarning
+}
 function adopt(state) {
   const changed =
     JSON.stringify(model.repo?.profile) !==
       JSON.stringify(state.repo?.profile) ||
     model.repo?.profileError !== state.repo?.profileError
   model.repo = state.repo
-  model.recent = state.recent
-  model.recentWarning = state.recentWarning
+  adoptRecent(state)
   model.pending = state.pending
   model.reversal = state.reversal
   if (state.preferences) readSettings(state)
@@ -338,16 +342,93 @@ function resetDraft() {
   historyWorkspace.changedDraft()
 }
 function recentFolders(manage = false) {
-  return model.recent
-    .map((r, i) => {
-      const current = r.dir === model.repo?.dir
-      const entry = `<button type="button" class="recent-btn" title="${escape(r.dir)}" data-action="recent" data-index="${i}" ${current ? 'aria-current="true" disabled data-block' : ''}>
-      ${icon('folder-git-2')}<span><bdi>${escape(r.name)}</bdi><bdi class="folder-path">${escape(r.dir)}</bdi></span>${current ? icon('check') : glyph('arrow')}</button>`
+  return recentEntries()
+    .map(({ name, dir, index, pinned }) => {
+      const current = dir === model.repo?.dir
+      const duplicate = model.recent.some(
+        (other) => other.dir !== dir && other.name === name,
+      )
+      const label = escape(duplicate ? dir : name)
+      const entry = `<button type="button" class="recent-btn${duplicate ? ' same-name' : ''}" title="${escape(dir)}" data-action="recent" data-index="${index}" ${current ? 'aria-current="true" disabled data-block' : ''}>
+      ${pinned ? glyph('pin') : icon('folder-git-2')}<span><bdi>${escape(name)}</bdi><bdi class="folder-path">${escape(dir)}</bdi></span>${current ? icon('check') : glyph('arrow')}</button>`
       if (!manage) return entry
-      return `<div class="recent-entry">${entry}<button class="icon-button" data-action="forgetRecent" data-index="${i}" aria-label="Remove ${escape(r.name)} from recent repositories" title="Remove from recent repositories">${icon('x')}</button></div>`
+      const pin = pinned ? 'Unpin repository' : 'Pin repository'
+      return `<div class="recent-entry">${entry}
+      <button class="icon-button recent-pin" data-action="pinRecent" data-index="${index}" aria-label="${pin} ${label}" aria-pressed="${!!pinned}" title="${pin}">${glyph('pin')}</button>
+      <button class="icon-button" data-action="forgetRecent" data-index="${index}" aria-label="Remove ${label} from recent repositories" title="Remove from recent repositories">${icon('x')}</button>
+    </div>`
     })
     .join('')
 }
+function showRepositories() {
+  const query = repositories.querySelector('#folderQuery')?.value || ''
+  repositories.innerHTML = `<div class="modal-head"><h2>Repositories</h2>
+    <button class="icon-button" aria-label="Close">${icon('x')}</button></div>
+    ${
+      model.recent.length
+        ? `${model.recent.length > 1 ? `<label class="list-filter">${glyph('search')}<input id="folderQuery" type="search" autocomplete="off" spellcheck="false" autofocus aria-label="Filter recent repositories" placeholder="Filter by name or path" value="${escape(query)}"></label>` : ''}
+      <p>Pin up to seven folders to keep them on this list.</p><div id="folderRows">${recentFolders(true)}</div>
+      <p id="noFolders" role="status" hidden>No matching repositories. Open a folder or clear the filter.</p>`
+        : '<p>Open a local folder to get started.</p>'
+    }
+    <p class="modal-error" role="alert"></p>
+    <div class="actions">${model.repo ? button('closeRepository', 'Close repository', null, 'quiet') : ''}${openControl(model.recent.length < 2)}</div>`
+  if (query) filterRecent(query)
+  if (!repositories.open) repositories.showModal()
+}
+function filterRecent(query) {
+  const tokens = query.trim().toLowerCase().split(/\s+/)
+  let count = 0
+  for (const row of repositories.querySelectorAll('.recent-entry')) {
+    const { dir } = model.recent[row.querySelector('.recent-btn').dataset.index]
+    row.hidden = !tokens.every((term) => dir.toLowerCase().includes(term))
+    if (!row.hidden) count++
+  }
+  repositories.querySelector('#noFolders').hidden = count > 0
+}
+function togglePin(index) {
+  const entry = model.recent[index]
+  if (!entry) return
+  return run(
+    entry.pinned ? 'Unpinning folder…' : 'Pinning folder…',
+    async () => {
+      const state = await api.pinRecent(entry.dir, !entry.pinned)
+      adoptRecent(state)
+      if (repositories.open) showRepositories()
+      announce(entry.pinned ? 'Repository unpinned.' : 'Repository pinned.')
+    },
+  )
+}
+repositories.addEventListener('keydown', (event) => {
+  if (
+    model.busy ||
+    event.isComposing ||
+    event.altKey ||
+    event.metaKey ||
+    event.ctrlKey
+  )
+    return
+  const input = repositories.querySelector('#folderQuery')
+  const rows = [
+    ...repositories.querySelectorAll(
+      '.recent-entry:not([hidden]) .recent-btn:enabled',
+    ),
+  ]
+  const i = rows.indexOf(event.target)
+  if (input && event.target === input && event.key === 'Enter') {
+    event.preventDefault()
+    rows[0]?.click()
+  } else if (
+    (i >= 0 || event.target === input) &&
+    ['ArrowDown', 'ArrowUp'].includes(event.key)
+  ) {
+    event.preventDefault()
+    if (event.key === 'ArrowDown')
+      rows[Math.min(i + 1, rows.length - 1)]?.focus()
+    else if (i > 0) rows[i - 1].focus()
+    else input?.focus()
+  }
+})
 function goToButton() {
   const hint = shortcutOwner('P') ? 'Go to' : 'Go to · ' + shortcutLabel('P')
   return `<button type="button" class="button mini quiet" data-action="goTo" aria-haspopup="dialog" title="${hint}">${glyph('search')}Go to</button>`
@@ -386,7 +467,7 @@ function workspaceHeader() {
   const label = model.repo?.name || 'Repositories'
   return `<header class="topbar">
     <button class="icon-button" id="toggleRail" data-action="toggleRail" title="Toggle sidebar" aria-label="Toggle sidebar" aria-controls="rail" aria-expanded="${!model.collapsed}">${icon('panel-left')}</button>
-    <button class="repo-switch" data-action="repositories" aria-haspopup="dialog" aria-label="Switch repository, ${escape(label)}" title="${escape(model.repo?.dir || 'Switch repository')}">
+    <button class="repo-switch" data-action="repositories" aria-haspopup="dialog" aria-label="Switch repository, ${escape(model.repo?.dir || label)}" title="${escape(model.repo?.dir || 'Switch repository')}">
       ${icon('folder-git-2')}<bdi>${escape(label)}</bdi>${glyph('fold')}</button>
     ${inHistory ? historyWorkspace.header() : `<span class="grow"></span>${goToButton()}${openControl()}`}
   </header>`
@@ -768,6 +849,15 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
   const previousControl = document.activeElement
   const focus = previousControl?.dataset
   const action = focus?.action
+  const rowRef = previousControl?.closest('.backup-item')?.dataset.ref
+  const selection =
+    previousControl?.selectionStart == null
+      ? null
+      : [
+          previousControl.selectionStart,
+          previousControl.selectionEnd,
+          previousControl.selectionDirection,
+        ]
   model.recording = null
   model.signing = signing
   model.busy = label
@@ -782,8 +872,10 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
         historyWorkspace.session(),
       )
   } catch (error) {
-    if (modal.open)
-      modal.querySelector('.modal-error').textContent = error.message
+    if (modal.open || repositories.open)
+      (modal.open ? modal : repositories).querySelector(
+        '.modal-error',
+      ).textContent = error.message
     else {
       model.error = error.message
       content.scrollTop = 0
@@ -806,10 +898,28 @@ async function run(label, work, { signing = false, focusPlan = false } = {}) {
       (model.page !== previousPage || previousFolder !== model.repo?.dir)
     )
       target = content.querySelector('h1')
-    if (!target && action)
+    if (
+      !target &&
+      previousControl?.id &&
+      previousControl.matches('input,textarea,select')
+    ) {
+      const input = document.getElementById(previousControl.id)
+      if (input?.value === previousControl.value && !input.disabled) {
+        target = input
+        if (selection && input.selectionStart !== null)
+          input.setSelectionRange(...selection)
+      }
+    }
+    if (!target && action) {
+      const root = repositories.open ? repositories : content
+      const controls = root.querySelectorAll('[data-action="' + action + '"]')
       target =
-        content.querySelector('[data-action="' + action + '"]') ||
-        document.querySelector('#updateStatus button')
+        Array.from(controls).find((control) =>
+          rowRef
+            ? control.closest('.backup-item')?.dataset.ref === rowRef
+            : control.dataset.index === focus.index,
+        ) || document.querySelector('#updateStatus button')
+    }
     if (!target && focus) {
       for (const key of ['section', 'channel', 'switch', 'binding', 'option']) {
         if (focus[key]) {
@@ -1011,18 +1121,13 @@ const actions = {
   pick: () => run('Choosing a repository…', () => selectRepository('pick')),
   closeRepository: () =>
     run('Closing repository…', () => selectRepository('closeRepository')),
-  repositories: () => {
-    repositories.innerHTML = `<div class="modal-head"><h2>Repositories</h2>
-      <button class="icon-button" aria-label="Close">${icon('x')}</button></div>
-      ${model.recent.length ? recentFolders(true) : '<p>Open a local folder to get started.</p>'}
-      <div class="actions">${model.repo ? button('closeRepository', 'Close repository', null, 'quiet') : ''}${openControl(true)}</div>`
-    repositories.showModal()
-  },
+  repositories: showRepositories,
+  pinRecent: togglePin,
   forgetRecent: (index) =>
     run('Updating recent repositories…', async () => {
       const result = await api.forgetRecent(model.recent[index].dir)
       if (!result) return
-      adopt(result)
+      adoptRecent(result)
       toast('Removed from recent repositories.')
     }),
   recent: (index) =>
@@ -1166,7 +1271,7 @@ const actions = {
     run('Clearing recent repositories…', async () => {
       const result = await api.clearRecent()
       if (!result) return
-      adopt(result)
+      adoptRecent(result)
       toast('Recent list cleared.')
     }),
   copy: (index) =>
@@ -1190,7 +1295,12 @@ repositories.addEventListener('close', () => {
 })
 document.addEventListener('click', (event) => {
   if (model.busy) return
-  if (repositories.open && event.target.closest('button')) repositories.close()
+  if (
+    repositories.open &&
+    event.target.closest('button') &&
+    !event.target.closest('[data-action=pinRecent]')
+  )
+    repositories.close()
   if (model.page === 'history' && historyWorkspace.click(event)) return
   const el = event.target.closest('button')
   if (!el || model.busy || el.getAttribute('aria-disabled') === 'true') return
@@ -1226,6 +1336,7 @@ document.addEventListener('click', (event) => {
   if (el.dataset.action) actions[el.dataset.action]?.(Number(el.dataset.index))
 })
 document.addEventListener('input', (event) => {
+  if (event.target.id === 'folderQuery') return filterRecent(event.target.value)
   if (model.page === 'history') historyWorkspace.input(event.target)
   if (event.target.form?.id === 'profileForm' && event.target.name) {
     model.draft[event.target.name] = event.target.value

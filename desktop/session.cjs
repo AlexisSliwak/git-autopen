@@ -158,8 +158,9 @@ function windowBounds(saved, primary, displays) {
 }
 
 class Session {
-  constructor(file) {
+  constructor(file, workspace) {
     this.file = file
+    this.workspace = workspace
     this.layout = { page: 'workspace', section: 'general', collapsed: false }
     this.repository = null
     this.history = null
@@ -170,6 +171,7 @@ class Session {
   async load() {
     try {
       const data = await readJSON(this.file)
+      this.workspace?.restorePins(data.pinnedRecent)
       this.layout = layout(data.layout)
       this.bounds = data.bounds
       this.maximized = data.maximized === true
@@ -184,7 +186,15 @@ class Session {
   rememberHistory(value) {
     this.history = historyView(value)
   }
-  save(win, repository) {
+  async pinRecent(win, repository, dir, pinned) {
+    const next = this.workspace.nextPins(dir, pinned)
+    if (next && !(await this.save(win, repository, next)))
+      throw new Error(
+        'The pin change could not be saved. Check disk space and access to your application data folder, then try again.',
+      )
+    return this.workspace.state()
+  }
+  save(win, repository, pins) {
     this.repository = repository
     if (!repository) this.history = null
     this.bounds = win.getNormalBounds()
@@ -197,10 +207,22 @@ class Session {
       history: this.history,
     }
     this.writing = this.writing
-      .then(() => writeJSON(this.file, data))
+      .then(async () => {
+        // A window resize can queue another save while a pin is pending.
+        // Read committed pins here so it cannot undo or resurrect the change.
+        await writeJSON(this.file, {
+          ...data,
+          pinnedRecent: this.workspace?.pinKeys(pins),
+        })
+        if (pins) this.workspace.pinned = pins
+        return true
+      })
       .catch(() => {
-        this.warning =
-          'The last workspace could not be saved. Check disk space and access to your application data folder.'
+        // Explicit pin changes report their own error to the caller.
+        if (!pins)
+          this.warning =
+            'The last workspace could not be saved. Check disk space and access to your application data folder.'
+        return false
       })
     return this.writing
   }

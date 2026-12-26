@@ -9,6 +9,7 @@ for (const name of [
   'reloadProfile',
   'clearRecent',
   'forgetRecent',
+  'pinRecent',
   'program',
   'keys',
   'discover',

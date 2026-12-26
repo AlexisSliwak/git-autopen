@@ -488,11 +488,16 @@ async function readRecovery(file) {
   return { branch, tip, newTip, backup }
 }
 
+const recentLimit = 8
+const pinLimit = recentLimit - 1
+const pinKey = (dir) => createHash('sha256').update(dir).digest('hex')
+
 class Workspace {
   constructor(engine, storage) {
     this.engine = engine
     this.storage = storage
     this.recent = []
+    this.pinned = new Set()
     this.recentWarning = ''
     this.close()
   }
@@ -509,6 +514,7 @@ class Workspace {
   }
   async load() {
     this.recent = []
+    this.pinned.clear()
     this.recentWarning = ''
     try {
       const data = await readJSON(this.storage)
@@ -523,12 +529,41 @@ class Workspace {
               path.isAbsolute(dir),
           ),
         ),
-      ].slice(0, 8)
+      ].slice(0, recentLimit)
     } catch (error) {
       if (error.code !== 'ENOENT')
         this.recentWarning =
           'The recent list could not be read. Choose a trusted folder with Open repository.'
     }
+  }
+  restorePins(keys) {
+    // Pins may only match existing paths. Leave room for the next open.
+    this.pinned = new Set(
+      Array.isArray(keys)
+        ? this.recent
+            .filter((dir) => keys.includes(pinKey(dir)))
+            .slice(0, pinLimit)
+        : [],
+    )
+  }
+  pinKeys(pins = this.pinned) {
+    return [...pins].map(pinKey)
+  }
+  nextPins(dir, pinned) {
+    if (!this.recent.includes(dir))
+      throw new Error('Choose a recent repository.')
+    if (typeof pinned !== 'boolean')
+      throw new Error('Choose whether to pin or unpin this repository.')
+    if (this.pinned.has(dir) === pinned) return null
+    const next = new Set(this.pinned)
+    if (pinned) {
+      if (next.size >= pinLimit)
+        throw new Error(
+          `You can pin up to ${pinLimit} repositories. Unpin one before pinning another.`,
+        )
+      next.add(dir)
+    } else next.delete(dir)
+    return next
   }
   async remember(recent) {
     try {
@@ -539,6 +574,8 @@ class Workspace {
       )
     }
     this.recent = recent
+    for (const dir of this.pinned)
+      if (!recent.includes(dir)) this.pinned.delete(dir)
     this.recentWarning = ''
   }
   async forget(dir) {
@@ -596,12 +633,16 @@ class Workspace {
       )
     if (this.recent[0] !== repo.dir) {
       try {
-        await this.remember(
-          [
-            repo.dir,
-            ...this.recent.filter((entry) => entry !== repo.dir),
-          ].slice(0, 8),
-        )
+        const entries = [
+          repo.dir,
+          ...this.recent.filter((entry) => entry !== repo.dir),
+        ]
+        if (entries.length > recentLimit)
+          entries.splice(
+            entries.findLastIndex((dir) => !this.pinned.has(dir)),
+            1,
+          )
+        await this.remember(entries)
       } catch (error) {
         this.recentWarning = error.message
       }
@@ -665,6 +706,7 @@ class Workspace {
       recent: this.recent.map((dir) => ({
         name: path.basename(dir) || dir,
         dir,
+        ...(this.pinned.has(dir) && { pinned: true }),
       })),
       repo: this.repo,
       pending: this.cleanupPending

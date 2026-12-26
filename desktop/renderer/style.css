@@ -444,8 +444,8 @@ kbd {
   color: var(--accent);
   opacity: 1;
 }
-#rail .recent-btn .folder-path,
-#rail .recent-btn .glyph {
+#rail .recent-btn:not(.same-name) .folder-path,
+#rail .recent-btn .glyph:last-child {
   display: none;
 }
 .rail-bottom {
@@ -541,7 +541,7 @@ main {
 .recent-entry .icon-button {
   flex: none;
 }
-.recent-entry .icon-button:hover {
+.recent-entry .icon-button:not(.recent-pin):hover {
   color: var(--red);
 }
 #repositories .recent-btn,
@@ -552,10 +552,48 @@ main {
   font-size: 14px;
   font-weight: 580;
 }
+.recent-pin[aria-pressed='true'],
+.recent-pin:hover {
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+#folderRows {
+  overflow: auto;
+  max-height: 52vh;
+  padding: 4px;
+}
+.recent-entry .recent-btn {
+  flex: 1;
+  min-width: 0;
+}
 .recent-btn .folder-path {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   margin-top: 4px;
   color: var(--muted);
   font: 11px var(--mono);
+}
+.list-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  position: relative;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.list-filter .glyph {
+  position: absolute;
+  color: var(--muted);
+  pointer-events: none;
+  left: 10px;
+}
+.list-filter input {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 400;
+  min-width: 0;
+  padding-left: 34px;
 }
 .page {
   width: min(1190px, 100%);

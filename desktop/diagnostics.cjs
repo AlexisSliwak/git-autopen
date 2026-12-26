@@ -11,6 +11,7 @@ const events = new Set([
   'reloadProfile',
   'clearRecent',
   'forgetRecent',
+  'pinRecent',
   'keys',
   'discover',
   'testSign',

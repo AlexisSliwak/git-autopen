@@ -208,6 +208,21 @@ function install(data, shell) {
         await text('Open a Git repository')
         await click('.hero ' + button('pick'))
         await text('240+ commits')
+        await click('.repo-switch')
+        await js(
+          'document.querySelector("#repositories [data-action=pinRecent]").focus()',
+        )
+        await click('#repositories [data-action=pinRecent]')
+        await expect(
+          'document.querySelector("#repositories").open && document.activeElement.matches("[data-action=pinRecent][aria-pressed=true]")',
+        )
+        assert.ok(
+          await js(
+            'document.querySelector("#repositories .recent-btn[aria-current=true]").disabled',
+          ),
+        )
+        await screenshot('pinned-repository')
+        await click('#repositories [aria-label=Close]')
         await click(graphAction('pin'))
         await click('.source[data-id=all]')
         await text('Browsing other refs')
@@ -221,6 +236,15 @@ function install(data, shell) {
         await text('Reopen last workspace')
       } else if (stage === 'graph-resume') {
         await text('Reopen last workspace')
+        assert.equal(
+          (await js('window.autopen.state()')).recent[0].pinned,
+          true,
+        )
+        await click('.repo-switch')
+        await expect(
+          '!!document.querySelector("#repositories [data-action=pinRecent][aria-pressed=true]")',
+        )
+        await click('#repositories [aria-label=Close]')
         await click('[data-page=history]')
         await text('1 hidden')
         await text('Start the archive')
@@ -294,7 +318,11 @@ function install(data, shell) {
         await fill('#jumpQuery', '')
         await screenshot('global-search')
         await click('#finderClose')
-        const [{ dir }] = (await js('window.autopen.state()')).recent
+        const [{ dir, pinned }] = (await js('window.autopen.state()')).recent
+        assert.equal(pinned, true)
+        await expect(
+          '!!document.querySelector(".welcome-recent [data-action=pinRecent][aria-pressed=true]")',
+        )
         await search(dir)
         await text('240+ commits')
         await click('.repo-switch')

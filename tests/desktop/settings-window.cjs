@@ -125,6 +125,7 @@ function install(data, shell) {
     stage,
     permissionPrompts,
     dialogs,
+    clipboardText,
     denyDraftSave,
   }) {
     global.setInterval = setInterval
@@ -659,6 +660,12 @@ function install(data, shell) {
         assert.ok(
           await js('document.querySelector("#updateStatus details").open'),
         )
+        await require('./qol-settings-window.cjs').duringCheck({
+          js,
+          fill,
+          expect,
+          periodicCheck,
+        })
       }
       return
     }
@@ -988,6 +995,16 @@ function install(data, shell) {
     await text('Diagnostic log')
     await fits()
     await screenshot('support')
+    await require('./qol-settings-window.cjs').exercise({
+      js,
+      click,
+      fill,
+      expect,
+      text,
+      fits,
+      screenshot,
+      clipboardText,
+    })
     const log = await js(
       'document.querySelector(".diagnostic-log").textContent',
     )

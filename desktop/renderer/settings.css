@@ -18,6 +18,84 @@
   color: var(--accent);
   flex: none;
 }
+.settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+.settings-heading .page-title,
+body.compact .settings-heading .page-title {
+  margin: 0;
+}
+.settings-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: min(310px, 100%);
+  margin: 0;
+}
+.settings-search .glyph,
+.settings-search kbd {
+  position: absolute;
+  pointer-events: none;
+  color: var(--muted);
+}
+.settings-search .glyph {
+  left: 11px;
+}
+.settings-search kbd {
+  right: 10px;
+}
+.settings-search input {
+  padding-left: 35px;
+  font-weight: 430;
+}
+.settings-search input:not(:placeholder-shown) + kbd {
+  display: none;
+}
+#settingsResults button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 13px 22px;
+  text-align: left;
+  border-top: 1px solid var(--faint);
+  outline-offset: -3px;
+}
+#settingsResults button strong {
+  font-weight: 550;
+}
+#settingsResults button small,
+#settingsResults button span:last-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+#settingsResults button small {
+  margin-top: 4px;
+}
+#settingsResults button:hover:enabled {
+  background: var(--hover);
+}
+.settings-heading:has(#settingsQuery:focus)
+  + #settingsResults
+  button:first-of-type,
+#settingsResults button:focus,
+#settingsBody .setting-row:focus-within,
+#settingsBody .settings-foot:focus-within,
+#updateStatus:focus {
+  background: var(--accent-wash);
+}
+#updateStatus:focus {
+  outline-offset: -3px;
+}
 .settings-nav {
   color: var(--muted);
   display: flex;
@@ -97,10 +175,26 @@ p.settings-note > .icon {
   margin-right: 5px;
 }
 .project-name {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
   padding: 15px 22px;
   color: var(--accent);
   font: 12px var(--mono);
   overflow-wrap: anywhere;
+}
+.project-name span {
+  font:
+    12px Inter,
+    system-ui,
+    sans-serif;
+  color: var(--muted);
+}
+.project-options select:has(option[value='']:not(:checked)) {
+  border-color: var(--accent-line);
+  background: var(--accent-wash);
 }
 .project-options .setting-row {
   align-items: stretch;
@@ -178,6 +272,17 @@ p.settings-note > .icon {
 .release-head p {
   font-family: var(--mono);
 }
+#updatePolicy {
+  font-family: Inter, system-ui, sans-serif;
+  color: var(--accent);
+}
+.release-state details code {
+  display: block;
+  margin-top: 6px;
+}
+.release-state details button {
+  padding-inline: 0;
+}
 .release-links {
   margin-left: auto;
   display: flex;
@@ -249,6 +354,22 @@ p.settings-note > .icon {
 .setting-row .issue {
   color: var(--amber);
 }
+.binding-controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.binding-controls .button {
+  font-size: 12px;
+  color: var(--accent);
+}
+.shortcut-conflict:empty,
+.shortcut-row:not(:has(.shortcut-edit[aria-pressed='true']))
+  .shortcut-conflict {
+  display: none;
+}
 .shortcut-edit {
   display: inline-flex;
   min-height: 28px;
@@ -272,6 +393,28 @@ p.settings-note > .icon {
 }
 .setting-row:has(.shortcut-edit) {
   padding-block: 10px;
+}
+.diagnostic-filters,
+.diagnostic-footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.diagnostic-filters {
+  padding: 0 22px 14px;
+}
+.diagnostic-filters select {
+  width: auto;
+  max-width: 100%;
+  font-size: 12px;
+  height: 35px;
+  padding: 0 10px;
+}
+.diagnostic-footer {
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
 }
 .diagnostic-log {
   font: 12px/1.8 var(--mono);

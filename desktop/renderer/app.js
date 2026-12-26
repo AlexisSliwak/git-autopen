@@ -982,6 +982,8 @@ async function selectRepository(method, arg) {
   announce('Opened ' + state.repo.name)
 }
 function settingsSection(section) {
+  const query = content.querySelector('#settingsQuery')
+  if (query) query.value = ''
   return run('Opening settings…', async () => {
     model.section = section
     await page('settings')
@@ -1081,7 +1083,7 @@ const actions = {
     run('Reading diagnostics…', async () => readSettings(await api.settings())),
   copyLog: () =>
     run('Copying diagnostics…', async () => {
-      await api.copy(model.diagnostics)
+      await api.copy(visibleDiagnostics())
       toast('Diagnostics copied.')
     }),
   reset: () => editSettings('reset'),
@@ -1513,7 +1515,7 @@ document.addEventListener('keydown', (event) => {
   }
   if (recording && ['Backspace', 'Delete'].includes(event.key)) {
     event.preventDefault()
-    editSettings('preferences', 'shortcut', recording, '')
+    assignShortcut(recording, '')
     return
   }
   if (
@@ -1533,7 +1535,7 @@ document.addEventListener('keydown', (event) => {
     shortcutOwner(combination) || (combination === 'P' ? 'goTo' : null)
   if (!action && !recording) return
   event.preventDefault()
-  if (recording) editSettings('preferences', 'shortcut', recording, combination)
+  if (recording) assignShortcut(recording, combination)
   else actions[action]()
 })
 run('Loading workspace…', async () => {

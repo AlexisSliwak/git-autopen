@@ -334,6 +334,7 @@ async function exercise(win) {
       stage,
       permissionPrompts,
       dialogs,
+      clipboardText: () => pasted,
       denyDraftSave: () => {
         denyDraftSave = true
       },

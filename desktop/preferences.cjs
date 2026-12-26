@@ -251,6 +251,7 @@ class Preferences {
     const overrides = this.data.projects[project] || {}
     return {
       global,
+      defaultShortcuts: { ...defaults.shortcuts },
       overrides,
       effective: { ...global, ...overrides },
       warning: this.warning,

@@ -1,3 +1,4 @@
+pub(crate) mod crypto;
 pub mod git;
 pub mod gpg;
 pub mod history;

@@ -20,6 +20,7 @@ mod write;
 pub use batch::BatchCatFile;
 pub use browse::GraphQuery;
 use write::CommitWriter;
+pub(crate) use write::PackKeep;
 
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -280,15 +281,12 @@ impl Git {
         BatchCatFile::start(self)
     }
 
-    pub fn write_commit_object(&self, content: &[u8]) -> Result<String, String> {
-        let output =
-            self.capture_with_input(&["hash-object", "-t", "commit", "-w", "--stdin"], content)?;
-        check_status(&output, "could not write rewritten commit object")?;
-        parse_oid_output(output.stdout)
-    }
-
-    pub fn commit_writer(&self, oid_len: usize) -> Result<CommitWriter, String> {
-        CommitWriter::start(self, oid_len)
+    pub(crate) fn commit_writer(
+        &self,
+        oid_len: usize,
+        expected_objects: usize,
+    ) -> Result<CommitWriter<'_>, String> {
+        CommitWriter::start(self, oid_len, expected_objects)
     }
 
     pub fn update_branch_with_backup(
@@ -358,10 +356,8 @@ impl Git {
         parse_one_line(output.stdout, "Git output")
     }
 
-    pub(crate) fn digest(&self, input: &[u8]) -> Result<String, String> {
-        let output = self.capture_with_input(&["hash-object", "--no-filters", "--stdin"], input)?;
-        check_status(&output, "Could not identify the reviewed changes")?;
-        parse_oid_output(output.stdout)
+    pub(crate) fn digest(input: &[u8], sha256: bool) -> String {
+        crate::crypto::git_object_id(b"blob", input, sha256)
     }
 
     fn capture_with_input(&self, args: &[&str], input: &[u8]) -> Result<Output, String> {

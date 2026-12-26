@@ -7,7 +7,7 @@ use super::{
     commit::{self, Changes, CommitMetadata},
     structure::{self, Group},
 };
-use crate::git::{BatchCatFile, Git, PendingTrees};
+use crate::git::{BatchCatFile, Git, PackKeep, PendingTrees};
 use crate::profile::Profile;
 use request::{Request, Signing};
 use std::collections::{HashMap, HashSet};
@@ -414,13 +414,42 @@ fn apply(
     plan: &mut Plan,
     profile: Option<&Profile>,
     tip: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<PackKeep>), String> {
+    // Dropping an empty tip may reuse its existing parent without writing objects.
+    let (written, pack) = if plan.steps.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let (written, keep) = write_steps(git, plan, profile, tip)?;
+        (written, Some(keep))
+    };
+    let new_tip = plan.target(tip)?.resolve(&written)?.to_owned();
+    if new_tip == tip {
+        return Err("This edit produced the original branch tip. No refs were changed.".into());
+    }
+    // Verify both installed objects through a reader opened after index-pack.
+    let mut batch = git.cat_file_batch()?;
+    if commit::tree(batch.read_commit_headers(&new_tip)?)?
+        != commit::tree(batch.read_commit_headers(tip)?)?
+    {
+        return Err(
+            "The edited branch would have a different file tree. No refs were changed.".into(),
+        );
+    }
+    Ok((new_tip, pack))
+}
+
+fn write_steps(
+    git: &Git,
+    plan: &mut Plan,
+    profile: Option<&Profile>,
+    tip: &str,
+) -> Result<(Vec<String>, PackKeep), String> {
     let header = commit::signature_header_for_oid(tip)?;
     let mut batch = git.cat_file_batch()?;
-    let mut writer = git.commit_writer(tip.len())?;
     let mut written = Vec::with_capacity(plan.steps.len());
     let mut unique = HashSet::with_capacity(plan.steps.len());
-    git.store_trees(std::mem::take(&mut plan.trees))?;
+    let mut writer = git.commit_writer(tip.len(), plan.steps.len() + plan.trees.len())?;
+    writer.write_trees(std::mem::take(&mut plan.trees))?;
     for chunk in plan.steps.chunks(BatchCatFile::MAX_REQUESTS) {
         batch.queue_commits(
             &chunk
@@ -428,7 +457,6 @@ fn apply(
                 .map(|step| step.source.as_str())
                 .collect::<Vec<_>>(),
         )?;
-        let start = written.len();
         for step in chunk {
             let raw = batch.read_commit(&step.source)?;
             let raw = if step.changes.is_empty() {
@@ -467,29 +495,20 @@ fn apply(
             }
             written.push(id);
         }
-        let signed = chunk
-            .iter()
-            .zip(&written[start..])
-            .filter(|(step, _)| step.sign)
-            .map(|(_, id)| id.as_str())
-            .collect::<Vec<_>>();
-        if !signed.is_empty() {
-            super::verify_signed(git, &signed, profile.ok_or(NO_PROFILE)?)?;
-        }
     }
-    writer.finish()?;
-    let new_tip = plan.target(tip)?.resolve(&written)?.to_owned();
-    if new_tip == tip {
-        return Err("This edit produced the original branch tip. No refs were changed.".into());
+    drop(batch);
+    let pack = writer.finish()?;
+    let signed = plan
+        .steps
+        .iter()
+        .zip(&written)
+        .filter(|(step, _)| step.sign)
+        .map(|(_, id)| id.as_str())
+        .collect::<Vec<_>>();
+    if !signed.is_empty() {
+        super::verify_signed(git, &signed, profile.ok_or(NO_PROFILE)?)?;
     }
-    if commit::tree(batch.read_commit_headers(&new_tip)?)?
-        != commit::tree(batch.read_commit_headers(tip)?)?
-    {
-        return Err(
-            "The edited branch would have a different file tree. No refs were changed.".into(),
-        );
-    }
-    Ok(new_tip)
+    Ok((written, pack))
 }
 
 pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<String>, String> {
@@ -536,7 +555,7 @@ pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<Str
     binding.extend_from_slice(original_profile.as_deref().unwrap_or_default());
     binding.push(0);
     binding.extend_from_slice(input.as_bytes());
-    let token = git.digest(&binding)?;
+    let token = Git::digest(&binding, tip.len() == 64);
     fields.insert(0, token.clone());
     if let Some(review) = review {
         if token != review.token || plan.affected == 0 {
@@ -545,7 +564,7 @@ pub fn run(git: &Git, input: &str, review: Option<Review<'_>>) -> Result<Vec<Str
                     .into(),
             );
         }
-        let new_tip = apply(git, &mut plan, profile.as_ref(), &tip)?;
+        let (new_tip, _pack) = apply(git, &mut plan, profile.as_ref(), &tip)?;
         super::recheck_tip(git, &branch, &tip)?;
         if git.profile_bytes()? != original_profile {
             return Err("The signing profile changed during editing. Preview again.".into());

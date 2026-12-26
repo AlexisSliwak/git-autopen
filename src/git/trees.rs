@@ -1,7 +1,7 @@
 //! Replay independent path changes in memory. No index, checkout, worktree
 //! filters or temporary Git objects are involved in a structural preview.
-use super::{Git, parse_oid_output, validate_oid};
-use crate::process::{bounded_output, check_status};
+use super::{BatchCatFile, CommitWriter, validate_oid};
+use crate::crypto::{git_object_id, hex};
 use crate::profile::decode_hex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -22,27 +22,17 @@ type Entries = BTreeMap<Vec<u8>, Entry>;
 pub(crate) type PendingTrees = Vec<(String, Vec<u8>)>;
 
 pub(crate) struct TreeBuilder<'a> {
-    git: &'a Git,
+    batch: &'a mut BatchCatFile,
+    oid_len: usize,
     cache: HashMap<String, Arc<Entries>>,
     pub pending: PendingTrees,
     bytes: usize,
 }
 
-impl Git {
-    fn tree_id(&self, bytes: &[u8], write: bool) -> Result<String, String> {
-        let args = if write {
-            &["hash-object", "-t", "tree", "-w", "--stdin"][..]
-        } else {
-            &["hash-object", "-t", "tree", "--stdin"][..]
-        };
-        let output = self.capture_with_input(args, bytes)?;
-        check_status(&output, "Could not validate a reconstructed tree")?;
-        parse_oid_output(output.stdout)
-    }
-
-    pub(crate) fn store_trees(&self, trees: PendingTrees) -> Result<(), String> {
+impl CommitWriter<'_> {
+    pub(crate) fn write_trees(&mut self, trees: PendingTrees) -> Result<(), String> {
         for (id, bytes) in trees {
-            if self.tree_id(&bytes, true)? != id {
+            if self.write_tree(&bytes)? != id {
                 return Err("A reconstructed tree changed after review.".into());
             }
         }
@@ -50,10 +40,48 @@ impl Git {
     }
 }
 
+fn parse_tree(mut bytes: &[u8], oid_len: usize) -> Result<Entries, String> {
+    if !matches!(oid_len, 40 | 64) {
+        return Err("Unsupported tree object format.".into());
+    }
+    let mut entries = Entries::new();
+    while !bytes.is_empty() {
+        let invalid = "Could not parse a tree entry.";
+        let space = bytes.iter().position(|&b| b == b' ').ok_or(invalid)?;
+        let mode = std::str::from_utf8(&bytes[..space]).map_err(|_| invalid)?;
+        if !matches!(mode, "40000" | "100644" | "100755" | "120000" | "160000") {
+            return Err("This tree has unsupported modes or object types.".into());
+        }
+        bytes = &bytes[space + 1..];
+        let end = bytes.iter().position(|&b| b == 0).ok_or(invalid)?;
+        let name = &bytes[..end];
+        let (raw, rest) = bytes[end + 1..]
+            .split_at_checked(oid_len / 2)
+            .ok_or(invalid)?;
+        if name.is_empty()
+            || name.contains(&b'/')
+            || entries
+                .insert(
+                    name.to_vec(),
+                    Entry {
+                        mode: mode.into(),
+                        oid: hex(raw),
+                    },
+                )
+                .is_some()
+        {
+            return Err("The tree contains a malformed or duplicate path.".into());
+        }
+        bytes = rest;
+    }
+    Ok(entries)
+}
+
 impl<'a> TreeBuilder<'a> {
-    pub fn new(git: &'a Git) -> Self {
+    pub fn new(batch: &'a mut BatchCatFile, oid_len: usize) -> Self {
         Self {
-            git,
+            batch,
+            oid_len,
             cache: HashMap::new(),
             pending: Vec::new(),
             bytes: 0,
@@ -76,61 +104,12 @@ impl<'a> TreeBuilder<'a> {
             return Ok(entries.clone());
         }
         validate_oid(tree)?;
-        let (output, clipped) = bounded_output(
-            self.git
-                .command()
-                .args(["ls-tree", "--full-tree", "-z", tree]),
-            16 * 1024 * 1024,
-            "Cannot read the local tree",
-        )?;
-        if clipped {
-            return Err("This directory is too large to safely rebuild.".into());
+        if tree.len() != self.oid_len {
+            return Err("Inconsistent tree object format.".into());
         }
+        let output = self.batch.read_object(tree, "tree", 16 * 1024 * 1024)?;
         self.account(output.len())?;
-        let mut entries = Entries::new();
-        for record in output
-            .split(|byte| *byte == 0)
-            .filter(|line| !line.is_empty())
-        {
-            let invalid = "Could not parse a tree entry.";
-            let tab = record
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .ok_or(invalid)?;
-            let mut fields = std::str::from_utf8(&record[..tab])
-                .map_err(|_| invalid)?
-                .split(' ');
-            let mode = fields.next().ok_or(invalid)?.trim_start_matches('0');
-            let kind = fields.next().ok_or(invalid)?;
-            let oid = fields.next().ok_or(invalid)?;
-            validate_oid(oid)?;
-            if fields.next().is_some()
-                || oid.len() != tree.len()
-                || !matches!(
-                    (mode, kind),
-                    ("40000", "tree")
-                        | ("100644" | "100755" | "120000", "blob")
-                        | ("160000", "commit")
-                )
-            {
-                return Err("This tree has unsupported modes or object types.".into());
-            }
-            let name = &record[tab + 1..];
-            if name.is_empty()
-                || name.contains(&b'/')
-                || entries
-                    .insert(
-                        name.to_vec(),
-                        Entry {
-                            mode: mode.into(),
-                            oid: oid.into(),
-                        },
-                    )
-                    .is_some()
-            {
-                return Err("The tree contains a malformed or duplicate path.".into());
-            }
-        }
+        let entries = parse_tree(&output, self.oid_len)?;
         let value = Arc::new(entries);
         self.cache.insert(tree.into(), value.clone());
         Ok(value)
@@ -153,7 +132,7 @@ impl<'a> TreeBuilder<'a> {
             bytes.extend(decode_hex(&entry.oid, "tree object ID")?);
         }
         self.account(bytes.len())?;
-        let oid = self.git.tree_id(&bytes, false)?;
+        let oid = git_object_id(b"tree", &bytes, self.oid_len == 64);
         if !self.cache.contains_key(&oid) {
             self.pending.push((oid.clone(), bytes));
             self.cache.insert(oid.clone(), Arc::new(entries));
@@ -259,5 +238,54 @@ impl<'a> TreeBuilder<'a> {
             return Ok(onto.map(str::to_owned));
         }
         self.build(result).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_trees_preserve_names_and_consume_exact_object_widths() {
+        for width in [40, 64] {
+            let mut bytes = Vec::new();
+            for (i, mode) in ["40000", "100644", "100755", "120000", "160000"]
+                .iter()
+                .enumerate()
+            {
+                bytes.extend_from_slice(mode.as_bytes());
+                bytes.extend_from_slice(&[b' ', b' ', b'\t', b'\n', 0xff, b'0' + i as u8, 0]);
+                bytes.extend(vec![i as u8; width / 2]);
+            }
+            let entries = parse_tree(&bytes, width).unwrap();
+            assert_eq!(entries.len(), 5);
+            let link = &entries[b" \t\n\xff3".as_slice()];
+            assert_eq!(link.mode, "120000");
+            assert_eq!(link.oid, "03".repeat(width / 2));
+            assert!(parse_tree(&bytes[..bytes.len() - 1], width).is_err());
+            bytes.push(0);
+            assert!(parse_tree(&bytes, width).is_err());
+            assert!(parse_tree(&[], width).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn reject_invalid_modes_names_and_duplicates() {
+        for header in [
+            "100644 \0",
+            "100644 a/b\0",
+            "040000 x\0",
+            "100664 x\0",
+            "100644 x",
+            "100644\0",
+        ] {
+            let mut bytes = header.as_bytes().to_vec();
+            bytes.extend([42; 20]);
+            assert!(parse_tree(&bytes, 40).is_err(), "{header:?}");
+        }
+        let mut bytes = b"100644 a\0".to_vec();
+        bytes.extend([42; 20]);
+        bytes.extend_from_within(..);
+        assert!(parse_tree(&bytes, 40).is_err());
     }
 }

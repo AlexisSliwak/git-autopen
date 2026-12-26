@@ -705,3 +705,67 @@ fn conflicting_reorder_and_incomplete_split_leave_objects_untouched() {
     assert_eq!(objects, c.all_objects());
     c.assert_unpublished(&b);
 }
+
+#[test]
+fn repacking_before_publication_cannot_break_a_split() {
+    let c = TestContext::new();
+    fs::write(c.repository.join("left"), "one").unwrap();
+    fs::write(c.repository.join("right"), "two").unwrap();
+    c.git_ok(["add", "."]);
+    let tip = c.commit("combined", MATCHING, MATCHING);
+    let input = input(
+        &c,
+        "split",
+        "first",
+        &["left"],
+        &[row(&tip, "keep", "keep", "")],
+    );
+    let plan = fields(preview(&c, &input));
+    let wrapper = c.compile_fixture(
+        "git-write-repack",
+        include_str!("../../support/git_write_fault.rs"),
+        &[],
+    );
+    let trace = c.root.join("repack-trace");
+    let result = send(
+        operation(&c, Some(&plan[0]))
+            .env("GIT_AUTOPEN_GIT", wrapper)
+            .env("AUTOPEN_WRITE_FAULT", "repack")
+            .env("AUTOPEN_WRITE_TRACE", &trace),
+        &input,
+    );
+    assert_success(&result, "split with concurrent maintenance");
+    assert_eq!(fs::read_to_string(trace).unwrap(), "writer started\n");
+    assert_ne!(c.rev_parse("HEAD"), tip);
+    c.assert_single_backup(&tip);
+    c.git_ok(["fsck", "--no-progress", "--strict"]);
+    assert_eq!(c.git_ok(["show", "HEAD^:left"]).stdout, b"one");
+}
+
+#[test]
+fn retrying_a_rewrite_never_removes_another_writers_pack_marker() {
+    let c = TestContext::new();
+    let original = c.commit("original", MATCHING, MATCHING);
+    let input = edit(&c, &[row(&original, "keep", "reword", "edited")]);
+    let plan = apply(&c, &input);
+    let backups = c.backup_refs();
+    let packs = c.repository.join(".git/objects/pack");
+    let pack = fs::read_dir(&packs)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .unwrap();
+    let marker = pack.with_extension("keep");
+    assert!(!marker.exists());
+    fs::write(&marker, "maintenance in progress\n").unwrap();
+    c.git_ok(["update-ref", "HEAD", &original]);
+    let result = send(&mut operation(&c, Some(&plan[0])), &input);
+    assert_refused(&result, "already protected");
+    assert_eq!(
+        fs::read_to_string(marker).unwrap(),
+        "maintenance in progress\n"
+    );
+    assert_eq!(c.rev_parse("HEAD"), original);
+    assert_eq!(c.backup_refs(), backups);
+    assert!(!c.root.join("edit-receipt").exists());
+}

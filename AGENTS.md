@@ -27,6 +27,10 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   the parent-first walk and persistent batch reader; measure before adding work
   inside a loop over history. Keep raw commit operations in `src/history/commit.rs`
   and orchestration in `src/history.rs` and `src/history/edit.rs`.
+- Keep pure byte operations in `src/crypto.rs` separate from process and agent I/O.
+  Finish and validate the tree and commit pack in `src/git/write.rs` before
+  publishing. Hold its `.keep` file through the ref transaction and remove only
+  our own marker.
 - Keep graph and snapshot queries bounded in `src/git/browse.rs` and
   `src/git/navigate.rs`. Treat history text as untrusted display data. Accept
   only validated IDs and literal paths. Never run a repository helper to render a diff.

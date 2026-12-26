@@ -138,7 +138,7 @@ pub(super) fn prepare(
         None
     };
     let final_tree = &records[&last].tree;
-    let mut builder = TreeBuilder::new(git);
+    let mut builder = TreeBuilder::new(&mut batch, final_tree.len());
     let mut steps = Vec::new();
     match operation {
         Operation::Squash(_) | Operation::Fixup => {

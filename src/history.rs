@@ -164,11 +164,10 @@ pub fn run_checked(
     let signature_header = signature_header_for_oid(&plan.summary.original_tip)?;
     let mut rewritten_oids: Vec<String> = Vec::with_capacity(plan.entries.len());
     let mut batch = git.cat_file_batch()?;
-    let mut writer = git.commit_writer(plan.summary.original_tip.len())?;
+    let mut writer = git.commit_writer(plan.summary.original_tip.len(), plan.entries.len())?;
     for chunk in plan.entries.chunks(BatchCatFile::MAX_REQUESTS) {
         let requests: Vec<_> = chunk.iter().map(|entry| entry.oid.as_ref()).collect();
         batch.queue_commits(&requests)?;
-        let chunk_start = rewritten_oids.len();
         for entry in chunk {
             let raw = batch.read_commit(&entry.oid)?;
             let new_parents = plan.parent_indices[entry.parents.clone()]
@@ -194,16 +193,17 @@ pub fn run_checked(
             })?;
             rewritten_oids.push(new_oid);
         }
-        let signed: Vec<_> = chunk
-            .iter()
-            .zip(&rewritten_oids[chunk_start..])
-            .filter(|(entry, _)| entry.identity_matches)
-            .map(|(_, oid)| oid.as_str())
-            .collect();
-        verify_signed(git, &signed, profile)?;
     }
     drop(batch);
-    writer.finish()?;
+    let _pack = writer.finish()?;
+    let signed: Vec<_> = plan
+        .entries
+        .iter()
+        .zip(&rewritten_oids)
+        .filter(|(entry, _)| entry.identity_matches)
+        .map(|(_, oid)| oid.as_str())
+        .collect();
+    verify_signed(git, &signed, profile)?;
 
     recheck_tip(git, &plan.summary.branch, &plan.summary.original_tip)?;
     if reviewed.is_some() {

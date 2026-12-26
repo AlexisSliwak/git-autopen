@@ -151,11 +151,13 @@ space for its folded lines before moving the message. Git excludes all
 signature header stops the rewrite.
 
 GnuPG or OpenSSH signs sequentially. Git Autopen inserts the detached signature under
-`gpgsig` or, for SHA-256 repositories, `gpgsig-sha256`. A persistent
-`git hash-object --stdin-paths --no-filters` writer reuses one private scratch
-file after each flushed object ID. Windows paths that cannot use this protocol
-fall back to stdin. The writer and verifier enable Windows long-path support
-for their own subprocesses.
+`gpgsig` or, for SHA-256 repositories, `gpgsig-sha256`. The engine computes object IDs in
+memory and streams any new trees followed by rewritten commits into one pack
+with `git index-pack --stdin --keep`. It checks the checksum, process exit and
+marker ownership before verifying new signatures. The marker protects the pack
+from repacking until the ref transaction finishes. An interruption can leave a
+temporary pack or a `.keep` file in Git’s object directory. The writer and verifier enable Windows long-path support for their
+own subprocesses.
 
 Git verifies batches of up to 128 IDs. At 32 distinct signatures, verification
 can use up to four workers, bounded by available CPU parallelism. Results are

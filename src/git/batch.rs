@@ -1,4 +1,4 @@
-//! Persistent commit reader: framing, allocation, and child-process lifetime.
+//! Persistent object reader: framing, allocation, and child-process lifetime.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdout};
@@ -74,10 +74,22 @@ impl BatchCatFile {
     }
 
     pub fn read_commit(&mut self, oid: &str) -> Result<Vec<u8>, String> {
-        let size = self.read_size(oid)?;
+        self.read_object(oid, "commit", usize::MAX)
+    }
+
+    pub(super) fn read_object(
+        &mut self,
+        oid: &str,
+        kind: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        let size = self.read_size(oid, kind)?;
+        if size > limit {
+            return Err(format!("The {kind} {oid} is too large to safely rebuild."));
+        }
         let mut content = Vec::new();
         content.try_reserve_exact(size).map_err(|error| {
-            format!("could not allocate {size} bytes for commit {oid}: {error}")
+            format!("could not allocate {size} bytes for {kind} {oid}: {error}")
         })?;
         // Reserve the final capacity once, but initialize bytes only as they
         // arrive. A truncated response can advertise a much larger body.
@@ -85,10 +97,10 @@ impl BatchCatFile {
             .by_ref()
             .take(size as u64)
             .read_to_end(&mut content)
-            .map_err(|error| format!("could not read commit {oid}: {error}"))?;
+            .map_err(|error| format!("could not read {kind} {oid}: {error}"))?;
         if content.len() != size {
             return Err(format!(
-                "could not read commit {oid}: unexpected end of commit body"
+                "could not read {kind} {oid}: unexpected end of {kind} body"
             ));
         }
         self.finish_content(oid)?;
@@ -96,7 +108,7 @@ impl BatchCatFile {
     }
 
     pub fn read_commit_headers(&mut self, oid: &str) -> Result<&[u8], String> {
-        let size = self.read_size(oid)?;
+        let size = self.read_size(oid, "commit")?;
         read_headers_and_drain(&mut self.stdout, size, &mut self.commit_headers)
             .map_err(|error| format!("could not read commit {oid}: {error}"))?;
         self.finish_content(oid)?;
@@ -110,7 +122,7 @@ impl BatchCatFile {
         oid: &str,
         limit: usize,
     ) -> Result<(Vec<u8>, bool), String> {
-        let size = self.read_size(oid)?;
+        let size = self.read_size(oid, "commit")?;
         let mut content = vec![0; size.min(limit)];
         self.stdout
             .read_exact(&mut content)
@@ -126,7 +138,7 @@ impl BatchCatFile {
         Ok((content, size > limit))
     }
 
-    fn read_size(&mut self, oid: &str) -> Result<usize, String> {
+    fn read_size(&mut self, oid: &str, kind: &str) -> Result<usize, String> {
         validate_oid(oid)?;
         if self.pending == 0 {
             self.queue_commits(&[oid])?;
@@ -141,7 +153,7 @@ impl BatchCatFile {
             .map_err(|error| format!("could not read git cat-file header: {error}"))?;
         if header.len() as u64 == MAX_HEADER_BYTES && header.last() != Some(&b'\n') {
             return Err(format!(
-                "git cat-file returned an overlong header for commit {oid}"
+                "git cat-file returned an overlong header for {kind} {oid}"
             ));
         }
         if header.pop() != Some(b'\n') {
@@ -154,12 +166,12 @@ impl BatchCatFile {
             .map_err(|_| "git cat-file returned a non-UTF-8 header".to_owned())?;
         let mut fields = header.split_whitespace();
         let unexpected = || format!("git cat-file returned an unexpected header: {header}");
-        let (Some(response_oid), Some("commit"), Some(size), None) =
+        let (Some(response_oid), Some(response_kind), Some(size), None) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             return Err(unexpected());
         };
-        if response_oid != oid {
+        if response_oid != oid || response_kind != kind {
             return Err(unexpected());
         }
         size.parse()
@@ -170,7 +182,7 @@ impl BatchCatFile {
         let mut separator = [0];
         self.stdout
             .read_exact(&mut separator)
-            .map_err(|error| format!("could not finish reading commit {oid}: {error}"))?;
+            .map_err(|error| format!("could not finish reading object {oid}: {error}"))?;
         if separator != *b"\n" {
             return Err("git cat-file returned a malformed object separator".to_owned());
         }
@@ -299,6 +311,7 @@ mod tests {
             "queued-truncated" => {
                 print!("{oid} commit 1\nx\n{} commit 10\nx", requests[1]);
             }
+            "tree" => print!("{oid} tree 3\na\0b\n"),
             "wrong-oid" => print!("{} commit 1\nx\n", "b".repeat(40)),
             "bad-type" => {
                 println!("{oid} blob 2097152");
@@ -384,6 +397,23 @@ mod tests {
                 "blocked dropping {mode}"
             );
         }
+    }
+
+    #[test]
+    fn tree_reads_require_exact_type_and_enforce_the_limit_before_allocation() {
+        let oid = "a".repeat(64);
+        assert_eq!(
+            fixture("tree").read_object(&oid, "tree", 3).unwrap(),
+            b"a\0b"
+        );
+        assert!(fixture("valid").read_object(&oid, "tree", 3).is_err());
+        assert!(fixture("tree").read_commit(&oid).is_err());
+        assert!(
+            fixture("tree")
+                .read_object(&oid, "tree", 2)
+                .unwrap_err()
+                .contains("too large")
+        );
     }
 
     #[test]

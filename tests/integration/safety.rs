@@ -9,7 +9,12 @@ use crate::support::*;
 fn persistent_writer_faults_preserve_refs_and_clean_scratch_files() {
     let context = TestContext::configured("author");
     context.commit("matching root", MATCHING, MATCHING);
-    context.commit("long descendant payload", OTHER, OTHER);
+    let long = context.commit("long descendant payload", OTHER, OTHER);
+    // Exceed both the writer buffer and pipe capacity before the short tip.
+    let long = context.write_commit_object(
+        format!("{}{}\n", context.raw_commit(&long), "x".repeat(256 * 1024)).as_bytes(),
+    );
+    context.git_ok(["update-ref", "HEAD", &long]);
     let original = context.commit("short", OTHER, OTHER);
     let wrapper = context.compile_fixture(
         "git-write-fault",
@@ -25,6 +30,9 @@ fn persistent_writer_faults_preserve_refs_and_clean_scratch_files() {
         "truncated",
         "malformed",
         "wrong-width",
+        "wrong-checksum",
+        "early-error",
+        "oversized",
         "finish-failure",
         "trailing",
         "valid",
@@ -49,13 +57,31 @@ fn persistent_writer_faults_preserve_refs_and_clean_scratch_files() {
                 .starts_with("git-autopen-write-")),
             "scratch leaked after {mode}"
         );
+        assert!(
+            !fs::read_dir(context.repository.join(".git/objects/pack"))
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "keep")),
+            "pack marker leaked after {mode}"
+        );
         if mode == "valid" {
             assert_success(
                 &result,
-                "persistent raw writer with native temp path and forced flushing",
+                "pack writer with native temp path and inherited GIT_FLUSH=0",
             );
             assert_ne!(context.rev_parse("HEAD"), original);
-            assert_eq!(context.backup_refs()[0].1, original);
+            context.assert_single_backup(&original);
+            let tip = context.rev_parse("HEAD");
+            let loose = context
+                .repository
+                .join(".git/objects")
+                .join(&tip[..2])
+                .join(&tip[2..]);
+            assert!(!loose.exists(), "the writer created a loose commit");
+            context.git_ok(["fsck", "--full"]);
             let original_parent = context.rev_parse(&format!("{original}^"));
             let new_parent = context.rev_parse("HEAD^");
             assert_eq!(
@@ -65,10 +91,21 @@ fn persistent_writer_faults_preserve_refs_and_clean_scratch_files() {
                     &format!("parent {new_parent}\n"),
                     1
                 ),
-                "reusing a shorter scratch payload retained bytes from its predecessor"
+                "shorter pack entry retained bytes from its predecessor"
             );
         } else {
             assert_eq!(result.status.code(), Some(2), "accepted {mode}");
+            let error = String::from_utf8_lossy(&result.stderr);
+            match mode {
+                "early-error" => {
+                    assert!(error.contains("fixture: pack rejected"), "{error}");
+                    assert!(error.len() < 16 * 1024);
+                }
+                "finish-failure" => {
+                    assert!(error.contains("fixture: failed after pack"), "{error}")
+                }
+                _ => assert!(error.contains("expected pack checksum"), "{mode}: {error}"),
+            }
             assert!(result.stdout.is_empty());
             assert_eq!(
                 context.rev_parse("HEAD"),
@@ -83,8 +120,7 @@ fn persistent_writer_faults_preserve_refs_and_clean_scratch_files() {
 #[cfg(windows)]
 #[test]
 fn persistent_writer_supports_long_temporary_paths_without_changing_config() {
-    // Verification's shorter temporary names stay within MAX_PATH; the writer's
-    // private directory suffix exceeds it. Preserve this distinct regression.
+    // The pack writer must remain independent of the temporary path length.
     assert_apply_with_windows_temporary_root(220);
 }
 
@@ -111,7 +147,7 @@ fn assert_apply_with_windows_temporary_root(root_length: usize) {
         .env("TMP", &temp)
         .env("TEMP", &temp)
         .env("TMPDIR", &temp)
-        .checked("apply with a scratch path beyond Windows MAX_PATH");
+        .checked("apply with a long Windows temporary root");
     assert_ne!(context.rev_parse("HEAD"), original);
     context.assert_single_backup(&original);
     context.assert_signed(&context.rev_parse("HEAD"));
@@ -246,6 +282,15 @@ fn signing_and_ref_transaction_failures_never_move_the_branch() {
         "could not sign commit",
     );
     context.assert_unpublished(&old_tip);
+    let pack_dir = context.repository.join(".git/objects/pack");
+    assert!(
+        !fs::read_dir(pack_dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("tmp_pack_")),
+        "a failure before the first object left a temporary Git pack"
+    );
 
     let branch_lock = context
         .repository

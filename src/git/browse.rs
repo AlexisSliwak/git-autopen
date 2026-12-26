@@ -167,7 +167,12 @@ impl Git {
             state.push(0);
             state.extend_from_slice(part.as_bytes());
         }
-        let snapshot = self.digest(&state)?;
+        let sha256 = match *format {
+            "sha1" => false,
+            "sha256" => true,
+            _ => return Err("Unsupported repository format".into()),
+        };
+        let snapshot = Self::digest(&state, sha256);
         if !request.snapshot.is_empty() && request.snapshot != snapshot {
             return Err(
                 "Branches or the history filter changed. Refresh the graph to continue.".into(),
@@ -189,7 +194,7 @@ impl Git {
             }
             id => {
                 validate_oid(id)?;
-                if id.len() != if *format == "sha256" { 64 } else { 40 } {
+                if id.len() != if sha256 { 64 } else { 40 } {
                     return Err("Select a full commit ID.".into());
                 }
                 roots.insert(id);

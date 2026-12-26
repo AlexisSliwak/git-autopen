@@ -147,7 +147,7 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   their authoritative source. Completion requires consistent implementation and
   guidance. Leave genuinely unaffected artifacts alone.
 - When commands, configuration, guarantees, or recovery change, update
-  [README.md](README.md) and the History guide in [desktop/renderer/app.js](desktop/renderer/app.js) together. Keep
+  [README.md](README.md) and the History guide in [desktop/renderer/guide.js](desktop/renderer/guide.js) together. Keep
   terminology consistent. Explain durable constraints and their reasons; link to
   existing sources instead of duplicating them. Keep this file concise.
 

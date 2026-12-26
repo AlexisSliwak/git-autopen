@@ -77,6 +77,8 @@ async function afterPack({ appOutDir, packager }) {
     'desktop/renderer/assets/ink.svg',
     'desktop/renderer/app.js',
     'desktop/renderer/navigation.js',
+    'desktop/renderer/backups.js',
+    'desktop/renderer/guide.js',
     'desktop/renderer/editor.css',
     'desktop/renderer/diff.css',
     'desktop/renderer/signing.css',

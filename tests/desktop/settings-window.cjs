@@ -852,6 +852,17 @@ function install(data, shell) {
     )
     assert.equal(backup.email, process.env.AUTOPEN_TEST_EMAIL)
     await fill('#identityName', 'Unsaved change')
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', {
+      key:'P',code:'KeyP',shiftKey:true,${mac ? 'metaKey' : 'ctrlKey'}:true,
+      bubbles:true,cancelable:true
+    }))`)
+    await waitFor(() => true)
+    assert.equal(
+      await js('document.querySelector("#identityName")?.value'),
+      'Unsaved change',
+      'a profile draft cannot start a preview using the saved identity',
+    )
+    assert.equal(await js('document.querySelector("#plan")'), null)
     // Flush the renderer's change notice before asking the OS to close.
     await js('window.autopen.state().then(()=>true)')
     win.close()

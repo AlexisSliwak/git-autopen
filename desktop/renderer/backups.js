@@ -1,0 +1,176 @@
+'use strict'
+
+// Only the original ref and ID authorize a recovery request. Presentation and
+// sorting are independent of the index supplied by the main process.
+const backupList = (() => {
+  const pageSize = 25
+  let source,
+    records,
+    query = '',
+    current = false,
+    start = 0
+  function parse({ ref, tip }, index) {
+    const [stamp, ...segments] = ref
+      .replace(/^refs\/git-autopen\/backups\//, '')
+      .split('/')
+    const branch = segments.join('/')
+    const digits = stamp.split('-')[0]
+    const nanos = /^\d{16,20}$/.test(digits) ? BigInt(digits) : 0n
+    return {
+      ref,
+      tip,
+      index,
+      branch,
+      nanos,
+      search: (ref + ' ' + tip).toLowerCase(),
+    }
+  }
+  function sorted(backups) {
+    return backups
+      .map(parse)
+      .sort((a, b) =>
+        a.nanos === b.nanos ? a.index - b.index : a.nanos > b.nanos ? -1 : 1,
+      )
+  }
+  function filter(rows, value, branch, offset) {
+    const terms = value.trim().toLowerCase().split(/\s+/)
+    const matched = rows.filter(
+      (row) =>
+        (!branch || row.branch === branch) &&
+        terms.every((term) => row.search.includes(term)),
+    )
+    const count = matched.length
+    const start = Math.min(
+      offset,
+      Math.floor(Math.max(0, count - 1) / pageSize) * pageSize,
+    )
+    return { count, start, items: matched.slice(start, start + pageSize) }
+  }
+  function reset() {
+    source = records = undefined
+    query = ''
+    current = false
+    start = 0
+  }
+  function row({ ref, tip, index, branch, nanos }) {
+    const date = nanos
+      ? formatBackupDate(new Date(Number(nanos / 1000000n)))
+      : ''
+    const last = model.reversal
+    const badge =
+      last?.backup === ref && last.tip === tip
+        ? `<span class="backup-badge">${last.redo ? 'Redo source' : 'Undo source'}</span>`
+        : ''
+    const action = (name, label, image, quiet = false) =>
+      `<button class="button mini${quiet ? ' quiet' : ''}" data-action="${name}" data-index="${index}">${glyph(image)}${label}</button>`
+    return `<article class="backup-item" data-ref="${escape(ref)}"><div class="backup-meta">
+      <h3>${icon('git-branch')}<bdi>${escape(branch || ref)}</bdi>${badge}</h3><p>${escape(date)}</p></div>
+      <div class="backup-id"><code>${escape(tip)}</code>${action('copyTip', 'Copy ID', 'copy', true)}</div>
+      <div class="backup-id"><code>${escape(ref)}</code>${action('copy', 'Copy ref', 'copy', true)}</div>
+      <div class="actions">${action('historyAt', 'Browse', 'history')}${action('compareBackup', 'Compare with HEAD', 'diff')}${action('recover', 'Create recovery branch', 'git-branch')}</div></article>`
+  }
+  function contentRows() {
+    if (source !== model.backups) {
+      source = model.backups
+      records = sorted(source)
+    }
+    const {
+      items,
+      count,
+      start: offset,
+    } = filter(records, query, current && model.repo.branch, start)
+    start = offset
+    const end = start + items.length
+    const countText = count
+      ? (count > pageSize ? `${start + 1}–${end} of ` : '') +
+        count +
+        (count === 1 ? ' backup' : ' backups')
+      : 'No matching backups'
+    return `<div class="backup-count"><span role="status">${countText}</span>
+      ${
+        count > pageSize
+          ? `<span class="grow"></span><button class="button mini" data-action="prevBackups" ${start ? '' : 'disabled data-block'}>Previous</button>
+       <button class="button mini" data-action="nextBackups" ${end < count ? '' : 'disabled data-block'}>Next</button>`
+          : ''
+      }</div>
+      ${
+        items.length
+          ? items.map(row).join('')
+          : `<p class="list-message">Try a branch name, backup ref or part of the commit ID. ${button('clearBackups', 'Clear filters', null, 'mini quiet')}</p>`
+      }`
+  }
+  function view() {
+    if (!model.backups)
+      return '<div class="list-empty"><h2>Backup history unavailable</h2><p>Refresh to try reading the backup refs again.</p></div>'
+    if (!model.backups.length)
+      return `<div class="list-empty"><span class="tile">${icon('archive')}</span><h2>No backups yet</h2><p>Applying an edit or a signing plan saves the original tip here.</p></div>`
+    if (!model.repo.branch) current = false
+    return `<div class="list-tools">
+      <label class="list-filter">${glyph('search')}<input type="search" id="backupQuery" aria-label="Search backups" placeholder="Filter by branch, ref or commit ID" maxlength="4096" autocomplete="off" spellcheck="false" value="${escape(query)}"></label>
+      ${model.repo.branch ? `<label class="current-backups" title="${escape(model.repo.branch)}"><input type="checkbox" id="currentBackups" ${current ? 'checked' : ''}> Current branch</label>` : ''}
+    </div><div id="backupResults">${contentRows()}</div>`
+  }
+  function update(step = 0) {
+    const input = document.querySelector('#backupQuery')
+    if (!input) return
+    query = input.value
+    current = !!document.querySelector('#currentBackups')?.checked
+    start = step ? Math.max(0, start + step * pageSize) : 0
+    const box = document.querySelector('#backupResults')
+    box.innerHTML = contentRows()
+    if (step) {
+      const preferred = step > 0 ? 'nextBackups' : 'prevBackups'
+      const next =
+        box.querySelector('[data-action="' + preferred + '"]:enabled') ||
+        box.querySelector('.backup-count button:enabled')
+      next?.focus()
+      box.scrollIntoView({ block: 'start' })
+    }
+  }
+  function clear() {
+    const input = document.querySelector('#backupQuery')
+    input.value = ''
+    const check = document.querySelector('#currentBackups')
+    if (check) check.checked = false
+    update()
+    input.focus()
+  }
+  return { reset, view, update, clear, sorted, filter }
+})()
+
+function reversalNotice() {
+  const last = model.reversal
+  if (!last || model.pending) return ''
+  const available = model.backups?.some(
+    (b) => b.ref === last.backup && b.tip === last.tip,
+  )
+  const action = last.redo ? 'Redo rewrite' : 'Undo rewrite'
+  const blocked = historyWorkspace.hasEditor()
+  if (!available || blocked)
+    return `<section class="notice">${icon('alert-circle')}<span>${action} is unavailable. ${blocked ? 'Finish or close the open history editor first.' : model.backups ? 'The backup no longer matches the last rewrite. Check the saved tips below.' : 'Refresh backup history to verify the saved tip.'}</span>
+    ${blocked ? button('resumeEditor', 'Return to edit', null, 'mini') : ''}</section>`
+  return `<section class="notice good">${icon('history')}<span><strong>${escape(shortBranch(last.branch))}</strong> · Restore <code>${escape(last.tip.slice(0, 12))}</code> from <code>${escape(last.newTip.slice(0, 12))}</code>\nOnly the latest rewrite in this session can be reversed. The current tip will be backed up.</span>${button('reverse', action + '…', 'history', 'mini')}</section>`
+}
+
+function backupView() {
+  const heading = title(
+    'Backups',
+    'Browse a saved tip or compare it with HEAD without changing your checkout.',
+  )
+  if (!model.repo)
+    return (
+      heading +
+      empty(
+        'archive',
+        'Choose a repository first',
+        'Each repository has its own backup history.',
+        openButton(),
+      )
+    )
+  return (
+    heading +
+    reversalNotice() +
+    `<section class="panel backup-list">${panelHead(model.repo.name, 'archive', button('backups', 'Refresh', 'refresh-cw', 'mini quiet'))}${backupList.view()}</section>`
+  )
+}
+if (typeof module !== 'undefined') module.exports = backupList

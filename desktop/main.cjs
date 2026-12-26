@@ -233,6 +233,10 @@ function register() {
     if (trusted(event) && typeof edited === 'boolean') {
       dirty = edited
       editingHistory = historyEdited === true
+      // A selective review belongs to its editor. A whole-branch plan
+      // belongs to the clean saved profile and expires on new work.
+      if ((dirty || editingHistory) && !workspace.review?.input)
+        workspace.review = null
     }
   })
   handle('state', () => ({

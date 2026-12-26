@@ -388,6 +388,17 @@ async function exercise(win) {
     await click('[data-action="acknowledge"]')
     await waitFor(() => js('!document.querySelector(".recovery-notice")'))
     assert.match(dialogs[1].message, /Both refs match/)
+    const published = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: process.env.AUTOPEN_TEST_REPO,
+      encoding: 'utf8',
+    }).trim()
+    await click('[data-page=history]')
+    await waitFor(() => js('!!document.querySelector(".commit-row")'))
+    assert.equal(
+      await js('document.querySelector(".commit-row").dataset.oid'),
+      published,
+      'after inspection the graph must display the published tip',
+    )
     assert.equal(confirmations, 1)
     return
   }
@@ -475,11 +486,26 @@ async function exercise(win) {
       'document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth',
     ),
   )
+  // Cache this graph before a different page creates a local branch.
+  await click('[data-page="history"]')
+  await text('Desktop smoke test')
+  await click('[data-page="backups"]')
+  await text('Create recovery branch')
   await click('[data-action="recover"]')
   assert.ok(await js('document.querySelector("#modal").open'))
   await fill('#branchName', 'recovered-history')
   await click('#recoveryForm [type="submit"]')
   await waitFor(() => js("!document.querySelector('dialog[open]')"))
+  await click('[data-action="goTo"]')
+  await waitFor(() => js('document.querySelector("#finder").open'))
+  await click('[data-mode="refs"]')
+  assert.ok(
+    await js(
+      'document.querySelector("#jumpResults").innerText.includes("recovered-history")',
+    ),
+    'the new recovery branch must be visible without a manual refresh',
+  )
+  await click('#finderClose')
   await click('[data-page="workspace"]')
   await text('Signing workspace')
   await click('.hero [data-action="preview"]')

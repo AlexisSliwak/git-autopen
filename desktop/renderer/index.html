@@ -24,6 +24,8 @@
     <script src="commit-menu.js" defer></script>
     <script src="history.js" defer></script>
     <script src="navigation.js" defer></script>
+    <script src="backups.js" defer></script>
+    <script src="guide.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -79,7 +81,14 @@
       </div>
       <div class="busy-line" role="status" hidden>
         <i class="icon i-loader-circle" aria-hidden="true"></i><span></span>
-        <button type="button" class="button mini" id="cancelRead" hidden>
+        <button
+          type="button"
+          class="button mini"
+          id="cancelRead"
+          title="Cancel read (Esc)"
+          aria-keyshortcuts="Escape"
+          hidden
+        >
           Cancel
         </button>
       </div>
@@ -103,7 +112,7 @@
     </dialog>
     <dialog id="repositories" closedby="any" aria-label="Repositories"></dialog>
     <dialog id="finder" aria-label="Go to"></dialog>
-    <dialog id="modal">
+    <dialog id="modal" aria-labelledby="recoveryTitle">
       <form id="recoveryForm">
         <div class="modal-head">
           <span class="tile"><i class="icon i-git-branch"></i></span
@@ -116,10 +125,10 @@
             <i class="icon i-x"></i>
           </button>
         </div>
-        <h2>Create a recovery branch</h2>
+        <h2 id="recoveryTitle">Create a recovery branch</h2>
         <p>
-          The new branch will point to the original commit. Your checkout stays
-          on its current branch.
+          The new branch will point to <code id="recoveryTip"></code>. Your
+          checkout stays on its current branch.
         </p>
         <label for="branchName">New branch name</label
         ><input id="branchName" required maxlength="230" autocomplete="off" />

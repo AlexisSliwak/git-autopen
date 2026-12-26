@@ -23,3 +23,14 @@ function revealDraftNotice() {
         : '[data-action=restoreWork]',
   )
 }
+async function resumeEditor() {
+  if (model.page !== 'history') await actions.history()
+  if (model.page !== 'history' || !historyWorkspace.hasEditor()) return
+  content.querySelector('#inspector [data-h=edit]')?.click()
+  revealControl('#editForm :is(input,textarea,select):enabled, .edit-review h2')
+}
+async function showDraftTools(action) {
+  if (model.page !== 'workspace' && model.page !== 'guide')
+    await actions.workspace()
+  revealControl(`[data-action="${action}"]`)
+}

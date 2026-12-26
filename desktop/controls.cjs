@@ -448,8 +448,9 @@ class Controls {
       if (input === null) return null
       if (input.format !== draftFormat)
         throw new Error('Choose a Git Autopen draft export.')
+      const draft = decodeDraft(input)
       this.workspace.review = null
-      return decodeDraft(input)
+      return draft
     })
     handle('preferences', (scope, key, value) =>
       this.edit(() =>

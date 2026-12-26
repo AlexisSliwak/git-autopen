@@ -54,7 +54,10 @@ function install(data, shell) {
     ? nightly.split('-')[0]
     : version
   let corrupt = !stage.startsWith('switch-')
-  let beforeStableReply
+  const startup = ['allow', 'configure', 'withdraw'].includes(stage)
+    ? Promise.withResolvers()
+    : null
+  let beforeStableReply = startup ? () => startup.promise : undefined
   global.fetch = async (url, { signal }) => {
     requests.push(url)
     if (url.endsWith('/latest')) {
@@ -174,6 +177,21 @@ function install(data, shell) {
         ? 1
         : 0,
     )
+    const stableFeed =
+      'https://api.github.com/repos/AlexisSliwak/git-autopen/releases/latest'
+    if (startup) {
+      // The window is usable while the updater rereads consent or awaits
+      // the feed. Finish that check before changing releases or polling again.
+      await text('Open a Git repository')
+      assert.equal(
+        (await js('window.autopen.state()')).update.phase,
+        'checking',
+      )
+      startup.resolve()
+      beforeStableReply = undefined
+      await expect('window.autopen.state().then(s=>s.update.phase==="current")')
+      assert.deepEqual(requests, [stableFeed])
+    }
     if (stage.startsWith('graph-')) {
       const graphAction = (action) => '[data-h="' + action + '"]'
       const search = async (value) => {
@@ -445,7 +463,6 @@ function install(data, shell) {
       return
     }
     if (stage === 'withdraw') {
-      await text('Open a Git repository')
       await click('.welcome-tools ' + button('settings'))
       await text('Manage preferences')
       await click(tab('updates'))
@@ -534,8 +551,6 @@ function install(data, shell) {
       return
     }
     if (stage === 'allow') {
-      await text('Open a Git repository')
-      assert.equal(requests.length, 1)
       await click('.hero ' + button('pick'))
       await text('Preview history')
       await click('[data-page=settings]')
@@ -738,10 +753,6 @@ function install(data, shell) {
       return
     }
     assert.equal(stage, 'configure')
-    await text('Open a Git repository')
-    const stableFeed =
-      'https://api.github.com/repos/AlexisSliwak/git-autopen/releases/latest'
-    assert.deepEqual(requests, [stableFeed])
     assert.ok(await js('document.querySelector("#updateNotice").hidden'))
     latest = nightly.split('-')[0]
     await periodicCheck()

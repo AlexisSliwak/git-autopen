@@ -146,8 +146,10 @@ serialized diagnostic log for raw input, paths and tool output.
 
 Trace startup, six-hour and manual checks from preferences through
 desktop/controls.cjs, desktop/updater.cjs and desktop/releases.cjs to the exact
-installer named by scripts/release.cjs. Count requests before consent, after
-both launch choices, during v1 preference migration and after a second window
+installer named by scripts/release.cjs. Keep the welcome screen usable during
+a delayed launch check. Wait for its result before testing a periodic check.
+Count requests before consent, after both launch choices, during v1
+preference migration and after a second window
 withdraws permission during a request. Check that v0.4.0 can still read its
 preferences.json after a new build creates preferences-v2.json. Reset each
 format independently. Import preferences requesting both permissions and

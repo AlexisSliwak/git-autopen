@@ -378,6 +378,13 @@ class Controls {
     })
     handle('settings', () => this.sync())
     handle('readDraft', () => this.drafts.read())
+    handle('recheckDraft', () =>
+      this.drafts.recheck(this.workspace.projectKey()),
+    )
+    handle('revealDraft', async () => {
+      const file = await this.drafts.unreadableFile(this.workspace.projectKey())
+      shell.showItemInFolder(file)
+    })
     handle('acceptDraft', () => {
       this.drafts.accept()
       this.workspace.review = null

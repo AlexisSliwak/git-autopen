@@ -51,6 +51,8 @@ for (const name of [
   'discardDraft',
   'saveDraft',
   'readDraft',
+  'recheckDraft',
+  'revealDraft',
   'acceptDraft',
   'recoverProfileOnly',
   'discardRecovery',

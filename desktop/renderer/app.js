@@ -570,7 +570,9 @@ function profileView() {
   if (model.recoveryDraft)
     return (
       heading +
-      '<p class="hint">Recover or discard the earlier draft before editing this profile.</p>'
+      (model.recoveryDraft.unreadable
+        ? '<p class="hint">Resolve the unreadable draft before editing this profile.</p>'
+        : '<p class="hint">Recover or discard the earlier draft before editing this profile.</p>')
     )
   const options = (values, selected) =>
     values
@@ -800,10 +802,23 @@ function draftNotice() {
   ]
     .filter(Boolean)
     .join(' and ')
-  return `<section class="notice draft-notice">${icon('history')}
-    <span>${offer.unreadable ? 'The local recovery copy is unreadable. Check file access or use the app version that saved it.' : 'Unfinished ' + kind + ' found for this repository. Saved work is unchanged.'}</span>
-    <div class="actions">
-    ${offer.unreadable ? '' : button('restoreWork', 'Recover draft', null, 'primary mini') + button('exportDraft', 'Export', null, 'mini')}
+  const message =
+    offer.problem ||
+    (offer.unreadable
+      ? 'The local recovery copy is unreadable. Keep a private copy before making changes. Restore file access or use the app version that saved it.'
+      : 'Unfinished ' +
+        kind +
+        ' found for this repository. Saved work is unchanged.')
+  const controls = offer.unreadable
+    ? button('recheckDraft', 'Check again', 'refresh-cw', 'primary mini') +
+      button('revealDraft', 'Show in folder', 'folder-open', 'mini')
+    : (model.pending
+        ? '<span>Inspect outcome first.</span>'
+        : button('restoreWork', 'Recover draft', null, 'primary mini')) +
+      button('exportDraft', 'Export', null, 'mini')
+  return `<section class="notice draft-notice" tabindex="-1"${offer.problem ? ' role="alert"' : ''}>${icon('history')}
+    <span>${escape(message)}</span>
+    <div class="actions">${controls}
     ${button('discardRecovery', 'Discard…', null, 'mini quiet')}</div></section>`
 }
 function recoveryNotice() {
@@ -1101,6 +1116,18 @@ const actions = {
   exportPreferences: () => saveFile('exportPreferences', 'Preferences'),
   importPreferences: () => editSettings('importPreferences'),
   retryDraft: () => saveDraft(),
+  recheckDraft: async () => {
+    await run('Checking the recovery copy…', async () => {
+      try {
+        model.recoveryDraft = await api.recheckDraft()
+      } catch (error) {
+        model.recoveryDraft = { ...model.recoveryDraft, problem: error.message }
+      }
+    })
+    if (!model.error) revealDraftNotice()
+  },
+  revealDraft: () =>
+    run('Locating the recovery copy…', () => api.revealDraft()),
   restoreWork: () => restoreWork(false),
   importDraft: () => restoreWork(true),
   exportDraft: () =>

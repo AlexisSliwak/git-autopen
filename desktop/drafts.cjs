@@ -1,5 +1,5 @@
 const path = require('node:path')
-const { unlink } = require('node:fs/promises')
+const { lstat, unlink } = require('node:fs/promises')
 const { readJSON, writeJSON } = require('./storage.cjs')
 const { graphQuery, id, requireText } = require('./history.cjs')
 
@@ -159,17 +159,48 @@ class Drafts {
     this.offer = null
     this.saved = null
     try {
-      const data = await readJSON(this.file, draftLimit)
-      if (data.format !== draftFormat || data.project !== key)
-        throw new Error(invalid)
-      this.saved = decodeDraft(data)
-      this.offer = {
-        profile: !!this.saved.profile,
-        history: !!this.saved.history,
-      }
+      await this.#readCopy(key)
     } catch (error) {
       if (error.code !== 'ENOENT') this.offer = { unreadable: true }
     }
+  }
+  async #readCopy(key) {
+    const data = await readJSON(this.file, draftLimit)
+    if (this.key !== key || data.format !== draftFormat || data.project !== key)
+      throw new Error(invalid)
+    this.saved = decodeDraft(data)
+    this.offer = {
+      profile: !!this.saved.profile,
+      history: !!this.saved.history,
+    }
+  }
+  #requireUnreadable(key) {
+    if (!key || this.key !== key)
+      throw new Error('The workspace changed. Reopen the original folder.')
+    if (!this.offer?.unreadable)
+      throw new Error('There is no unreadable draft for this workspace.')
+  }
+  async unreadableFile(key) {
+    this.#requireUnreadable(key)
+    const file = this.file
+    const info = await lstat(file).catch(() => null)
+    if (!info?.isFile())
+      throw new Error(
+        'The draft file could not be located. Check file access and try again.',
+      )
+    return file
+  }
+  async recheck(key) {
+    this.#requireUnreadable(key)
+    // Keep the offer in place until a complete, matching copy can be decoded.
+    try {
+      await this.#readCopy(key)
+    } catch {
+      throw new Error(
+        'The recovery copy is still unreadable. Check file access or use the app version that saved it.',
+      )
+    }
+    return this.offer
   }
   read() {
     if (!this.saved) throw new Error(invalid)

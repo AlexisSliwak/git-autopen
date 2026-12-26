@@ -1527,8 +1527,14 @@ const historyWorkspace = (() => {
     })
   }
   function openEditor(sign = false, many = !sign) {
-    if (model.recoveryDraft)
-      return toast('Recover or discard the earlier draft first.')
+    if (model.recoveryDraft) {
+      revealDraftNotice()
+      return toast(
+        model.recoveryDraft.unreadable
+          ? 'Resolve the unreadable draft before editing history.'
+          : 'Recover or discard the earlier draft first.',
+      )
+    }
     if (s.editor) {
       s.tab = 'edit'
       refresh()

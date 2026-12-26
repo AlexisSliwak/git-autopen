@@ -38,6 +38,8 @@ const events = new Set([
   'importProfile',
   'exportProfile',
   'acceptDraft',
+  'recheckDraft',
+  'revealDraft',
   'recoverProfileOnly',
   'discardRecovery',
   'exportDraft',

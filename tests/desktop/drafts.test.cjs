@@ -168,3 +168,46 @@ test('failed or concurrent saves keep the last complete draft, including message
   await assert.rejects(reopened.save(project, draft()), /Recover/)
   assert.equal(await fs.readFile(path.join(dir, file), 'utf8'), 'truncated')
 })
+
+test('retry an unreadable draft only for the open worktree and keep it pending until accepted', async (t) => {
+  const store = new Drafts(await folder(t))
+  await store.open(project)
+  await assert.rejects(store.recheck(project), /unreadable/)
+  const input = draft()
+  await store.save(project, input)
+  const original = await fs.readFile(store.file)
+  await fs.writeFile(store.file, 'partial')
+  await store.open(project)
+  assert.ok(store.offer.unreadable)
+  await assert.rejects(store.recheck(other), /workspace/)
+  await assert.rejects(store.unreadableFile(other), /workspace/)
+  assert.equal(await store.unreadableFile(project), store.file)
+  await assert.rejects(store.recheck(project), /still unreadable/)
+  assert.equal(await fs.readFile(store.file, 'utf8'), 'partial')
+  await fs.unlink(store.file)
+  await assert.rejects(store.unreadableFile(project), /could not be located/)
+  await assert.rejects(store.recheck(project), /still unreadable/)
+  await fs.mkdir(store.file)
+  await assert.rejects(store.unreadableFile(project), /could not be located/)
+  await assert.rejects(store.recheck(project), /still unreadable/)
+  await fs.rmdir(store.file)
+  await fs.writeFile(
+    store.file,
+    JSON.stringify({ ...JSON.parse(original), project: other }),
+  )
+  await assert.rejects(store.recheck(project), /still unreadable/)
+  await assert.rejects(store.save(project, null), /Recover/)
+  assert.throws(() => store.read())
+  await fs.writeFile(store.file, original)
+  assert.deepEqual(await store.recheck(project), {
+    profile: true,
+    history: true,
+  })
+  await assert.rejects(store.recheck(project), /unreadable/)
+  await assert.rejects(store.unreadableFile(project), /unreadable/)
+  assert.deepEqual(store.read(), input)
+  await assert.rejects(store.save(project, null), /Recover/)
+  assert.deepEqual(await fs.readFile(store.file), original)
+  store.accept()
+  await assert.rejects(store.recheck(project), /unreadable/)
+})

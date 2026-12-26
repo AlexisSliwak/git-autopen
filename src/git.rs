@@ -28,6 +28,42 @@ pub struct Git {
     repository: Option<repository::Repository>,
 }
 
+#[derive(Default)]
+pub(crate) struct SigningHints {
+    pub name: String,
+    pub email: String,
+    pub format: String,
+    pub signing_key: String,
+}
+
+impl SigningHints {
+    fn parse(bytes: &[u8]) -> Self {
+        let mut hints = Self::default();
+        let Some(records) = bytes.strip_suffix(b"\0") else {
+            return hints;
+        };
+        for record in records.split(|b| *b == 0) {
+            let mut fields = record.splitn(2, |b| *b == b'\n');
+            let hint = match fields.next() {
+                Some(b"user.name") => &mut hints.name,
+                Some(b"user.email") => &mut hints.email,
+                Some(b"gpg.format") => &mut hints.format,
+                Some(b"user.signingkey") => &mut hints.signing_key,
+                _ => continue,
+            };
+            // Like --get, keep the last value even if it clears an earlier one.
+            *hint = fields
+                .next()
+                .filter(|value| value.len() <= 16_384)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .filter(|value| !value.chars().any(char::is_control))
+                .unwrap_or_default()
+                .to_owned();
+        }
+        hints
+    }
+}
+
 impl Git {
     fn command(&self) -> Command {
         let mut command = crate::process::background_command(&self.program);
@@ -149,14 +185,16 @@ impl Git {
 
     /// Identity and display hints only. Never use an effective (possibly
     /// repository-local) setting as a program or a path to open.
-    pub(crate) fn config_hint(&self, key: &str) -> String {
-        self.capture_config(&["--null", "--get", key])
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| parse_null_config_value(output.stdout, key).ok())
-            .and_then(|value| value.into_string().ok())
-            .filter(|value| value.len() <= 16_384 && !value.chars().any(char::is_control))
-            .unwrap_or_default()
+    pub(crate) fn signing_hints(&self) -> SigningHints {
+        self.capture_config(&[
+            "--null",
+            "--get-regexp",
+            r"^(user\.(name|email|signingkey)|gpg\.format)$",
+        ])
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| SigningHints::parse(&output.stdout))
+        .unwrap_or_default()
     }
 
     pub fn exec_path(&self) -> Result<Option<OsString>, String> {
@@ -662,6 +700,28 @@ mod tests {
             state.head_path.as_os_str().as_bytes(),
             b"repository\xff\nHEAD"
         );
+    }
+
+    #[test]
+    fn signing_hints_keep_the_last_record_and_never_split_multiline_values() {
+        let hints = SigningHints::parse(
+            b"user.name\nold\0user.name\nAda Lovelace\0user.signingkey\nkey\0user.signingkey\0user.email\nbroken\nuser.name\nspoof\0gpg.format\nssh\0",
+        );
+        assert_eq!(hints.name, "Ada Lovelace");
+        assert_eq!(hints.format, "ssh");
+        assert!(hints.email.is_empty());
+        assert!(hints.signing_key.is_empty());
+        for invalid in [
+            b"user.name\ninvalid\xff\0".as_slice(),
+            b"user.name\ntruncated",
+        ] {
+            assert!(SigningHints::parse(invalid).name.is_empty());
+        }
+        let limit = "x".repeat(16_384);
+        let data = format!("user.email\n{limit}\0user.name\n{limit}x\0");
+        let hints = SigningHints::parse(data.as_bytes());
+        assert_eq!(hints.email, limit);
+        assert!(hints.name.is_empty());
     }
 
     #[test]

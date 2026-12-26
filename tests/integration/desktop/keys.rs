@@ -239,10 +239,17 @@ fn discovery_matches_git_hints_and_testing_gpg_does_not_change_config_or_objects
     }
     let old = c.all_objects();
     let config = c.git_ok(["config", "--local", "--list"]).stdout;
-    let data = fields(engine(
-        &c,
-        &["discover-keys", "pick", c.gpg_program.to_str().unwrap()],
-    ));
+    let trace = c.root.join("discovery.trace");
+    let args = ["discover-keys", "pick", c.gpg_program.to_str().unwrap()];
+    let data = fields(request(&c, &args).env("GIT_TRACE", &trace).run());
+    let log = fs::read_to_string(trace).unwrap();
+    let hints = log
+        .lines()
+        .filter(|line| {
+            line.contains("git config ") && !line.contains("--global") && !line.contains("--local")
+        })
+        .count();
+    assert_eq!(hints, 1, "{log}");
     assert_eq!(&data[..2], [MATCH_NAME, MATCH_EMAIL]);
     assert_eq!(data[7], "gpg");
     assert_eq!(data[8], c.fingerprint);
@@ -261,6 +268,15 @@ fn discovery_matches_git_hints_and_testing_gpg_does_not_change_config_or_objects
     assert_eq!(old, c.all_objects());
     assert_eq!(config, c.git_ok(["config", "--local", "--list"]).stdout);
     c.assert_unpublished(&tip);
+
+    // A later empty or invalid value must clear an earlier valid hint.
+    c.git_ok(["config", "--add", "user.name", "untrusted\nuser.email"]);
+    c.git_ok(["config", "--add", "user.email", ""]);
+    c.git_ok(["config", "--add", "user.signingkey", "different"]);
+    c.git_ok(["config", "gpg.format", "ssh"]);
+    let changed = fields(engine(&c, &args));
+    assert_eq!(&changed[..3], ["", "", "ssh"]);
+    assert_eq!(changed[12], "0");
 }
 
 #[test]

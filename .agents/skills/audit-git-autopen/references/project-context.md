@@ -49,7 +49,7 @@ Use tests/desktop/history.test.cjs, tests/desktop/workspace.test.cjs, tests/desk
 
 ### Effective configuration (cross-check both preceding flows)
 
-Trace these concrete inputs into their final consumers; do not dump personal Git configuration or secret values:
+Trace these inputs to their consumers without dumping personal configuration or secrets. Check that `Git::signing_hints` reads effective display values together, respects the last value, and never supplies executable or file paths. Keep trusted user-level lookups separate.
 
 | Input | Source and effective consumer | Investigation |
 | --- | --- | --- |

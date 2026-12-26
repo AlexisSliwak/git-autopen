@@ -28,11 +28,12 @@ fn prefer_gpg(hint: &str, key: &gpg::Description) -> bool {
 }
 
 pub fn discover(git: &Git, mode: &str, path: &Path) -> Result<Vec<String>, String> {
-    let preferred = git.config_hint("user.signingkey");
+    let hints = git.signing_hints();
+    let preferred = hints.signing_key;
     let mut fields = vec![
-        git.config_hint("user.name"),
-        git.config_hint("user.email"),
-        git.config_hint("gpg.format").to_ascii_lowercase(),
+        hints.name,
+        hints.email,
+        hints.format.to_ascii_lowercase(),
         String::new(),
         String::new(),
         String::new(),

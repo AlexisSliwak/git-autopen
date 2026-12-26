@@ -1,0 +1,275 @@
+/* The inspector can be much narrower than its window, even in a wide graph. */
+.edit-scope,
+.edit-stepper,
+#overrideNote,
+.order-tools,
+.split-actions,
+.split-count,
+.split-paging,
+.impact-pages,
+.impact-tools,
+.impact-count {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.edit-scope {
+  align-items: end;
+  margin-top: 12px;
+}
+.edit-scope .edit-field {
+  flex: 1 1 226px;
+}
+.edit-stepper {
+  margin-left: auto;
+  min-height: 34px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.scope-target {
+  line-height: 1.6;
+  font-size: 12px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.scope-target code {
+  margin-right: 4px;
+  color: var(--accent);
+}
+.scope-picker {
+  margin-top: 9px;
+}
+.scope-query,
+.scope-pages,
+#scopeResults [data-h='chooseScope'] {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+#scopeFind {
+  min-width: 0;
+  height: 32px;
+  font-size: 12px;
+  padding: 6px 9px;
+}
+.scope-query button[aria-expanded='true'] {
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+.scope-query button[aria-expanded='true'] .glyph {
+  transform: rotate(180deg);
+}
+#scopeResults:not(:empty) {
+  margin-top: 6px;
+  background: var(--field);
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  padding: 4px;
+}
+.scope-pages {
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  border-bottom: 1px solid var(--faint);
+}
+#scopeResults [data-h='chooseScope'] {
+  padding: 7px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  width: 100%;
+  text-align: left;
+}
+#scopeResults [data-h='chooseScope']:hover {
+  background: var(--hover);
+}
+#scopeResults [aria-pressed='true'] {
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+#scopeResults span,
+#scopeResults code {
+  color: var(--muted);
+  font-size: 11px;
+}
+#scopeResults bdi {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#scopeResults .scope-override {
+  font-weight: 550;
+  color: var(--accent);
+}
+#overrideNote:not(:empty) {
+  margin-top: 8px;
+}
+#overrideNote > p {
+  flex-basis: 100%;
+}
+#editForm #messageInfo {
+  font-size: 11px;
+  margin-top: 3px;
+}
+#editForm [data-h='copyAuthorTime'] {
+  margin-top: 8px;
+}
+.order-tools {
+  justify-content: space-between;
+  margin-top: 14px;
+}
+#editForm .order-tools h3 {
+  margin: 0;
+}
+.edit-order li.order-moved {
+  background: var(--accent-wash);
+}
+.order-before,
+.edit-order .order-position.button,
+#edit-position {
+  flex: none;
+  width: 56px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 4px;
+  min-height: 26px;
+  border-radius: 5px;
+}
+.order-before {
+  width: auto;
+}
+.edit-order .order-position.button {
+  flex-direction: row-reverse;
+  background: var(--inset);
+  border-color: var(--edge);
+}
+.order-moved :is(.order-before, .order-position.button) {
+  color: var(--accent);
+  font-weight: 600;
+}
+#editForm .split-paths {
+  margin: 16px 0 0;
+  padding: 10px 12px 0;
+  background: var(--panel);
+}
+#splitFind,
+.impact-tools input,
+.impact-tools select {
+  height: 33px;
+  min-width: 0;
+  padding: 6px 9px;
+  font-size: 12px;
+}
+.split-actions {
+  gap: 2px;
+  margin: 4px 0;
+}
+.split-actions .button.mini {
+  padding-inline: 6px;
+}
+.split-paging,
+.impact-pages {
+  justify-content: center;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.split-paging,
+#splitResults > .edit-note {
+  margin-top: 6px;
+}
+.split-count {
+  padding: 9px 0;
+  color: var(--muted);
+  border-block: 1px solid var(--faint);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.split-count strong {
+  color: var(--ink);
+  font-weight: 560;
+  margin-right: auto;
+}
+.split-warning {
+  flex-basis: 100%;
+  color: var(--amber);
+}
+#noSplitPaths {
+  padding: 10px 0;
+}
+.split-paths label:hover {
+  background: var(--hover);
+}
+.split-paths label:has(input:checked) {
+  color: var(--accent);
+}
+.split-paths bdi,
+.review-files bdi {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.split-lines {
+  margin-left: auto;
+  font: 11px var(--mono);
+  white-space: nowrap;
+  color: var(--muted);
+}
+.split-lines span {
+  color: var(--green);
+}
+.review-files summary {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink);
+}
+.review-files code {
+  display: block;
+  font-size: 11.5px;
+  margin-top: 6px;
+}
+.impact-tools input {
+  flex: 1 1 170px;
+}
+.impact-tools select {
+  width: auto;
+  max-width: 100%;
+}
+.impact-count {
+  justify-content: space-between;
+  min-height: 32px;
+  margin: 4px 0 7px;
+}
+.impact-count p {
+  flex: 1 1 170px;
+}
+.change-set mark {
+  color: inherit;
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  border-radius: 2px;
+}
+.change-set > div + div mark {
+  background: color-mix(in srgb, var(--green) 19%, transparent);
+}
+@container panel (max-width: 419px) {
+  #editForm .edit-order li {
+    padding: 7px;
+    gap: 4px;
+  }
+  #editForm .edit-order li:has(.order-position, #edit-position) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+  }
+  #editForm .edit-order li:has(.order-position, #edit-position) bdi {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    margin: 1px 3px;
+  }
+}
+@container changes (max-width: 345px) {
+  .impact-tools select {
+    width: 100%;
+  }
+}

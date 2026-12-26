@@ -1296,8 +1296,13 @@ const historyWorkspace = (() => {
       const fresh =
         selection.length === 1 ? await api.detail(selection[0].id) : null
       if (fresh) retain(fresh)
-      s.editor = historyEditor.create(fresh ? [fresh] : selection, sign)
+      s.editor = historyEditor.create(
+        fresh ? [fresh] : selection,
+        sign,
+        s.data.rows.length,
+      )
       s.editor.dirty = sign
+      model.review = null
       s.issue = ''
       s.review = null
       s.tab = 'edit'
@@ -1532,7 +1537,7 @@ const historyWorkspace = (() => {
         if (action.startsWith('diff-'))
           return diffViewer.command(s, action, button, inspector)
         historyEditor.command(s, action, button, inspector)
-        if (s.editor?.dirty) scheduleDraft()
+        if (!s.review && s.editor?.dirty) scheduleDraft()
     }
   }
   function click(event) {
@@ -1560,9 +1565,9 @@ const historyWorkspace = (() => {
       if (s.searchMode === 'loaded') localFilter()
     }
     if (el.id === 'newBranchName') s.branchName = el.value
+    if (el.closest('.edit-review')) return historyEditor.input(s, el)
     if (el.closest('#editForm')) {
-      historyEditor.input(s, el)
-      if (s.editor?.dirty) scheduleDraft()
+      if (historyEditor.input(s, el) && s.editor?.dirty) scheduleDraft()
     }
     if (el.id === 'diffFind') {
       s.comparison.search = el.value
@@ -1604,7 +1609,7 @@ const historyWorkspace = (() => {
       case 'diffWhitespace':
         return openFiles(false, { ignore: el.checked })
       default:
-        if (el.closest('#editForm')) {
+        if (el.id !== 'splitFind' && el.closest('#editForm')) {
           historyEditor.change(s, el, inspector)
           if (s.editor?.dirty) scheduleDraft()
         }
@@ -1637,6 +1642,7 @@ const historyWorkspace = (() => {
   }
   function key(event) {
     if (!s.data || event.isComposing) return false
+    if (s.editor && historyEditor.key(event)) return true
     if (
       event.target.id === 'diffFind' &&
       event.key === 'Enter' &&

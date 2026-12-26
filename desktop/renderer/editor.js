@@ -5,6 +5,8 @@ class HistoryDraftMismatch extends Error {}
 const historyEditor = (() => {
   const datesApi =
     typeof module !== 'undefined' ? require('./graph.js') : commitGraph
+  const diffApi =
+    typeof module !== 'undefined' ? require('./diff.js') : diffViewer
   const operations = {
     edit: 'Edit metadata & signatures',
     squash: 'Squash commits',
@@ -13,6 +15,9 @@ const historyEditor = (() => {
     split: 'Split by file',
     drop: 'Remove empty commits',
   }
+  const structuralLimit = 'Choose up to 128 commits for a structural change.'
+  const disabled = (condition) => (condition ? 'disabled data-block' : '')
+  const subject = (row) => row.message.split('\n', 1)[0] || '(no subject)'
   const newFields = () => ({
     mode: 'keep',
     message: '',
@@ -59,7 +64,16 @@ const historyEditor = (() => {
       ['lossy', 'legacy', 'truncated', 'malformed'].includes(flag),
     )
   }
-  function create(rows, sign) {
+  function create(rows, sign, loadedCount = rows.length) {
+    // Match the editable request and recovery limits before accepting edits.
+    if (rows.length > 10000)
+      throw new Error(
+        'Choose up to 10,000 commits for one edit. Your selection is unchanged.',
+      )
+    if (loadedCount > 100000)
+      throw new Error(
+        'The graph has more than 100,000 loaded commits. Narrow it with a Git search before editing so this draft can be recovered.',
+      )
     const single = rows.length === 1
     return {
       rows,
@@ -70,6 +84,7 @@ const historyEditor = (() => {
       dirty: false,
       overrides: new Map(),
       inspected: null,
+      details: new Map(),
       groupMessage: '',
       paths: new Set(),
       files: null,
@@ -110,18 +125,19 @@ const historyEditor = (() => {
       scope: saved.scope,
       common: saved.common,
       overrides,
-      // Graph rows contain only subjects. Load full messages as their
-      // overrides are opened, without reading the whole batch on recovery.
-      pendingDetails: new Set(overrides.keys()),
       groupMessage: saved.groupMessage,
       paths: new Set(saved.paths),
     }
   }
   async function readRow(d, id) {
     const row = await api.detail(id)
-    const index = d.rows.findIndex((item) => item.id === id)
-    d.rows[index] = row
-    d.pendingDetails?.delete(id)
+    if (d.rows.length === 1) d.rows[0] = row
+    else {
+      // Keep the graph's bounded subjects stable as full messages arrive.
+      // Only actual edits, never the details cache, belong in the draft.
+      if (d.details.size >= 16) d.details.delete(d.details.keys().next().value)
+      d.details.set(id, row)
+    }
     return row
   }
   async function splitFiles(row) {
@@ -146,7 +162,7 @@ const historyEditor = (() => {
       d.overrides.set(d.scope, d.inspected)
   }
   const target = (d) =>
-    d.rows.length === 1 ? d.rows[0] : d.rows.find((row) => row.id === d.scope)
+    d.rows.length === 1 ? d.rows[0] : d.details.get(d.scope)
   function assign(item, fields) {
     if (
       fields.mode !== 'keep' &&
@@ -183,17 +199,63 @@ const historyEditor = (() => {
       item.committed = datesApi.gitDate(fields.commitTime, fields.commitZone)
     return item
   }
+  // Mirror the v1 record sizes in desktop/history.cjs before Electron
+  // serializes a shared edit once per target. Main still validates every field.
+  const utf8 = new TextEncoder()
+  const hexSize = (value) => (value ? 2 * utf8.encode(value).length : 0)
+  function editFields(fields) {
+    const item = assign({}, fields)
+    if (!Object.keys(item).length) return null
+    const size =
+      12 +
+      (item.sign ?? 'keep').length +
+      (item.mode ?? 'keep').length +
+      (item.date?.length ?? 0) +
+      (item.committed?.length ?? 0) +
+      hexSize(item.message) +
+      hexSize(item.find) +
+      hexSize(item.author) +
+      hexSize(item.email) +
+      hexSize(item.committer) +
+      hexSize(item.committerEmail) +
+      hexSize(item.trailer)
+    return { item, size }
+  }
   function request(s) {
     const d = s.editor
     const ids = d.operation === 'reorder' ? d.order : d.rows
     const edit = d.operation === 'edit'
-    const edits = ids
-      .map((row) => {
-        const item = { id: row.id }
-        if (edit) assign(item, d.overrides.get(row.id) || d.common)
-        return item
-      })
-      .filter((item) => !edit || Object.keys(item).length > 1)
+    if (!edit && ids.length > 128) throw new Error(structuralLimit)
+    if (d.operation === 'split') {
+      const count = firstCount(d)
+      if (!count || count === d.files.length)
+        throw new Error('Leave at least one changed file in each commit.')
+      if (!d.groupMessage.trim())
+        throw new Error('Enter a message for the first commit.')
+    }
+    const edits = []
+    // v1 and six delimiters, then the branch, tip and operation.
+    let size =
+      8 + hexSize(s.data.branch) + s.data.head.length + d.operation.length
+    if (d.operation === 'squash' || d.operation === 'split')
+      size += hexSize(d.groupMessage)
+    if (d.operation === 'split') {
+      size += Math.max(0, d.paths.size - 1)
+      for (const path of d.paths) size += hexSize(path)
+    }
+    const group =
+      edit && d.overrides.size < ids.length ? editFields(d.common) : null
+    for (const { id } of ids) {
+      const fields =
+        edit && d.overrides.has(id) ? editFields(d.overrides.get(id)) : group
+      if (edit && !fields) continue
+      size += id.length + (fields?.size ?? 20)
+      if (size > 8 * 1024 * 1024)
+        throw new Error(
+          'The selected changes exceed 8 MiB. Review a smaller batch.',
+        )
+      edits.push({ id, ...fields?.item })
+    }
     if (!edits.length)
       throw new Error(
         'Choose what to change, or edit the message before previewing.',
@@ -215,8 +277,17 @@ const historyEditor = (() => {
   function select(key, label, options, value) {
     return `<label class="edit-field"><span>${label}</span><select data-field="${key}" id="edit-${key}">${htmlOptions(options, value)}</select></label>`
   }
-  function area(key, label, value, placeholder, rows = 4) {
-    return `<label class="edit-field"><span>${label}</span><textarea maxlength="1048576" id="edit-${key}" rows="${rows}" data-field="${key}" placeholder="${escape(placeholder)}">${escape(value)}</textarea></label>`
+  function messageInfo(text) {
+    const [first, second] = text.split('\n', 2)
+    const size = first.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, 'x').length
+    const hint = second?.trim() ? ' · Leave a blank line before the body' : ''
+    return `Subject · ${size.toLocaleString()} character${size === 1 ? '' : 's'}${hint}`
+  }
+  function area(key, label, value, placeholder, rows = 4, hasSubject = true) {
+    // HTML drops the first line break after <textarea>. Supply our own to
+    // preserve messages that start with one when a draft is rendered again.
+    return `<label class="edit-field"><span>${label}</span><textarea maxlength="1048576" id="edit-${key}" rows="${rows}" data-field="${key}" placeholder="${escape(placeholder)}" ${hasSubject ? 'aria-describedby="messageInfo"' : ''}>
+${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="messageInfo">${messageInfo(value)}</p>` : ''}`
   }
   function person(f, author) {
     const key = author ? 'changeAuthor' : 'changeCommitter',
@@ -236,7 +307,8 @@ const historyEditor = (() => {
                     'you@example.com',
                   )
             }</div>
-        ${model.repo.profile ? histButton(author ? 'useAuthor' : 'useCommitter', 'Use signing identity', 'key-round', 'quiet') : ''}`
+        ${model.repo.profile ? histButton(author ? 'useAuthor' : 'useCommitter', 'Use signing identity', 'key-round', 'quiet') : ''}
+        ${!author && f.changeAuthor ? histButton('copyAuthor', 'Copy author', 'copy', 'quiet') : ''}`
           : ''
       }</div>`
   }
@@ -273,8 +345,142 @@ const historyEditor = (() => {
         : '') +
       (['committer', 'both'].includes(f.dateMode)
         ? change('commit', 'Committer date', f.commitTime, f.commitZone)
+        : '') +
+      (f.dateMode === 'both'
+        ? histButton(
+            'copyAuthorTime',
+            'Copy author date and offset',
+            'copy',
+            'quiet',
+          )
         : '')
     )
+  }
+  function overrideNote(d) {
+    const n = d.overrides.size
+    const here = d.overrides.has(d.scope)
+    return `${n ? `<p class="edit-note">${n} individual override${n === 1 ? ' takes' : 's take'} priority over group settings.</p>` : ''}
+      ${d.scope !== 'all' && !here ? '<p class="edit-note">Changing a field here creates an individual override.</p>' : ''}
+      ${n > Number(here) ? histButton('nextOverride', 'Next override', 'arrow', 'quiet') : ''}
+      ${here ? histButton('removeOverride', 'Reset this override', 'refresh-cw', 'quiet') : ''}`
+  }
+  const nativeLimit = 128
+  const scopePageSize = 8
+  function scopePage(d, query, offset = 0) {
+    const term = query.trim().toLowerCase()
+    const position = /^#(\d+)$/.exec(term)
+    const indices = []
+    let total = 0
+    if (!term) {
+      total = d.rows.length
+      for (let i = offset; i < Math.min(total, offset + scopePageSize); i++)
+        indices.push(i)
+    } else if (position) {
+      const i = Number(position[1]) - 1
+      if (d.rows[i]) indices.push(i)
+      total = indices.length
+    } else {
+      // Only index the selection when the user actually searches it.
+      d.scopeTerms ??= d.rows.map((row) => subject(row).toLowerCase())
+      for (let i = 0; i < d.rows.length; i++) {
+        if (!d.rows[i].id.includes(term) && !d.scopeTerms[i].includes(term))
+          continue
+        if (total >= offset && indices.length < scopePageSize) indices.push(i)
+        total++
+      }
+    }
+    return {
+      indices,
+      total,
+      previous: offset ? Math.max(0, offset - scopePageSize) : null,
+      next: offset + scopePageSize < total ? offset + scopePageSize : null,
+    }
+  }
+  function scopeSubject(row) {
+    const text = subject(row)
+    return text.length > 180
+      ? text.slice(0, 180).replace(/[\uD800-\uDBFF]$/, '') + '…'
+      : text
+  }
+  function scopeResults(d) {
+    if (!d.scopeSearch) return ''
+    const { query, offset } = d.scopeSearch
+    const { indices, total, previous, next } = scopePage(d, query, offset)
+    if (!total)
+      return '<p class="edit-note" role="status">No matches. Try a subject, ID or position like #42.</p>'
+    const nav = (page, label, graphic) =>
+      histIcon(
+        'scopePage',
+        label,
+        graphic,
+        `data-index="${page ?? ''}" ${disabled(page === null)}`,
+      )
+    return `<div class="scope-pages">
+      ${nav(previous, 'Previous selected commits (Page Up)', 'previous')}
+      <span role="status">${offset + 1}–${offset + indices.length} of ${total}</span>
+      ${nav(next, 'Next selected commits (Page Down)', 'arrow')}
+    </div>${indices
+      .map((i) => {
+        const row = d.rows[i]
+        return `<button type="button" data-h="chooseScope" data-index="${i}" aria-pressed="${row.id === d.scope}">
+        <span>#${i + 1}</span><code>${row.id.slice(0, 8)}</code><bdi>${escape(scopeSubject(row))}</bdi>
+        ${d.overrides.has(row.id) ? '<span class="scope-override">Override</span>' : ''}</button>`
+      })
+      .join('')}`
+  }
+  function showScopeResults(d, form, search) {
+    d.scopeSearch = search
+    const field = form.querySelector('#scopeFind')
+    if (!search) field.value = ''
+    form
+      .querySelector('[data-h="browseScope"]')
+      .setAttribute('aria-expanded', String(!!search))
+    form.querySelector('#scopeResults').innerHTML = scopeResults(d)
+  }
+  function scopePicker(d) {
+    return `<div class="scope-picker">
+      <div class="scope-query">
+        <input type="search" id="scopeFind" maxlength="4096" aria-label="Find a selected commit by ID, subject or position" placeholder="ID, subject or #position" value="${escape(d.scopeSearch?.query)}" aria-controls="scopeResults">
+        ${histIcon('browseScope', 'Browse selected commits', 'fold', `aria-expanded="${!!d.scopeSearch}" aria-controls="scopeResults"`)}
+      </div>
+      <div id="scopeResults">${scopeResults(d)}</div>
+    </div>`
+  }
+  const scopeControl = (d) =>
+    d.rows.length > nativeLimit ? '#scopeFind' : '#edit-scope'
+  function editScope(d) {
+    if (d.rows.length === 1) return ''
+    const index = d.rows.findIndex((row) => row.id === d.scope)
+    const all = `All ${d.rows.length} selected commits`
+    const large = d.rows.length > nativeLimit
+    const row = d.rows[index]
+    const picker = large
+      ? `<div class="scope-target edit-field"><span>Apply to</span>
+      ${row ? `<code>${row.id.slice(0, 8)}</code> <bdi>${escape(scopeSubject(row))}</bdi>` : all}</div>`
+      : select(
+          'scope',
+          'Apply to',
+          [
+            ['all', all],
+            ...d.rows.map((row) => [
+              row.id,
+              (d.overrides.has(row.id) ? '• ' : '') +
+                row.id.slice(0, 8) +
+                ' · ' +
+                scopeSubject(row),
+            ]),
+          ],
+          d.scope,
+        )
+    return `<div class="edit-scope">${picker}
+      <div class="edit-stepper">
+        ${index >= 0 ? histButton('scopeAll', 'Group', '', 'quiet') : ''}
+        ${histIcon('scopePrevious', 'Previous selected commit', 'previous', disabled(index <= 0))}
+        <span>${index < 0 ? 'All' : `${index + 1} / ${d.rows.length}`}</span>
+        ${histIcon('scopeNext', 'Next selected commit', 'arrow', disabled(index === d.rows.length - 1))}
+      </div></div>
+      ${large ? scopePicker(d) : ''}
+      <div id="overrideNote" role="status">${overrideNote(d)}</div>`
   }
   function metadata(d) {
     const f = active(d),
@@ -303,12 +509,14 @@ const historyEditor = (() => {
                 'message',
                 f.mode === 'reword' ? 'Commit message' : 'Paragraph',
                 f.message,
-                'Subject, then an optional body',
+                f.mode === 'reword'
+                  ? 'Subject, then an optional body'
+                  : 'Text to add before any trailers',
+                4,
+                f.mode === 'reword',
               )
     const profile = model.repo.profile
-    return `${d.rows.length > 1 ? select('scope', 'Apply to', [['all', `All ${d.rows.length} selected commits`], ...d.rows.map((row) => [row.id, (d.overrides.has(row.id) ? '• ' : '') + row.id.slice(0, 8) + ' · ' + row.message.split('\n')[0]])], d.scope) : ''}
-      ${d.overrides.size ? `<p class="edit-note">${d.overrides.size} individual override${d.overrides.size === 1 ? ' takes' : 's take'} priority over group settings. ${d.overrides.has(d.scope) ? histButton('removeOverride', 'Reset this override', 'refresh-cw', 'quiet') : ''}</p>` : ''}
-      ${d.scope !== 'all' && !d.overrides.has(d.scope) ? '<p class="edit-note">Changing a field here creates an individual override.</p>' : ''}
+    return `${editScope(d)}
       ${single && !canReword(single) ? '<p class="key-warning">This message cannot be safely edited as plain UTF-8.</p>' : ''}
       <div class="edit-group">${select('mode', 'Message', options, f.mode)}${body}
         ${field('trailer', 'Trailer (optional)', f.trailer, 'Co-authored-by: Name <you@example.com>')}</div>
@@ -327,8 +535,157 @@ const historyEditor = (() => {
       ${profile ? `<p class="edit-note">${icon('key-round')} ${escape(profile.name)} · ${escape(profile.fingerprint.slice(-12))} · ${escape(profile.match)}</p>` : `<p class="edit-note">Unsigned metadata edits work without a key.</p>${button('profile', 'Set up signing profile', 'key-round', 'mini quiet')}`}
       ${f.sign === 'remove' ? '<p class="key-warning">Only existing signatures that verify with the saved key can be removed.</p>' : ''}</div>`
   }
+  function moveControl(d, i, short) {
+    const index = `data-index="${i}"`
+    const label = 'Move ' + short + ' to position'
+    if (d.moveFrom !== i)
+      return histButton(
+        'moveTo',
+        String(i + 1),
+        'fold',
+        'quiet order-position',
+        `${index} title="${label}…" aria-label="${label}… Currently ${i + 1}"`,
+      )
+    // Build one position menu on demand, even for a 128-commit series.
+    return `<select id="edit-position" aria-label="${label}" ${index}>${htmlOptions(
+      d.order.map((_, n) => [String(n), String(n + 1)]),
+      String(i),
+    )}</select>`
+  }
+  function orderList(d, review = false) {
+    const reorder = d.operation === 'reorder'
+    const editing = reorder && !review
+    const original = [...d.rows].reverse()
+    const position = new Map(original.map((row, i) => [row.id, i]))
+    const items = reorder ? d.order : original
+    return `<ol class="edit-order" aria-label="Commits from oldest to newest">${items
+      .map((row, i) => {
+        const short = row.id.slice(0, 8)
+        const from = position.get(row.id)
+        const index = `data-index="${i}"`
+        const moved = i !== from
+        return `<li${moved ? ' class="order-moved"' : ''}>
+        ${editing ? moveControl(d, i, short) : ''}
+        ${review && reorder ? `<span class="order-before">${moved ? from + 1 + ' → ' : ''}${i + 1}</span>` : ''}
+        <code>${short}</code><bdi title="${escape(subject(row))}">${escape(subject(row))}</bdi>
+        ${
+          editing
+            ? histIcon(
+                'moveUp',
+                'Move earlier',
+                'up',
+                index + ' ' + disabled(i === 0),
+              ) +
+              histIcon(
+                'moveDown',
+                'Move later',
+                'down',
+                index + ' ' + disabled(i === items.length - 1),
+              )
+            : ''
+        }
+      </li>`
+      })
+      .join('')}</ol>`
+  }
+  const fileLabel = (file) =>
+    escape(file.from ? file.from + ' → ' + file.path : file.path)
+  function selectPaths(d, boxes, action) {
+    const paths = new Set(d.paths)
+    let issue = ''
+    for (const box of boxes) {
+      const file = d.files[Number(box.dataset.pathIndex)]
+      const checked = !action
+        ? box.checked
+        : action === 'invertPaths'
+          ? !box.checked
+          : action === 'includePaths'
+      // A rename is a single choice containing both literal paths.
+      for (const path of [file.from, file.path].filter(Boolean)) {
+        if (!checked) paths.delete(path)
+        else if (path.length > 4096)
+          issue =
+            'The path is too long for a split draft. Choose paths up to 4,096 characters.'
+        else if (path.includes('\uFFFD'))
+          issue =
+            'This path contains a replacement character. Leave the file in the second commit.'
+        else paths.add(path)
+      }
+    }
+    // Reject the whole action before it can exceed the draft format's limit.
+    if (paths.size > 4096)
+      issue = 'Choose at most 4,096 paths. Renames count as two paths.'
+    if (issue) toast(issue)
+    else d.paths = paths
+    for (const box of boxes) {
+      box.checked = d.paths.has(d.files[Number(box.dataset.pathIndex)].path)
+    }
+    return !issue
+  }
+  function firstCount(d) {
+    let count = 0
+    for (const file of d.files || []) if (d.paths.has(file.path)) count++
+    return count
+  }
+  function splitSummary(d) {
+    const total = d.files.length
+    const first = firstCount(d)
+    const warn = first === 0 || first === total
+    return `<strong>${first} in first · ${total - first} in second</strong>
+      ${warn ? '<span class="split-warning">Leave at least one file in each commit.</span>' : ''}`
+  }
+  function splitResults(d) {
+    const matches = diffApi.matchingFiles(d.files, d.splitQuery || '')
+    const page = diffApi.filePage(matches, d.splitFirst)
+    const offset = matches.indexOf(page.indices[0])
+    const shown = page.indices.length
+    const nav = (index, label, graphic) =>
+      histIcon(
+        'splitPage',
+        label,
+        graphic,
+        `data-index="${index ?? ''}" ${disabled(index === undefined)}`,
+      )
+    return `<div class="split-actions">
+        ${histButton('includePaths', 'Select shown', 'check', 'quiet', disabled(!shown))}
+        ${histButton('excludePaths', 'Clear shown', 'x', 'quiet', disabled(!shown))}
+        ${histButton('invertPaths', 'Invert shown', '', 'quiet', disabled(!shown))}
+      </div>
+      <div class="split-count" role="status">${splitSummary(d)}</div>
+      ${
+        !shown
+          ? '<p class="edit-note" role="status" id="noSplitPaths">No matching files. Try another path.</p>'
+          : shown < matches.length
+            ? `<div class="split-paging">
+          ${nav(page.previous, 'Previous files', 'previous')}
+          <span>${offset + 1}–${offset + shown} of ${matches.length}${d.splitQuery ? ' matches' : ' files'}</span>
+          ${nav(page.next, 'Next files', 'arrow')}</div>`
+            : shown !== d.files.length
+              ? `<p class="edit-note">${shown} of ${d.files.length} shown</p>`
+              : ''
+      }
+      ${page.indices
+        .map((i) => {
+          const file = d.files[i]
+          return `<label><input type="checkbox" data-path-index="${i}" ${d.paths.has(file.path) ? 'checked' : ''}>
+          <bdi>${fileLabel(file)}</bdi>
+          <span class="split-lines">${file.added === null ? 'Binary' : `<span>+${file.added}</span> −${file.deleted}`}</span></label>`
+        })
+        .join('')}`
+  }
+  function splitList(d) {
+    if (!d.files?.length)
+      return '<p class="edit-note">This commit has no file changes.</p>'
+    return `<fieldset class="split-paths"><legend>Files in first commit</legend>
+      <input type="search" aria-label="Filter changed files" placeholder="Filter paths, including old names" id="splitFind" value="${escape(d.splitQuery)}" maxlength="4096">
+      <div id="splitResults">${splitResults(d)}</div>
+    </fieldset>`
+  }
   function structure(d) {
+    if (d.rows.length > 128)
+      return `<p class="key-warning">${structuralLimit}</p>`
     const split = d.operation === 'split'
+    const reorder = d.operation === 'reorder'
     const explanation = {
       squash:
         'Combine consecutive commits. Keep the oldest identity, the final tree and a combined message.',
@@ -336,16 +693,13 @@ const historyEditor = (() => {
         'Keep the oldest commit message and identity. Fold later file changes into it.',
       drop: 'Remove commits that have the same tree as their single parent. The root is protected.',
       reorder:
-        'Move independent changes up or down. Overlapping changes are refused during review.',
+        'Choose a position or use the arrows to move a commit. Overlapping changes are refused during review.',
       split:
         'Choose changes for the first commit. Remaining files keep the original message.',
     }
-    const list = split
-      ? `<fieldset class="split-paths"><legend>Files in first commit</legend>${d.files?.map((file, i) => `<label><input type="checkbox" data-path-index="${i}" ${d.paths.has(file.path) ? 'checked' : ''}><bdi>${escape(file.from ? file.from + ' → ' + file.path : file.path)}</bdi></label>`).join('') || '<p>This commit has no file changes.</p>'}</fieldset>`
-      : `<ol class="edit-order" aria-label="Commits from oldest to newest">${d.order.map((row, i) => `<li><code>${row.id.slice(0, 7)}</code><bdi>${escape(row.message.split('\n')[0] || '(no subject)')}</bdi>${d.operation === 'reorder' ? histIcon('moveUp', 'Move earlier', 'up', `data-index="${i}" ${i === 0 ? 'disabled data-block' : ''}`) + histIcon('moveDown', 'Move later', 'down', `data-index="${i}" ${i === d.order.length - 1 ? 'disabled data-block' : ''}`) : ''}</li>`).join('')}</ol>`
     return `<p class="edit-note">${explanation[d.operation]} Only unsigned commits on one uninterrupted line can be changed this way.</p>
       ${split || d.operation === 'squash' ? area('groupMessage', split ? 'First commit message' : 'Combined message (optional)', d.groupMessage, split ? 'Describe these files' : 'Leave blank to join the existing messages', 3) : ''}
-      ${split ? '' : '<h3>Oldest to newest</h3>'}${list}`
+      ${split ? splitList(d) : `<div class="order-tools"><h3>Oldest to newest</h3>${reorder ? histButton('resetOrder', 'Reset order', 'refresh-cw', 'quiet', disabled(d.order.every((row, i) => row.id === d.rows.at(-i - 1).id))) : ''}</div>${orderList(d)}`}`
   }
   function identityLabel(value) {
     const stamp = value.match(/ · (\d+) ([+-]\d{4})$/)
@@ -363,9 +717,23 @@ const historyEditor = (() => {
   }
   function beforeAfter(oldValue, newValue, label) {
     if (!newValue) return ''
+    const span = diffApi.changedSpan(oldValue, newValue)
+    const emphasize = (value, end) => {
+      if (!value) return '(empty)'
+      if (!span || span.start === end) return escape(value)
+      return (
+        escape(value.slice(0, span.start)) +
+        '<mark>' +
+        escape(value.slice(span.start, end)) +
+        '</mark>' +
+        escape(value.slice(end))
+      )
+    }
     return `<div class="change-set">
-      <div><span>${label} · Before</span><pre>${escape(oldValue || '(empty)')}</pre></div>
-      <div><span>${label} · After</span><pre>${escape(newValue)}</pre></div></div>`
+      <div><span>${label} · Before</span><pre>
+${emphasize(oldValue, span?.leftEnd)}</pre></div>
+      <div><span>${label} · After</span><pre>
+${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
   }
   function impactView(s, item) {
     const op = s.review.operation
@@ -386,7 +754,7 @@ const historyEditor = (() => {
       replace: 'Replace signature',
     }[item.signature]
     const row = s.byId.get(item.id)
-    return `<article><header>${glyph('commit')}<code title="${item.id}">${item.id.slice(0, 10)}</code>
+    return `<article tabindex="-1"><header>${glyph('commit')}<code title="${item.id}">${item.id.slice(0, 10)}</code>
       <span>${escape(role || item.role)}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}</header>
       ${item.newMessage && op === 'edit' ? beforeAfter(item.oldMessage, item.newMessage, 'Message') : `<p><bdi>${escape(row?.message || item.subject)}</bdi></p>`}
       ${op === 'squash' && item.newMessage ? `<pre class="squashed-text">${escape(item.newMessage)}</pre>` : ''}
@@ -412,9 +780,256 @@ const historyEditor = (() => {
       ${r.affected ? `<div class="review-safety">${icon('shield-check')}<div><h4>Backup on apply</h4><p>The old tip is saved. The final tree and other refs stay intact.</p></div></div>` : ''}
     </section>`
   }
+  function reviewFilePage({ files, offset, title }) {
+    const shown = files.slice(offset, offset + pageSize)
+    const end = offset + shown.length
+    const control = (index, direction, graphic) =>
+      histIcon(
+        'pageReviewFiles',
+        direction + ' ' + title.toLowerCase(),
+        graphic,
+        `data-index="${index}" ${disabled(index < 0 || index >= files.length)}`,
+      )
+    const pages =
+      files.length > pageSize
+        ? `<div class="split-paging">
+        ${control(offset - pageSize, 'Previous', 'previous')}
+        <span>${offset + 1}–${end} of ${files.length}</span>
+        ${control(end, 'Next', 'arrow')}</div>`
+        : ''
+    return `${pages}${shown.map((file) => `<code tabindex="-1"><bdi>${fileLabel(file)}</bdi></code>`).join('')}${pages}`
+  }
+  function splitReview(s) {
+    const filters = reviewFilters.get(s.review)
+    if (!filters.fileGroups) {
+      filters.fileGroups = [
+        { title: 'Files in first commit', files: [], offset: 0 },
+        { title: 'Files keeping the original message', files: [], offset: 0 },
+      ]
+      for (const file of s.editor.files)
+        filters.fileGroups[s.editor.paths.has(file.path) ? 0 : 1].files.push(
+          file,
+        )
+    }
+    return filters.fileGroups
+      .map(
+        (
+          group,
+          part,
+        ) => `<details class="review-files"${!part || group.offset ? ' open' : ''}>
+        <summary>${group.title} · ${group.files.length}</summary>
+        <div class="review-file-page" data-part="${part}">${reviewFilePage(group)}</div></details>`,
+      )
+      .join('')
+  }
+  function operationReview(s) {
+    const d = s.editor
+    if (d.operation === 'edit') return ''
+    const hints = {
+      squash:
+        d.groupMessage || 'Join the original messages from oldest to newest.',
+      fixup: 'Keep the oldest message and identity.',
+      drop: 'Remove the selected empty commits.',
+      reorder:
+        'New order from oldest to newest. Numbers show original and proposed positions.',
+      split: d.groupMessage,
+    }
+    return `<div class="review-operation"><h3>${escape(operations[d.operation])}</h3><p class="hint">${escape(hints[d.operation])}</p>
+      ${d.operation === 'reorder' ? orderList(d, true) : ''}
+      ${d.operation === 'split' ? splitReview(s) : ''}</div>`
+  }
+  // A filter belongs to one preview. Never attach it to a saved draft or
+  // narrow the reviewed request that the main process will apply.
+  const reviewFilters = new WeakMap()
+  const pageSize = 150
+  const categories = {
+    selected: ['Selected commits', (item) => item.role !== 'descendant'],
+    descendants: ['Descendants', (item) => item.role === 'descendant'],
+    messages: ['Messages', (item) => !!item.newMessage],
+    people: ['Identity or date', (item) => !!(item.author || item.committer)],
+    signatures: ['Signatures', (item) => !!item.signature],
+  }
+  function reviewTools(r) {
+    const { query, kind } = reviewFilters.get(r)
+    const choices = Object.entries(categories)
+      .filter(([, [, match]]) => r.impacts.some(match))
+      .map(([id, [name]]) => [id, name])
+    return `<div class="impact-tools">
+      <input type="search" id="impactFind" aria-label="Search affected commits" placeholder="Find ID, message or identity" maxlength="4096" value="${escape(query)}">
+      <select id="impactKind" aria-label="Filter affected commits">${htmlOptions([['all', 'All changes'], ...choices], kind)}</select>
+    </div>`
+  }
+  const impactTerms = new WeakMap()
+  function indexImpacts(s, partial = false) {
+    const r = s.review
+    if (!impactTerms.has(r))
+      impactTerms.set(r, {
+        labels: new Array(r.impacts.length),
+        withText: [],
+        next: 0,
+      })
+    const index = impactTerms.get(r)
+    const deadline = partial ? performance.now() + 6 : Infinity
+    const end = partial
+      ? Math.min(index.next + 8192, r.impacts.length)
+      : r.impacts.length
+    while (index.next < end) {
+      if (partial && index.next % 128 === 0 && performance.now() >= deadline)
+        break
+      const i = index.next++
+      const item = r.impacts[i]
+      const subject = s.byId.get(item.id)?.message || ''
+      if (
+        !item.subject &&
+        !item.oldMessage &&
+        !item.newMessage &&
+        !item.oldAuthor &&
+        !item.author &&
+        !item.oldCommitter &&
+        !item.committer
+      ) {
+        if (!subject) continue
+        index.labels[i] = subject.toLowerCase()
+      } else {
+        index.labels[i] = [
+          item.subject,
+          subject,
+          item.oldMessage,
+          item.newMessage,
+          item.oldAuthor,
+          item.author,
+          item.oldCommitter,
+          item.committer,
+        ]
+          .join('\0')
+          .toLowerCase()
+      }
+      index.withText.push(i)
+    }
+    return index
+  }
+  function impactPage(s, { query = '', kind = 'all', offset = 0 } = {}) {
+    const { impacts } = s.review
+    const needle = query.trim().toLowerCase()
+    const terms = needle ? indexImpacts(s) : null
+    const match = kind === 'all' ? null : categories[kind][1]
+    const filtered = !!terms || !!match
+    let total = 0
+    const items = []
+    if (!filtered) {
+      total = impacts.length
+      items.push(...impacts.slice(offset, offset + pageSize))
+    } else {
+      // A text query can skip descendants for which only a hex ID is available.
+      const textOnly = terms && /[^a-f0-9]/.test(needle)
+      const size = textOnly ? terms.withText.length : impacts.length
+      for (let n = 0; n < size; n++) {
+        const i = textOnly ? terms.withText[n] : n
+        if (match && !match(impacts[i])) continue
+        if (
+          terms &&
+          !(
+            terms.labels[i]?.includes(needle) ||
+            (!textOnly && impacts[i].id.includes(needle))
+          )
+        )
+          continue
+        if (total >= offset && items.length < pageSize) items.push(impacts[i])
+        total++
+      }
+    }
+    return {
+      items,
+      total,
+      previous: offset > 0 ? Math.max(0, offset - pageSize) : null,
+      next: offset + pageSize < total ? offset + pageSize : null,
+      filtered,
+    }
+  }
+  function impactResults(s) {
+    const r = s.review
+    const filters = reviewFilters.get(r)
+    const { offset } = filters
+    const { items, total, previous, next, filtered } = impactPage(s, filters)
+    const nav = (index, label, graphic) =>
+      histButton(
+        'pageImpacts',
+        label,
+        graphic,
+        'quiet',
+        `data-index="${index ?? ''}" ${disabled(index === null)}`,
+      )
+    const pages =
+      previous !== null || next !== null
+        ? `<div class="impact-pages">
+      ${nav(previous, 'Previous', 'previous')}
+      ${nav(next, 'Next', 'arrow')}</div>`
+        : ''
+    const count = !total
+      ? 'No matching commits.'
+      : !pages
+        ? `${total.toLocaleString()} ${filtered ? (total === 1 ? 'match' : 'matches') : 'commits'}.`
+        : `Showing ${(offset + 1).toLocaleString()}–${(offset + items.length).toLocaleString()} of ${total.toLocaleString()}${filtered ? ' matches' : ''}.`
+    return `${
+      r.impacts.length > 1
+        ? `<div class="impact-count">
+        <p class="edit-note" role="status">${count}
+        ${filtered ? `Apply still covers all ${r.affected.toLocaleString()} affected commits.` : ''}</p>
+        ${filtered ? histButton('clearImpacts', 'Clear filters', 'x', 'quiet') : ''}
+        ${pages}
+      </div>`
+        : ''
+    }
+      <div class="impact-list">${items.map((item) => impactView(s, item)).join('')}</div>
+      ${pages}`
+  }
+  function applyButton(review) {
+    const { query, kind } = reviewFilters.get(review)
+    return histButton(
+      'applyEdit',
+      query.trim() || kind !== 'all' ? 'Apply all edits…' : 'Apply edits…',
+      'check',
+      'primary',
+    )
+  }
+  const pendingSearch = new WeakSet()
+  function updateImpacts(s) {
+    const results = document.querySelector('#impactResults')
+    const scope = document.querySelector('#applyScope')
+    const r = s.review
+    const filters = reviewFilters.get(r)
+    if (scope) scope.innerHTML = applyButton(r)
+    const count = r.impacts.length
+    if (
+      !filters.query.trim() ||
+      count <= 4096 ||
+      impactTerms.get(r)?.next === count
+    ) {
+      results.innerHTML = impactResults(s)
+      return
+    }
+    // Yield between batches on the first large search. New keystrokes reuse
+    // the same work, and leaving this preview stops it on the next frame.
+    if (pendingSearch.has(results)) return
+    pendingSearch.add(results)
+    results.innerHTML =
+      '<p class="edit-note" role="status">Searching available commits…</p>'
+    function advance() {
+      if (results.isConnected && s.review === r && filters.query.trim()) {
+        if (indexImpacts(s, true).next < count) {
+          requestAnimationFrame(advance)
+          return
+        }
+        results.innerHTML = impactResults(s)
+      }
+      pendingSearch.delete(results)
+    }
+    requestAnimationFrame(advance)
+  }
   function review(s) {
     const r = s.review
-    const impact = r.impacts.slice(0, s.editor.reviewLimit || 150)
+    if (!reviewFilters.has(r))
+      reviewFilters.set(r, { query: '', kind: 'all', offset: 0 })
     const canApply = r.affected && !model.pending
     return `<section class="edit-review">
       <div class="scroll-pane">
@@ -426,19 +1041,18 @@ const historyEditor = (() => {
         <div class="review-body">
         ${reviewSummary(r)}
         <section class="review-changes">
+        ${operationReview(s)}
+        ${r.impacts.length < r.affected ? '<p class="hint">The list is truncated. Totals include all affected commits.</p>' : ''}
         ${
-          r.operation !== 'edit'
-            ? `<div class="review-operation"><h3>${escape(operations[r.operation])}</h3><p class="hint">${escape(s.editor.groupMessage || (r.operation === 'reorder' ? 'New order from oldest to newest' : r.operation === 'split' ? 'Split file changes' : 'Keep the final file tree'))}</p>
-          ${r.operation === 'reorder' ? `<ol class="edit-order">${s.editor.order.map((row) => `<li><code>${row.id.slice(0, 8)}</code><bdi>${escape(row.message.split('\n')[0])}</bdi></li>`).join('')}</ol>` : ''}
-          ${r.operation === 'split' ? `<div class="review-files">${[...s.editor.paths].map((path) => `<code>${escape(path)}</code>`).join('')}</div>` : ''}</div>`
+          r.impacts.length
+            ? `<h3>Affected commits</h3>
+          ${r.impacts.length > 1 ? reviewTools(r) : ''}
+          <div id="impactResults">${impactResults(s)}</div>`
             : ''
         }
-        ${impact.length ? `<h3>Affected commits</h3><div class="impact-list">${impact.map((item) => impactView(s, item)).join('')}</div>` : ''}
-        ${r.impacts.length > impact.length ? histButton('moreImpacts', 'Show more affected commits', 'down', 'quiet') : ''}
-        ${r.impacts.length < r.affected ? '<p class="hint">The list is truncated. Totals include all affected commits.</p>' : ''}
         </section></div>
       </div>
-      <div class="edit-footer">${histButton('backEdit', 'Back to edit', 'previous', 'quiet')}<span class="grow"></span>${canApply ? '<span class="confirm-note">Confirmation required</span>' + histButton('applyEdit', 'Apply edits…', 'check', 'primary') : histButton('discardEdit', 'Close', 'x')}</div></section>`
+      <div class="edit-footer">${histButton('backEdit', 'Back to edit', 'previous', 'quiet')}<span class="grow"></span>${canApply ? `<span class="confirm-note">Confirmation required</span><span id="applyScope">${applyButton(r)}</span>` : histButton('discardEdit', 'Close', 'x')}</div></section>`
   }
   function view(s) {
     const d = s.editor
@@ -454,18 +1068,40 @@ const historyEditor = (() => {
       ${select('operation', 'Operation', list, d.operation)}
       ${d.operation === 'edit' ? metadata(d) : structure(d)}
     </div><div class="edit-footer">${histButton('discardEdit', 'Cancel', '', 'quiet')}<span class="grow"></span>
-      <button type="submit" class="button primary mini" id="previewEdits">${icon('scan-line')}Review changes</button></div></form>`
+      <button type="submit" class="button primary mini" id="previewEdits" title="Review changes (${mac ? '⌘' : 'Ctrl+'}Enter)" aria-keyshortcuts="${mac ? 'Meta' : 'Control'}+Enter" ${disabled(d.operation !== 'edit' && d.rows.length > 128)}>${icon('scan-line')}Review changes</button></div></form>`
   }
   function input(s, el) {
     const d = s.editor,
       key = el.dataset.field
-    if (!d) return
-    if (el.dataset.pathIndex !== undefined) {
-      const file = d.files[Number(el.dataset.pathIndex)]
-      for (const path of [file.from, file.path].filter(Boolean)) {
-        if (el.checked) d.paths.add(path)
-        else d.paths.delete(path)
+    if (!d) return false
+    if (s.review) {
+      if (el.id === 'impactFind' || el.id === 'impactKind') {
+        const filters = reviewFilters.get(s.review)
+        if (el.id === 'impactFind') filters.query = el.value
+        else filters.kind = el.value
+        filters.offset = 0
+        updateImpacts(s)
       }
+      return false
+    }
+    if (el.id === 'scopeFind') {
+      showScopeResults(
+        d,
+        el.form,
+        el.value ? { query: el.value, offset: 0 } : null,
+      )
+      return false
+    }
+    if (el.id === 'splitFind') {
+      d.splitQuery = el.value
+      d.splitFirst = undefined
+      el.form.querySelector('#splitResults').innerHTML = splitResults(d)
+      return false
+    }
+    if (el.dataset.pathIndex !== undefined) {
+      if (!selectPaths(d, [el])) return false
+      if (el.form)
+        el.form.querySelector('.split-count').innerHTML = splitSummary(d)
     } else if (key === 'groupMessage') d.groupMessage = el.value
     else if (
       key &&
@@ -474,17 +1110,116 @@ const historyEditor = (() => {
       key !== 'mode' &&
       Object.hasOwn(active(d), key)
     ) {
+      const before = d.overrides.size
       beginOverride(d)
       active(d)[key] = el.type === 'checkbox' ? el.checked : el.value
-    } else return
+      if (before !== d.overrides.size && el.form) {
+        el.form.querySelector('#overrideNote').innerHTML = overrideNote(d)
+        const option = el.form.querySelector('#edit-scope')?.selectedOptions[0]
+        if (option) option.textContent = '• ' + option.textContent
+        if (d.scopeSearch)
+          el.form.querySelector('#scopeResults').innerHTML = scopeResults(d)
+      }
+    } else return false
+    if (key === 'message' || key === 'groupMessage') {
+      const info = el.form?.querySelector('#messageInfo')
+      if (info) info.textContent = messageInfo(el.value)
+    }
     d.dirty = true
+    return true
+  }
+  function inherited(row, common) {
+    const f = forRow(row)
+    if (common.mode !== 'keep')
+      Object.assign(f, {
+        mode: common.mode,
+        message: common.message,
+        find: common.find,
+      })
+    for (const key of ['sign', 'trailer', 'dateMode', 'shift', 'shiftField'])
+      f[key] = common[key]
+    if (common.changeAuthor)
+      Object.assign(f, {
+        changeAuthor: true,
+        author: common.author,
+        email: common.email,
+      })
+    if (common.changeCommitter)
+      Object.assign(f, {
+        changeCommitter: true,
+        committer: common.committer,
+        committerEmail: common.committerEmail,
+      })
+    for (const [field, time, zone] of [
+      ['author', 'authorTime', 'authorZone'],
+      ['committer', 'commitTime', 'commitZone'],
+    ]) {
+      if ([field, 'both'].includes(common.dateMode)) {
+        f[time] = common[time]
+        f[zone] = common[zone]
+      }
+    }
+    return f
+  }
+  function refocus(selector) {
+    const target = document.querySelector(selector)
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'nearest' })
+  }
+  function redraw(refresh, selector) {
+    const top = document.querySelector('#editForm .scroll-pane')?.scrollTop || 0
+    refresh()
+    const page = document.querySelector('#editForm .scroll-pane')
+    if (page) page.scrollTop = top
+    refocus(selector)
+  }
+  async function showScope(d, id, refresh, action) {
+    const set = (row) => {
+      d.inspected =
+        row && !d.overrides.has(id) ? inherited(row, d.common) : null
+      d.scope = id
+      d.scopeSearch = null
+    }
+    if (id === 'all' || d.details.has(id)) {
+      set(d.details.get(id))
+      refresh()
+    } else {
+      // A recovered override also needs the full message before switching
+      // to reword. Graph rows contain only subjects.
+      await run('Reading commit details…', async () =>
+        set(await readRow(d, id)),
+      )
+      if (d.scope !== id) return
+    }
+    const selector = `#editForm [data-h="${action}"]:enabled`
+    refocus(
+      action && document.querySelector(selector) ? selector : scopeControl(d),
+    )
+  }
+  function move(d, i, next, refresh, action = 'moveTo') {
+    if (!d.order[i] || !d.order[next]) return
+    d.moveFrom = null
+    if (i !== next) {
+      d.order.splice(next, 0, ...d.order.splice(i, 1))
+      d.dirty = true
+      announce(
+        `Moved ${d.order[next].id.slice(0, 8)} to position ${next + 1} of ${d.order.length}.`,
+      )
+    }
+    if (!next && action === 'moveUp') action = 'moveDown'
+    if (next === d.order.length - 1 && action === 'moveDown') action = 'moveUp'
+    redraw(refresh, `[data-h="${action}"][data-index="${next}"]`)
   }
   function change(s, el, refresh) {
     const d = s.editor,
       key = el.dataset.field
-    if (!d || !key) return
+    if (!d || s.review) return
+    if (el.id === 'edit-position')
+      return move(d, Number(el.dataset.index), Number(el.value), refresh)
+    if (!key) return
     const value = el.value
     if (key === 'operation') {
+      d.moveFrom = null
       if (value === 'split' && !d.files)
         return run('Reading changed files…', async () => {
           d.files = await splitFiles(d.rows[0])
@@ -495,112 +1230,201 @@ const historyEditor = (() => {
       d.operation = value
       d.dirty = true
     } else if (key === 'scope') {
-      if (
-        value === 'all' ||
-        (d.overrides.has(value) && !d.pendingDetails?.has(value))
-      )
-        d.scope = value
-      else
-        return run('Reading commit details…', async () => {
-          const row = await readRow(d, value)
-          if (d.overrides.has(value)) {
-            d.scope = value
-            return
-          }
-          const f = forRow(row)
-          if (d.common.mode !== 'keep')
-            Object.assign(f, {
-              mode: d.common.mode,
-              message: d.common.message,
-              find: d.common.find,
-            })
-          for (const key of [
-            'sign',
-            'trailer',
-            'dateMode',
-            'shift',
-            'shiftField',
-          ])
-            f[key] = d.common[key]
-          if (d.common.changeAuthor)
-            Object.assign(f, {
-              changeAuthor: true,
-              author: d.common.author,
-              email: d.common.email,
-            })
-          if (d.common.changeCommitter)
-            Object.assign(f, {
-              changeCommitter: true,
-              committer: d.common.committer,
-              committerEmail: d.common.committerEmail,
-            })
-          for (const [field, time, zone] of [
-            ['author', 'authorTime', 'authorZone'],
-            ['committer', 'commitTime', 'commitZone'],
-          ]) {
-            if ([field, 'both'].includes(d.common.dateMode)) {
-              f[time] = d.common[time]
-              f[zone] = d.common[zone]
-            }
-          }
-          d.inspected = f
-          d.scope = value
-        })
+      return showScope(d, value, refresh)
     } else if (key === 'mode') {
       beginOverride(d)
       const f = active(d)
+      if (value === 'reword') f.original = target(d).message.replace(/\n$/, '')
       f.textByMode = { ...f.textByMode, [f.mode]: f.message }
       f.mode = value
-      f.message =
-        f.textByMode[value] ??
-        (value === 'reword' ? target(d)?.message.replace(/\n$/, '') || '' : '')
+      f.message = f.textByMode[value] ?? (value === 'reword' ? f.original : '')
       d.dirty = true
     } else if (
       !['changeAuthor', 'changeCommitter', 'dateMode', 'sign'].includes(key)
     )
       return
-    const top = el.closest('.scroll-pane')?.scrollTop || 0
-    refresh()
-    const page = document.querySelector('#editForm .scroll-pane')
-    if (page) page.scrollTop = top
-    document.getElementById('edit-' + key)?.focus({ preventScroll: true })
+    redraw(refresh, '#edit-' + key)
+  }
+  function reviewCommand(s, action, button) {
+    const filters = reviewFilters.get(s.review)
+    if (action === 'pageReviewFiles') {
+      const list = button.closest('.review-file-page')
+      const group = filters.fileGroups[list.dataset.part]
+      group.offset = Number(button.dataset.index)
+      list.innerHTML = reviewFilePage(group)
+      refocus(`.review-file-page[data-part="${list.dataset.part}"] code`)
+    } else if (action === 'pageImpacts') {
+      filters.offset = Number(button.dataset.index)
+      updateImpacts(s)
+      refocus('.impact-list article')
+    } else if (action === 'clearImpacts') {
+      filters.query = ''
+      filters.kind = 'all'
+      filters.offset = 0
+      document.querySelector('#impactFind').value = ''
+      document.querySelector('#impactKind').value = 'all'
+      updateImpacts(s)
+      refocus('#impactFind')
+    }
   }
   function command(s, action, button, refresh) {
     const d = s.editor
     if (!d) return
-    if (action === 'useAuthor' || action === 'useCommitter') beginOverride(d)
-    const f = active(d)
-    if (action === 'useAuthor')
-      Object.assign(f, {
-        author: model.repo.profile.name,
-        email: model.repo.profile.email,
+    if (s.review) return reviewCommand(s, action, button)
+    if (action === 'browseScope') {
+      const current = Math.max(
+        0,
+        d.rows.findIndex((row) => row.id === d.scope),
+      )
+      showScopeResults(
+        d,
+        button.form,
+        d.scopeSearch
+          ? null
+          : { query: '', offset: current - (current % scopePageSize) },
+      )
+      return refocus('#scopeFind')
+    }
+    if (action === 'scopePage') {
+      showScopeResults(d, button.form, {
+        query: d.scopeSearch.query,
+        offset: Number(button.dataset.index),
       })
-    if (action === 'useCommitter')
-      Object.assign(f, {
-        committer: model.repo.profile.name,
-        committerEmail: model.repo.profile.email,
-      })
+      return refocus('[data-h="chooseScope"]')
+    }
+    if (action === 'chooseScope') {
+      const row = d.rows[Number(button.dataset.index)]
+      if (row) return showScope(d, row.id, refresh)
+      return
+    }
+    if (
+      ['scopeAll', 'scopePrevious', 'scopeNext', 'nextOverride'].includes(
+        action,
+      )
+    ) {
+      const current = d.rows.findIndex((row) => row.id === d.scope)
+      if (action === 'scopeAll') return showScope(d, 'all', refresh)
+      if (action === 'nextOverride') {
+        const next =
+          d.rows.find((row, i) => i > current && d.overrides.has(row.id)) ||
+          d.rows.find((row) => d.overrides.has(row.id))
+        if (next) return showScope(d, next.id, refresh, action)
+        return
+      }
+      const row = d.rows[current + (action === 'scopeNext' ? 1 : -1)]
+      if (row) return showScope(d, row.id, refresh, action)
+      return
+    }
+    if (action === 'splitPage') {
+      d.splitFirst = Number(button.dataset.index)
+      button.form.querySelector('#splitResults').innerHTML = splitResults(d)
+      return refocus('#splitResults [data-path-index]')
+    }
+    if (['includePaths', 'excludePaths', 'invertPaths'].includes(action)) {
+      const boxes = button.form.querySelectorAll('[data-path-index]')
+      if (!selectPaths(d, boxes, action)) return
+      button.form.querySelector('.split-count').innerHTML = splitSummary(d)
+      d.dirty = true
+      return
+    }
+    if (action === 'moveTo') {
+      d.moveFrom = Number(button.dataset.index)
+      return redraw(refresh, '#edit-position')
+    }
     if (action === 'moveUp' || action === 'moveDown') {
       const i = Number(button.dataset.index)
-      const next = i + (action === 'moveUp' ? -1 : 1)
-      if (!d.order[next]) return
-      d.order.splice(next, 0, ...d.order.splice(i, 1))
+      return move(d, i, i + (action === 'moveUp' ? -1 : 1), refresh, action)
     }
+    let selector = `#editForm [data-h="${action}"]`
     if (action === 'removeOverride') {
       d.overrides.delete(d.scope)
       d.scope = 'all'
+      d.scopeSearch = null
+      selector = scopeControl(d)
+    } else if (action === 'resetOrder') {
+      d.order = [...d.rows].reverse()
+      d.moveFrom = null
+      selector = '.edit-order [data-h="moveTo"]'
+      announce('Restored the original order.')
+    } else if (
+      ['useAuthor', 'useCommitter', 'copyAuthor', 'copyAuthorTime'].includes(
+        action,
+      )
+    ) {
+      beginOverride(d)
+      const f = active(d)
+      if (action === 'useAuthor') {
+        f.author = model.repo.profile.name
+        f.email = model.repo.profile.email
+      } else if (action === 'useCommitter') {
+        f.committer = model.repo.profile.name
+        f.committerEmail = model.repo.profile.email
+      } else if (action === 'copyAuthor') {
+        f.committer = f.author
+        f.committerEmail = f.email
+      } else {
+        f.commitTime = f.authorTime
+        f.commitZone = f.authorZone
+      }
+    } else return
+    d.dirty = true
+    redraw(refresh, selector)
+  }
+  function scopeKey(event) {
+    const { target, key } = event
+    const picker = target.closest('.scope-picker')
+    const browse = picker.querySelector('[data-h="browseScope"]')
+    const open = browse.getAttribute('aria-expanded') === 'true'
+    if (key === 'Escape' && open) {
+      browse.click()
+      return true
     }
-    if (action === 'moreImpacts') d.reviewLimit = (d.reviewLimit || 150) + 150
-    else d.dirty = true
-    const top =
-      document.querySelector('.inspector .scroll-pane')?.scrollTop || 0
-    refresh()
-    document.querySelector('.inspector .scroll-pane').scrollTop = top
+    const search = target.id === 'scopeFind'
+    if (search && key === 'Enter') {
+      if (!event.repeat) {
+        if (!open) browse.click()
+        else picker.querySelector('[data-h="chooseScope"]')?.click()
+      }
+      return true
+    }
+    if (!search && target.dataset.h !== 'chooseScope') return false
+    if (key === 'PageDown' || key === 'PageUp') {
+      const pages = picker.querySelectorAll('[data-h="scopePage"]')
+      pages[key === 'PageUp' ? 0 : 1]?.click()
+      return true
+    }
+    if (key !== 'ArrowDown' && key !== 'ArrowUp') return false
+    if (!open) browse.click()
+    const choices = [...picker.querySelectorAll('[data-h="chooseScope"]')]
+    const i = choices.indexOf(target)
+    if (key === 'ArrowUp' && i === 0) refocus('#scopeFind')
+    else choices[search ? 0 : i + (key === 'ArrowDown' ? 1 : -1)]?.focus()
+    return true
+  }
+  function key(event) {
+    if (event.shiftKey || event.altKey || event.isComposing) return false
+    if (
+      !event.ctrlKey &&
+      !event.metaKey &&
+      event.target.closest?.('.scope-picker')
+    )
+      return scopeKey(event)
+    if (event.key !== 'Enter') return false
+    const form = event.target.closest?.('#editForm')
+    if (!form) return false
+    if (mac ? event.metaKey : event.ctrlKey) {
+      const submit = form.querySelector('#previewEdits')
+      if (!event.repeat && !submit.disabled) form.requestSubmit(submit)
+      return true
+    }
+    // Enter in a path search must never submit the draft.
+    return event.target.id === 'splitFind'
   }
   return {
     view,
     create,
     input,
+    key,
     change,
     request,
     command,
@@ -608,6 +1432,8 @@ const historyEditor = (() => {
     restore,
     readRow,
     splitFiles,
+    impactPage,
+    scopePage,
   }
 })()
 if (typeof module !== 'undefined') module.exports = historyEditor

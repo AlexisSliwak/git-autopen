@@ -430,10 +430,10 @@ fn framed_request(
         return Err("The persistent desktop worker is read-only.".into());
     }
     let (expected, args) = binding(action, args)?;
+    // Git can expand a Windows short path. verify_unchanged compares the
+    // canonical roots as well as the directory identities and worktree links.
     let matches = cache.as_ref().is_some_and(|session| {
-        expected == Some(session.identity.as_str())
-            && cwd == session.root
-            && session.git.verify_unchanged(cwd).is_ok()
+        expected == Some(session.identity.as_str()) && session.git.verify_unchanged(cwd).is_ok()
     });
     if !matches {
         *cache = None;

@@ -171,8 +171,10 @@ Trace desktop/main.cjs through nativeEngine and ReadWorker in desktop/workspace.
 One `autopen-engine serve` worker handles detail reads independently while
 another serializes other eligible reads and previews. Check length-prefixed
 requests and status responses, the 16 MiB limits and recovery after a malformed
-request. Reuse a Session only after checking the root, directory identities and
-linked-worktree pointers. Check that dispatch errors discard the batch reader,
+request. Reuse a Session only after checking the canonical root, directory
+identities and linked-worktree pointers. Count Git launches across equivalent
+paths, including Windows short names. Reject a subdirectory after the initial
+selection. Check that dispatch errors discard the batch reader,
 writes retire both workers even on failure, and closing the repository releases
 its files.
 

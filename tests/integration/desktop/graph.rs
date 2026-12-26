@@ -531,6 +531,15 @@ fn serve_reuses_the_bound_reader_recovers_from_errors_and_releases_the_folder() 
             assert_eq!(exchange(&mut child, &request(&args), 0), expected.stdout);
         }
     }
+    // A different spelling of the same root (including a Windows short
+    // path) must not restart Git. A subdirectory is not the selected root.
+    let folder = c.repository.join("folder");
+    let detail_at = |path: &Path| frame(&[path.to_str().unwrap(), "detail", id, &tip], &[]);
+    let ordinary = exchange(&mut child, &detail_at(&c.repository), 0);
+    assert_eq!(
+        exchange(&mut child, &detail_at(&folder.join("..")), 0),
+        ordinary
+    );
     let log = fs::read_to_string(&trace).unwrap();
     assert_eq!(log.matches("git version").count(), 1);
     assert_eq!(log.matches("--show-toplevel").count(), 1);
@@ -577,6 +586,9 @@ fn serve_reuses_the_bound_reader_recovers_from_errors_and_releases_the_folder() 
     let invalid = frame(&[cwd, "edit-preview", id], b"not an edit");
     assert!(String::from_utf8_lossy(&exchange(&mut child, &invalid, 2)).contains("Invalid edit"));
     assert!(!exchange(&mut child, &detail, 0).is_empty());
+    let error = exchange(&mut child, &detail_at(&folder), 2);
+    assert!(String::from_utf8_lossy(&error).contains("repository folder changed"));
+    assert_eq!(exchange(&mut child, &detail, 0), ordinary);
     assert!(exchange(&mut child, &frame(&[cwd, "close"], &[]), 0).is_empty());
     let moved = c.root.join("moved");
     fs::rename(&c.repository, &moved).unwrap();

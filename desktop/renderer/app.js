@@ -1027,7 +1027,7 @@ document.addEventListener('click', (event) => {
   if (repositories.open && event.target.closest('button')) repositories.close()
   if (model.page === 'history' && historyWorkspace.click(event)) return
   const el = event.target.closest('button')
-  if (!el || model.busy) return
+  if (!el || model.busy || el.getAttribute('aria-disabled') === 'true') return
   if (el.dataset.keytype) return selectKeyType(el.dataset.keytype)
   const { section, channel, binding } = el.dataset
   if (binding) {
@@ -1182,21 +1182,7 @@ api.onUpdate((update) => {
         document.querySelector('[data-switch="' + key + '"]').ariaChecked =
           String(value)
     }
-    const focused =
-      status.contains(document.activeElement) &&
-      document.activeElement.dataset.action
-    if (update.phase === 'downloading' && status.querySelector('progress')) {
-      status.querySelector('progress').value = update.percent
-      status.querySelector('h3').textContent =
-        'Downloading ' + update.available.name + ' · ' + update.percent + '%'
-    } else {
-      status.innerHTML = updateStatus()
-      if (focused)
-        (
-          status.querySelector('[data-action="' + focused + '"]') ||
-          status.querySelector('button')
-        )?.focus({ preventScroll: true })
-    }
+    refreshStatus(status, previous)
   }
 })
 document.addEventListener('focusout', (event) => {

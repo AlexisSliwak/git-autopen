@@ -85,7 +85,7 @@ function generalSettings() {
   </section>`
 }
 
-function updateStatus() {
+function updateStatus(update = model.update) {
   const {
     phase,
     checked,
@@ -95,7 +95,7 @@ function updateStatus() {
     channel,
     previous,
     later,
-  } = model.update
+  } = update
   const name = labelChannel(channel)
   const check = button('check', 'Check for updates', 'refresh-cw', 'mini')
   let message = 'Check GitHub for the newest ' + name + ' release.'
@@ -154,6 +154,54 @@ function updateStatus() {
     )
   return `<div class="setting-row release-state"><div role="status"><h3>${escape(message)}</h3>${detail}${error ? '<p class="issue" role="alert">' + escape(error) + '</p>' : ''}</div><div class="actions">${actions}</div></div>`
 }
+
+let beforeCheck
+function refreshStatus(status, previous) {
+  const update = model.update
+  const progress = status.querySelector('progress')
+  if (update.phase === 'downloading' && progress) {
+    progress.value = update.percent
+    status.querySelector('h3').textContent =
+      'Downloading ' + update.available.name + ' · ' + update.percent + '%'
+    return
+  }
+  // A periodic check should leave a readable result in place. Keep its DOM
+  // intact, including an expanded digest, text selection and keyboard focus.
+  const checking = status.querySelector('.rechecking')
+  if (
+    update.phase === 'checking' &&
+    previous?.channel === update.channel &&
+    status.querySelector('[data-action="check"]')
+  ) {
+    if (!checking) {
+      beforeCheck = previous
+      for (const button of status.querySelectorAll('.actions button'))
+        button.setAttribute('aria-disabled', 'true')
+      status.insertAdjacentHTML(
+        'beforeend',
+        `<div class="setting-row rechecking"><span role="status">Checking for updates…</span>${button('cancelUpdate', 'Cancel', null, 'mini')}</div>`,
+      )
+    }
+    return
+  }
+  const focus =
+    status.contains(document.activeElement) && document.activeElement
+  if (checking) {
+    previous = beforeCheck
+    checking.remove()
+    for (const button of status.querySelectorAll('.actions button'))
+      button.removeAttribute('aria-disabled')
+  }
+  const next = updateStatus()
+  if (!previous || updateStatus(previous) !== next) status.innerHTML = next
+  if (focus && !focus.isConnected) {
+    const action = focus.dataset.action
+    const target =
+      action && status.querySelector('[data-action="' + action + '"]')
+    // A disappearing action must not move Enter to a different command.
+    ;(target || status).focus({ preventScroll: true })
+  }
+}
 function showNotes(offered) {
   const { version, running, available, channel } = model.update
   const dialog = document.querySelector('#releaseNotes')
@@ -178,7 +226,7 @@ function updateSettings() {
     <div class="release-links">${button('runningNotes', 'What’s New', 'book-open', 'mini')}${button('releases', 'All releases', 'chevron-right', 'quiet mini')}</div></div>
     <div class="setting-row"><div><h3>Release channel</h3><p>Stable is recommended. Nightly offers early builds for testing.</p></div><div class="channel-picker" role="group" aria-label="Release channel">${channelButton('stable')}${channelButton('nightly')}</div></div>
     <div class="switch-pending" ${running === channel ? 'hidden' : ''}>${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}.</span></div>
-    <div id="updateStatus">${updateStatus()}</div>
+    <div id="updateStatus" tabindex="-1" aria-label="Release status" role="group">${updateStatus()}</div>
   </section>
   <section class="panel section">${panelHead('Update preferences', 'refresh-cw')}
     ${switchRow('autoCheck', 'Check automatically', 'Contact GitHub at startup and every six hours while open.')}

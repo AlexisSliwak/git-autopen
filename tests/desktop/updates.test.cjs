@@ -290,10 +290,38 @@ test('automatic checks only announce new releases without download consent and r
   assert.equal(updater.view().announce, false)
   assert.equal(updater.view().available.version, stable)
   await configure({ autoCheck: true, notify: true })
+  assert.equal(updater.view().announce, true)
+  assert.equal(requests.length, 2)
   await updater.check(true)
   assert.equal(updater.view().announce, true)
   assert.equal(requests.length, 3)
   assert.ok(requests.every((url) => url.endsWith('/releases/latest')))
+})
+
+test('notification changes and canceled rechecks preserve a postponed installer without announcing manual checks', async (t) => {
+  const dir = await downloads(t)
+  const { updater, configure, requests } = setup(t, {
+    downloads: dir,
+    receipt: path.join(dir, 'verified.json'),
+  })
+  await configure({ autoCheck: true, notify: false })
+  await updater.check()
+  await configure({ autoCheck: true, notify: true })
+  assert.equal(updater.view().announce, false)
+  await updater.download()
+  await updater.later()
+  const before = updater.view()
+  assert.equal(before.later, true)
+  const pending = updater.check(true)
+  updater.cancel()
+  await pending
+  assert.equal(updater.view().phase, 'ready')
+  assert.equal(updater.view().later, true)
+  const count = requests.length
+  await configure({ autoCheck: true, notify: false })
+  await configure({ autoCheck: true })
+  assert.equal(updater.view().announce, false)
+  assert.equal(requests.length, count)
 })
 
 test('only consented automatic checks download in the background and keep the alert available', async (t) => {

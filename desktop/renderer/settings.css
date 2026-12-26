@@ -153,6 +153,10 @@ p.settings-note > .icon {
   max-width: 55%;
   justify-content: flex-end;
 }
+.release-state button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: wait;
+}
 .settings-foot p {
   max-width: 540px;
 }

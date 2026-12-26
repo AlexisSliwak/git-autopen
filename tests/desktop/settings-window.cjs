@@ -395,6 +395,20 @@ function install(data, shell) {
         await js('document.querySelector("[data-action=install]").disabled'),
         false,
       )
+      if (stage === 'postponed') {
+        await js(`document.querySelector('#updateStatus details').open = true
+          document.querySelector('[data-action=check]').focus()
+          getSelection().selectAllChildren(document.querySelector('#updateStatus details code'))`)
+        const selection = await js('getSelection().toString()')
+        assert.equal(selection, digest.slice(7))
+        await periodicCheck()
+        await text('Saved for later.')
+        assert.equal(await js('document.activeElement.dataset.action'), 'check')
+        assert.equal(await js('getSelection().toString()'), selection)
+        assert.ok(
+          await js('document.querySelector("#updateStatus details").open'),
+        )
+      }
       return
     }
     if (stage === 'cleared') {

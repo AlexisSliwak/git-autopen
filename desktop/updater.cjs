@@ -91,6 +91,9 @@ class Updater {
         notify: this.notify,
       },
       ...this.status,
+      // Keep the origin of the offer while notifications are muted. A
+      // preference change can reveal it without making another request.
+      announce: !!(this.status.announce && this.autoCheck && this.notify),
     }
     if (this.asset) {
       const { version, name, size, sha256, notes } = this.asset
@@ -132,8 +135,6 @@ class Updater {
       (!autoCheck || (!autoDownload && this.task.action === 'download'))
     ) {
       this.cancel()
-    } else if ((!autoCheck || !notify) && this.status.announce) {
-      this.publish({ ...this.status, announce: false })
     } else if (changed) this.changed(this.view())
     if (autoCheck && (switched || enabled)) return this.check(true)
   }
@@ -143,6 +144,10 @@ class Updater {
     this.task = null
     task.controller.abort()
     this.record(task.action, 'canceled')
+    if (task.action === 'check' && task.channel === this.channel) {
+      this.publish(task.previous)
+      return
+    }
     this.publish({
       phase: this.file
         ? 'ready'
@@ -172,11 +177,13 @@ class Updater {
       controller: new AbortController(),
       action: 'check',
       automatic,
+      previous: this.status,
+      channel: this.channel,
     }
     this.task = task
     this.publish({
       phase: 'checking',
-      announce: automatic && this.notify && this.status.announce === true,
+      announce: automatic && this.status.announce === true,
     })
     try {
       const signal = AbortSignal.any([
@@ -199,7 +206,7 @@ class Updater {
         this.publish({
           phase: 'blocked',
           error: incompatible,
-          announce: automatic && this.notify,
+          announce: automatic,
         })
         return
       }
@@ -235,7 +242,7 @@ class Updater {
       this.publish({
         phase: verified ? 'ready' : offered ? 'available' : 'current',
         checked: new Date().toISOString(),
-        announce: automatic && this.notify && offered && !later,
+        announce: automatic && offered && !later,
         later,
       })
       if (
@@ -282,8 +289,7 @@ class Updater {
       automatic,
     }
     this.task = task
-    const announce = () => automatic && this.notify && this.autoCheck
-    this.publish({ phase: 'downloading', percent: 0, announce: announce() })
+    this.publish({ phase: 'downloading', percent: 0, announce: automatic })
     try {
       const signal = AbortSignal.any([
         task.controller.signal,
@@ -299,7 +305,7 @@ class Updater {
             this.publish({
               phase: 'downloading',
               percent,
-              announce: announce(),
+              announce: automatic,
             })
         },
       )
@@ -308,7 +314,7 @@ class Updater {
       const error = await this.remember(false)
       if (this.task !== task) return
       this.record('download', 'complete')
-      this.publish({ phase: 'ready', announce: announce(), error })
+      this.publish({ phase: 'ready', announce: automatic, error })
     } catch (error) {
       if (this.task !== task) return
       this.record('download', 'failed')
@@ -330,7 +336,7 @@ class Updater {
               ].includes(error.code)
             ? writeFailure
             : offline
-      this.publish({ phase: 'available', error: message, announce: announce() })
+      this.publish({ phase: 'available', error: message, announce: automatic })
     } finally {
       if (this.task === task) this.task = null
     }

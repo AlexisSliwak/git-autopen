@@ -1,6 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
@@ -21,6 +21,28 @@ const main = {
   date: new Date('2026-12-11T19:22:15-08:00'),
   versions: Array(4).fill('0.3.0'),
 }
+
+test('a failed package still exits with an error after builder cleanup', () => {
+  const script = `
+    async function build() {
+      process.once('beforeExit', () => process.exit(0))
+      throw new Error('installer helper failed')
+    }
+    require.cache[require.resolve('electron-builder')] = {
+      loaded: true,
+      exports: { build },
+    }
+    require('./scripts/package.cjs')
+  `
+  const result = spawnSync(process.execPath, ['-e', script], {
+    cwd: path.resolve(__dirname, '../..'),
+    encoding: 'utf8',
+    timeout: 10000,
+  })
+  assert.ifError(result.error)
+  assert.match(result.stderr, /installer helper failed/)
+  assert.equal(result.status, 1)
+})
 
 test('stable publishing requires the exact tag and every version in sync', () => {
   const stable = { ...main, event: 'push', ref: 'refs/tags/v0.3.0' }

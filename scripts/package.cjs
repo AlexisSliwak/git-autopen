@@ -126,4 +126,9 @@ build({
 }).catch((error) => {
   console.error(error)
   process.exitCode = 1
+  // Builder cleanup can call process.exit(0) after a rejected build.
+  // Let cleanup finish and preserve the failure at exit.
+  process.once('exit', () => {
+    process.exitCode = 1
+  })
 })

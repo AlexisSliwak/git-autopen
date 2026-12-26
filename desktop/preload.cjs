@@ -6,6 +6,7 @@ for (const name of [
   'pick',
   'recent',
   'closeRepository',
+  'checkRepository',
   'reloadProfile',
   'clearRecent',
   'forgetRecent',

@@ -98,6 +98,10 @@ fn dispatch(
     let git = &session.git;
     let batch = &mut session.batch;
     let fields = match (text(action)?, args) {
+        ("check-repository", []) => {
+            let (branch, tip) = git.prepare_history_rewrite()?;
+            vec![branch, tip]
+        }
         ("inspect", []) => {
             let branch = git.capture(&["symbolic-ref", "--quiet", "HEAD"])?;
             let branch = if branch.status.code() == Some(1) {
@@ -407,6 +411,7 @@ fn framed_request(
     if !matches!(
         action_name,
         "inspect"
+            | "check-repository"
             | "detail"
             | "graph"
             | "diff"

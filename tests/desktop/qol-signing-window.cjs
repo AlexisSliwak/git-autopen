@@ -114,6 +114,10 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     )
   const open = async (kind) => {
     await click('[data-signing="' + kind + '"]')
+    if (kind === 'review')
+      return expect(
+        'document.activeElement.matches("#signingDialog input[type=checkbox]") && !document.activeElement.form',
+      )
     const field = kind === 'compare' ? 'trustedFingerprint' : 'signingQuery'
     await expect(
       `document.activeElement.id==='${field}' && !document.activeElement.form`,
@@ -151,11 +155,68 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await expect(
       'document.querySelector("#identityMatches").innerText.includes("3 loaded commits match")',
     )
+    await expect(
+      'document.querySelector(".match-counts").textContent==="Author 3 · Committer 3 · Either 3"',
+    )
     await fill('#identityName', ' Nadia Iqbal')
     await expect(
       'document.querySelector("#identityMatches").innerText.includes("whitespace")',
     )
     assert.equal(await value('#identityName'), ' Nadia Iqbal')
+    await fill('#identityEmail', 'nadia@example.test\u00a0')
+    await click('[data-signing=trim]')
+    assert.equal(await value('#identityName'), 'Nadia Iqbal')
+    assert.equal(await value('#identityEmail'), 'nadia@example.test')
+    assert.equal(await value('#fingerprint'), ssh)
+    await expect(
+      'document.activeElement.id==="identityName" && !document.querySelector("[data-signing=trim]") && !!document.querySelector(".match-counts")',
+    )
+    const longName = '<img src=x>'.padEnd(4096, 'A')
+    await fill('#identityName', longName)
+    await open('review')
+    await expect(
+      '!document.querySelector("#signingDialog img") && document.querySelector("#draft-name").textContent.includes("<img src=x>") && document.querySelector("#original-name").textContent.includes("Mira Chen") && document.querySelector("#restoreFields").disabled',
+    )
+    await expect(`(() => {
+      const table = document.querySelector('.signing-review')
+      const check = table.querySelector('input[value=email]')
+      check.focus()
+      const box = check.getBoundingClientRect()
+      return table.scrollWidth <= table.clientWidth + 1 &&
+        box.top >= table.querySelector('thead th').getBoundingClientRect().bottom &&
+        box.bottom <= table.getBoundingClientRect().bottom
+    })()`)
+    await js(
+      'document.querySelector(".signing-review input[value=name]").focus()',
+    )
+    assert.ok(
+      await js(
+        'document.activeElement.getBoundingClientRect().top >= document.querySelector(".signing-review thead th").getBoundingClientRect().bottom',
+      ),
+      'Restoring focus to the first checkbox must keep it below the sticky table header',
+    )
+    await click('#signingDialog input[value=name]')
+    await expect('!document.querySelector("#restoreFields").disabled')
+    await key('Escape')
+    await closed()
+    assert.equal(await value('#identityName'), longName)
+    await fill('#identityName', 'Nadia Iqbal')
+    await open('review')
+    await expect(
+      '!document.querySelector("#signingDialog input:checked") && document.querySelector("#restoreFields").disabled',
+    )
+    await click('#signingDialog input[value=name]')
+    await shot('signing-review-small')
+    await expect(
+      'Array.from(document.querySelectorAll("#signingDialog, .signing-review")).every(el=>el.scrollWidth<=el.clientWidth+1)',
+    )
+    await click('#restoreFields')
+    await closed()
+    assert.equal(await value('#identityName'), 'Mira Chen')
+    assert.equal(await value('#identityEmail'), 'nadia@example.test')
+    assert.equal(await value('#matchField'), 'either')
+    assert.equal(await value('#fingerprint'), ssh)
+    await expect('document.activeElement.id==="identityName"')
     await fill('#identityName', 'nadia Iqbal')
     await expect(
       'document.querySelector("#identityMatches").innerText.includes("0 loaded commits match")',
@@ -172,6 +233,7 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await closed()
     assert.equal(await value('#identityEmail'), 'mira@example.test')
     assert.equal(await value('#fingerprint'), ssh)
+    await expect('!document.querySelector("[data-signing=review]")')
     await js('document.querySelector("[data-signing=compare]").focus()')
     await open('compare')
     const different = ssh
@@ -235,6 +297,49 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     assert.equal(await value('#identityName'), 'Mira Chen')
     assert.equal(await value('#identityEmail'), 'mira@example.test')
     await expect('!document.querySelector(".key-proof")')
+
+    // Save the fixture's first SSH pair. Rediscovery of its fingerprint is
+    // distinct from keeping the exact saved file binding.
+    await click('#profileForm [type=submit]')
+    await expect('!!document.querySelector("main [data-action=preview]")')
+    await click('[data-page=profile]')
+    await expect('!!document.querySelector("[data-action=useDiscovered]")')
+    const saved = () => js('window.autopen.state().then(s=>s.repo.profile)')
+    const before = await saved()
+    assert.equal(before.fingerprint, ssh)
+    await click('[data-action=useDiscovered]')
+    await click('[data-action=testSign]')
+    await expect('!!document.querySelector(".key-proof")')
+    await open('review')
+    await expect(
+      'document.querySelectorAll(".signing-review input").length===1 && document.querySelector("#original-key code").textContent===document.querySelector("#draft-key code").textContent',
+    )
+    await click('.signing-review input[value=key]')
+    await click('#restoreFields')
+    await closed()
+    await expect(
+      'document.activeElement.id==="localKey" && !!document.querySelector("[data-action=useDiscovered]") && !document.querySelector(".key-proof, [data-signing=review]")',
+    )
+    await click('[data-keytype=gpg]')
+    await fill('#identityName', 'A different name')
+    await changed('#matchField', 'committer')
+    await open('review')
+    await expect(
+      'document.querySelector("#original-key code").textContent.startsWith("SHA256:") && document.querySelector("#draft-key code").textContent===document.querySelector("#fingerprint").value',
+    )
+    for (const field of ['name', 'match', 'key'])
+      await click('.signing-review input[value=' + field + ']')
+    await shot('signing-profile-review-small')
+    await click('#restoreFields')
+    await closed()
+    assert.equal(await value('#identityName'), before.name)
+    assert.equal(await value('#matchField'), before.match)
+    assert.equal(await value('#fingerprint'), ssh)
+    assert.deepEqual(await saved(), before)
+    await expect(
+      '!!document.querySelector("[data-action=useDiscovered]") && !document.querySelector("[data-signing=review]")',
+    )
+    await fits()
   } finally {
     win.setSize(...size)
     await expect('innerWidth > 1250')

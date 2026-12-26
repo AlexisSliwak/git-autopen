@@ -27,6 +27,66 @@ test('file filtering matches literal paths and both sides of a rename in patch o
   assert.deepEqual(diff.matchingFiles([], ''), [])
 })
 
+test('unviewed files retain original indices even for indistinguishable display paths', () => {
+  const files = [
+    { path: 'src/�', from: '' },
+    { path: 'src/�', from: '' },
+    { path: 'moved', from: 'src/move' },
+    { path: 'test', from: '' },
+  ]
+  const viewed = new Set([0, 3])
+  assert.deepEqual(diff.matchingFiles(files, '', viewed), [1, 2])
+  assert.deepEqual(diff.matchingFiles(files, 'SRC', viewed), [1, 2])
+  assert.deepEqual(diff.matchingFiles(files, 'test', viewed), [])
+  assert.deepEqual(diff.matchingFiles(files, 'SRC'), [0, 1, 2])
+})
+
+test('viewed marks survive context changes only for the same files and comparison', async (t) => {
+  const base = 'a'.repeat(40)
+  const target = 'b'.repeat(40)
+  const files = [
+    { path: '�', from: '', added: 4, deleted: 0 },
+    { path: '�', from: '', added: 1, deleted: 0 },
+    { path: 'moved', from: 'old', added: 0, deleted: 0 },
+  ]
+  let returned = files
+  t.after(() => {
+    delete global.api
+    delete global.model
+  })
+  global.model = { diffSplit: false }
+  global.api = {
+    diff: async () => ({
+      files: returned.map((file) => ({ ...file })),
+      patch: 'diff --git a/a b/a\n'.repeat(returned.length),
+      clipped: false,
+    }),
+  }
+  const state = { byId: new Map() }
+  const row = { id: target, parents: [base] }
+  const load = (options) => diff.load(state, row, null, options)
+  state.comparison = await load({})
+  state.comparison.index = 1
+  state.comparison.viewed.add(2)
+  state.comparison.hideViewed = true
+  const more = await load({ context: 10 })
+  assert.deepEqual([...more.viewed], [2])
+  assert.equal(more.index, 1)
+  assert.equal(more.hideViewed, true)
+  assert.deepEqual(more.visibleFiles, [0, 1])
+  const reset = async (options) => {
+    const next = await load(options)
+    assert.equal(next.viewed.size, 0)
+    assert.equal(next.hideViewed, false)
+    assert.deepEqual(next.visibleFiles, [0, 1, 2])
+  }
+  await reset({ ignore: true })
+  await reset({ base: target, target: base })
+  await reset({ base: 'c'.repeat(40) })
+  returned = files.slice().reverse()
+  await reset({ context: 10 })
+})
+
 test('changed file pages stay bounded and keep original patch indices after filtering', () => {
   const indices = Array.from({ length: 803 }, (_, i) => 2 * i + 1)
   let page = diff.filePage(indices, indices[0])
@@ -168,6 +228,19 @@ test('backup labels follow the endpoint pair, without leaking into a merge-base 
     [common, backup],
     [head, backup],
   ])
+  const backups = async (options) => {
+    await compare(options)
+    return state.comparison.bothBackups
+  }
+  const pair = { backup, base: backup, target: head, comparing: true }
+  assert.equal(await backups({ ...pair, bothBackups: true }), true)
+  assert.equal(await backups({ context: 10 }), true)
+  assert.equal(await backups({ ignore: true }), true)
+  assert.equal(await backups({ base: head, target: backup }), true)
+  assert.equal(await backups({ base: common }), false)
+  assert.equal(state.comparison.backup, null)
+  assert.equal(await backups({ ...pair, bothBackups: true }), true)
+  assert.equal(await backups(pair), false)
 })
 
 test('upgrading a parent patch to a comparison loads ancestry exactly once', async (t) => {
@@ -232,4 +305,90 @@ test('a type change keeps both patches on its one numstat row', () => {
       { kind: 'add', text: 'replaced', left: '', right: 1 },
     ],
   )
+})
+
+test('seeking through long patches counts display rows and keeps Git line numbers', () => {
+  const section =
+    'diff --git a/readme b/readme\nindex aaa..bbb\n--- a/readme\n+++ b/readme\n' +
+    '@@ -1,300000 +1,300000 @@\n+Marker [0]\n' +
+    ' Same\n'.repeat(300000) +
+    '-MARKER [0]\n+After\n@@ -500000 +500001 @@\n again\n'
+  const pages = []
+  const find = (start, earlier = false) =>
+    diff.findBeyond(section, 'marker [0]', start, earlier, pages)
+  assert.equal(find(800), 300002)
+  assert.equal(find(300002), 300002)
+  assert.equal(find(300003), -1)
+  assert.equal(find(300002, true), 1)
+  assert.equal(find(1, true), -1)
+  assert.equal(diff.findBeyond(section, 'readme', 0), -1)
+  assert.deepEqual(diff.lines(section, 2, 300002, pages), [
+    { kind: 'del', text: 'MARKER [0]', left: 300001, right: '' },
+    { kind: 'add', text: 'After', left: '', right: 300002 },
+  ])
+  assert.deepEqual(diff.lines(section, 2, 300005, pages), [
+    { kind: 'context', text: 'again', left: 500000, right: 500001 },
+  ])
+})
+
+test('batch navigation on type changes skips Git headers and resets both sides at a hunk', () => {
+  const first =
+    'diff --git a/a b/a\n--- a/a\n+++ /dev/null\n@@ -1,799 +0,0 @@\n' +
+    '-old\n'.repeat(799)
+  const second =
+    'diff --git a/a b/a\nnew file mode 100755\n--- /dev/null\n+++ b/a\n@@ -0,0 +1,1600 @@\n' +
+    '+new\n'.repeat(1600)
+  const section = first + second
+  const pages = []
+  const read = (at) => diff.lines(section, 3, at, pages)
+  assert.deepEqual(read(1600)[0], {
+    kind: 'add',
+    text: 'new',
+    left: '',
+    right: 799,
+  })
+  assert.deepEqual(read(800), [
+    { kind: 'info', text: 'new file mode 100755' },
+    { kind: 'hunk', text: '@@ -0,0 +1,1600 @@' },
+    { kind: 'add', text: 'new', left: '', right: 1 },
+  ])
+  assert.deepEqual(read(799)[0], {
+    kind: 'del',
+    text: 'old',
+    left: 799,
+    right: '',
+  })
+  assert.deepEqual(read(2401), [
+    { kind: 'add', text: 'new', left: '', right: 1600 },
+  ])
+  assert.deepEqual(read(2402), [])
+  assert.deepEqual(diff.lines(section, 0), [])
+})
+
+test('seeking ignores hidden line tails and preserves literal search semantics', () => {
+  const patch = '@@ -0,0 +1,2 @@\n+' + 'x'.repeat(7999) + '😀secret\n+Foo.*\n'
+  assert.equal(diff.findBeyond(patch, 'secret', 0), -1)
+  assert.equal(diff.findBeyond(patch, '😀', 0), -1)
+  assert.equal(diff.findBeyond(patch, ' FoO.* ', 0), 2)
+  assert.equal(diff.findBeyond(patch, ' ', 0), -1)
+  assert.equal(diff.findBeyond(patch, 'foo.b', 0), -1)
+})
+
+test('split pages never pair a partial deletion block with the first additions', () => {
+  const patch =
+    '@@ -1,803 +1,4 @@\n' +
+    '-old\n'.repeat(801) +
+    '+first\n+second\n shared\n-before\n+after\n'
+  const [previous, ...rows] = diff.lines(patch, 8, 799)
+  const sides = diff
+    .pairs(rows, previous)
+    .map(([left, right]) => [left?.left, right?.right])
+  assert.deepEqual(sides, [
+    [800, undefined],
+    [801, undefined],
+    [undefined, 1],
+    [undefined, 2],
+    [802, 3],
+    [803, 4],
+  ])
 })

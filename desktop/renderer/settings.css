@@ -121,6 +121,18 @@ body.compact .settings-heading .page-title {
   color: var(--accent);
   border-color: var(--accent);
 }
+.settings-nav .settings-customized {
+  margin-left: auto;
+  font-size: 12px;
+}
+.settings-customized span {
+  padding: 2px 6px;
+  margin-left: 4px;
+  color: var(--accent);
+  background: var(--accent-wash);
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+}
 .preference-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
@@ -354,6 +366,41 @@ p.settings-note > .icon {
 .setting-row .issue {
   color: var(--amber);
 }
+.shortcut-panel .panel-head {
+  flex-wrap: wrap;
+  padding-block: 13px;
+}
+#shortcutFilter {
+  margin-left: auto;
+  width: auto;
+  max-width: 100%;
+  font-size: 12px;
+  padding: 6px 8px;
+}
+.shortcut-panel .panel-head .button {
+  margin-left: 0;
+}
+.builtin-shortcuts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 0 22px 15px;
+  font-size: 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--faint);
+}
+.builtin-shortcuts kbd {
+  margin-right: 3px;
+}
+.builtin-shortcuts [data-builtin]:focus {
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+.shortcut-row {
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
 .binding-controls {
   display: flex;
   gap: 8px;
@@ -365,9 +412,10 @@ p.settings-note > .icon {
   font-size: 12px;
   color: var(--accent);
 }
-.shortcut-conflict:empty,
-.shortcut-row:not(:has(.shortcut-edit[aria-pressed='true']))
-  .shortcut-conflict {
+.shortcut-conflict {
+  flex-basis: 100%;
+}
+.shortcut-conflict:empty {
   display: none;
 }
 .shortcut-edit {
@@ -404,6 +452,10 @@ p.settings-note > .icon {
 .diagnostic-filters {
   padding: 0 22px 14px;
 }
+.diagnostic-filters .link {
+  margin-left: auto;
+  overflow-wrap: anywhere;
+}
 .diagnostic-filters select {
   width: auto;
   max-width: 100%;
@@ -427,6 +479,9 @@ p.settings-note > .icon {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.diagnostic-log .failed {
+  color: var(--red);
 }
 .transfer-row {
   display: flex;

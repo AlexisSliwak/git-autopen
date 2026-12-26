@@ -40,6 +40,15 @@ function showCommitMenu(viewport, state, point, range, choose) {
       !!model.repo.profile && ['verify', 'Verify signature', 'shield-check'],
     null,
     ['files', 'Show changes', 'diff', 'D'],
+    data.head &&
+      data.head !== focus && [
+        'compareHead',
+        'Compare with HEAD',
+        'diff',
+        'Shift+D',
+      ],
+    data.head &&
+      data.head !== focus && ['head', 'Go to HEAD', 'git-branch', 'H'],
     !!state.selectionView && ['showContext', 'Reveal in graph', 'git-branch'],
     !state.selectionView &&
       selected.size > 0 && [

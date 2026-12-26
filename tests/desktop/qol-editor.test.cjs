@@ -377,6 +377,257 @@ test('a signing draft can inspect its original message without requesting a rewo
   assert.deepEqual(editor.request(s).edits, [{ id: s.data.head, sign: 'sign' }])
 })
 
+test('invalid group and individual edits identify the exact scope and field without changing the draft', () => {
+  const s = selection(250)
+  const d = s.editor
+  const id = d.rows[243].id
+  d.dirty = true
+  d.common.mode = 'prefix'
+  d.common.message = 'Shared '
+  for (const [patch, field] of [
+    [{ mode: 'prefix', message: '' }, 'message'],
+    [{ mode: 'append', message: '  ' }, 'message'],
+    [{ mode: 'replace', find: '' }, 'find'],
+    [{ trailer: 'Missing separator' }, 'trailer'],
+    [{ changeAuthor: true, author: ' ' }, 'author'],
+    [{ changeAuthor: true, author: 'Anne', email: 'a' }, 'email'],
+    [{ changeCommitter: true, committer: ' C' }, 'committer'],
+    [
+      { changeCommitter: true, committer: 'C', committerEmail: '' },
+      'committerEmail',
+    ],
+    [{ dateMode: 'shift', shift: '0' }, 'shift'],
+    [{ dateMode: 'author', authorTime: '' }, 'authorTime'],
+    [{ dateMode: 'committer', commitZone: '+1401' }, 'commitZone'],
+  ]) {
+    d.overrides.set(id, { ...d.common, ...patch })
+    const saved = structuredClone(editor.snapshot(s))
+    assert.throws(() => editor.request(s), { scope: id, field })
+    assert.deepEqual(editor.snapshot(s), saved)
+  }
+  d.common.mode = 'replace'
+  d.common.message = ''
+  assert.throws(() => editor.request(s), { scope: 'all', field: 'find' })
+  d.common.find = 'remove me'
+  d.overrides.clear()
+  assert.deepEqual(editor.request(s).edits[243], {
+    id,
+    mode: 'replace',
+    find: 'remove me',
+    message: '',
+  })
+})
+
+test('skipping group edits survives recovery and reset restores the latest group values', async (t) => {
+  const s = selection(3)
+  const d = s.editor
+  const row = d.rows[1]
+  d.common.mode = 'prefix'
+  d.common.message = 'Shared '
+  d.common.sign = 'renew'
+  d.details.set(row.id, row)
+  global.document = { querySelector: () => null }
+  t.after(() => delete global.document)
+  const act = (action) => editor.command(s, action, {}, () => {})
+  await editor.change(
+    s,
+    { dataset: { field: 'scope' }, value: row.id },
+    () => {},
+  )
+  await act('skipGroup')
+  assert.equal(d.scope, row.id)
+  assert.deepEqual(
+    editor.request(s).edits.map(({ id }) => id),
+    [d.rows[0].id, d.rows[2].id],
+  )
+  const saved = require('../../desktop/drafts.cjs').decodeDraft({
+    history: editor.snapshot(s),
+  }).history
+  assert.equal(saved.scope, row.id)
+  s.editor = editor.restore(saved, s.data.rows)
+  assert.deepEqual(
+    editor.request(s).edits.map(({ id }) => id),
+    [d.rows[0].id, d.rows[2].id],
+  )
+  s.editor.common.message = 'Updated '
+  await act('removeOverride')
+  assert.equal(editor.request(s).edits.length, 3)
+  assert.deepEqual(editor.request(s).edits[1], {
+    id: row.id,
+    mode: 'prefix',
+    message: 'Updated ',
+    sign: 'renew',
+  })
+  await act('skipGroup')
+  assert.equal(s.editor.overrides.size, 0)
+})
+
+test('validation loads an uncached invalid override and focuses its field before retrying', async (t) => {
+  const s = selection(500)
+  const d = s.editor
+  const row = d.rows[450]
+  d.common.mode = 'prefix'
+  d.common.message = 'Batch '
+  const bad = { ...d.common, mode: 'replace', find: '' }
+  d.overrides.set(row.id, bad)
+  const reads = []
+  const notice = {
+    textContent: '',
+    closest: (selector) => (selector === 'form' ? form : null),
+  }
+  const marked = {}
+  const form = {
+    querySelector(selector) {
+      if (selector === '#editProblem:not(:empty)' && notice.textContent)
+        return notice
+      if (selector === '[aria-invalid="true"]' && marked['aria-invalid'])
+        return field
+      return null
+    },
+  }
+  let focus
+  const field = {
+    form,
+    dataset: { field: 'find' },
+    value: '',
+    focus() {
+      focus = 'find'
+    },
+    scrollIntoView() {},
+    setAttribute(name, value) {
+      marked[name] = value
+    },
+    removeAttribute(name) {
+      delete marked[name]
+    },
+  }
+  global.api = {
+    detail: async (id) => {
+      reads.push(id)
+      return row
+    },
+  }
+  global.run = (_, work) => work()
+  global.document = {
+    querySelector: (selector) => {
+      if (selector === '#editProblem') return notice
+      if (selector === '#edit-find') return field
+      return null
+    },
+  }
+  t.after(() => {
+    delete global.api
+    delete global.run
+    delete global.document
+  })
+  assert.equal(
+    editor.prepare(s, () => {}),
+    undefined,
+  )
+  await new Promise(setImmediate)
+  assert.deepEqual(reads, [row.id])
+  assert.equal(d.scope, row.id)
+  assert.equal(focus, 'find')
+  assert.equal(marked['aria-invalid'], 'true')
+  assert.equal(marked['aria-errormessage'], 'editProblem')
+  assert.match(notice.textContent, /text to find/)
+  assert.equal(d.overrides.get(row.id), bad)
+  field.value = 'before'
+  assert.equal(editor.input(s, field), true)
+  assert.equal(notice.textContent, '')
+  assert.deepEqual(marked, {})
+  assert.equal(editor.prepare(s, () => {}).edits[450].find, 'before')
+  assert.deepEqual(reads, [row.id])
+})
+
+test('context search keeps custom bindings and graph search outside the active editor', (t) => {
+  t.after(() => {
+    delete global.mac
+    delete global.shortcutOwner
+  })
+  for (const mac of [true, false]) {
+    global.mac = mac
+    let bound = false
+    global.shortcutOwner = (key) => key === 'F' && bound
+    const actions = []
+    const search = {
+      focus: () => actions.push('focus'),
+      select: () => actions.push('select'),
+    }
+    const target = { closest: () => ({ querySelector: () => search }) }
+    const key = { target, key: 'f', ctrlKey: !mac, metaKey: mac }
+    assert.equal(editor.key(key), true)
+    assert.equal(editor.key({ ...key, target: { closest: () => null } }), false)
+    assert.equal(editor.key({ ...key, shiftKey: true }), false)
+    assert.equal(editor.key({ ...key, isComposing: true }), false)
+    bound = true
+    assert.equal(editor.key(key), false)
+    assert.deepEqual(actions, ['focus', 'select'])
+  }
+})
+
+test('preview corrections can reach only a selected commit and preserve the review on failed reads', async (t) => {
+  const s = selection(200)
+  const d = s.editor
+  d.dirty = true
+  d.common.mode = 'prefix'
+  d.common.message = 'Shared '
+  const row = d.rows[196]
+  const other = d.rows[3]
+  const descendant = d.rows[5]
+  d.overrides.set(other.id, { ...d.common, message: 'Private ' })
+  const review = Object.freeze({
+    operation: 'edit',
+    impacts: [
+      { id: other.id, role: 'edit' },
+      { id: row.id, role: 'selected' },
+      { id: descendant.id, role: 'descendant' },
+    ],
+  })
+  s.review = review
+  const reads = []
+  let fail = true
+  global.document = { querySelector: () => null }
+  global.run = (_, work) => work().catch(() => {})
+  global.api = {
+    detail: async (id) => {
+      reads.push(id)
+      if (fail) throw new Error('Could not read details')
+      return row
+    },
+  }
+  t.after(() => {
+    delete global.document
+    delete global.run
+    delete global.api
+  })
+  const adjust = (id) =>
+    editor.command(s, 'editImpact', { dataset: { id } }, () => {})
+  const before = structuredClone(editor.request(s))
+  await adjust(descendant.id)
+  await adjust(d.rows[4].id)
+  await adjust('deadbeef')
+  assert.deepEqual(reads, [])
+  await adjust(row.id)
+  assert.equal(s.review, review)
+  assert.equal(d.scope, 'all')
+  fail = false
+  await adjust(row.id)
+  assert.deepEqual(reads, [row.id, row.id])
+  assert.equal(s.review, null)
+  assert.equal(d.scope, row.id)
+  assert.equal(d.inspected.message, 'Shared ')
+  assert.deepEqual(editor.request(s), before)
+  editor.input(s, { dataset: { field: 'message' }, value: 'Changed ' })
+  assert.equal(editor.request(s).edits[196].message, 'Changed ')
+  s.review = review
+  assert.deepEqual(
+    editor.impactPage(s, { kind: 'overrides' }).items.map((item) => item.id),
+    [other.id, row.id],
+  )
+  assert.equal(editor.snapshot(s).scope, row.id)
+})
+
 test('draft selection limits are enforced before an unexportable editor can open', () => {
   const rows = new Array(10000).fill(selection().data.rows[0])
   assert.equal(editor.create(rows, false, 100000).rows.length, 10000)

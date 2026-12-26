@@ -401,6 +401,19 @@ async function exercise(win) {
     assert.match(warning, /refs\/heads\/main/)
     assert.match(warning, /refs\/git-autopen\/backups\//)
     assert.equal(warning.match(/[0-9a-f]{40}/g).length, 2)
+    const { pending } = await js('window.autopen.state()')
+    await click('[data-action=copyRecovery]')
+    await waitFor(() => pasted?.includes(pending.backup))
+    assert.equal(
+      pasted,
+      [
+        pending.branch,
+        'Original tip  ' + pending.tip,
+        'Planned tip  ' + pending.newTip,
+        pending.backup,
+      ].join('\n'),
+    )
+    assert.deepEqual((await js('window.autopen.state()')).pending, pending)
     await click('[data-action="acknowledge"]')
     await waitFor(() => js('!document.querySelector(".recovery-notice")'))
     assert.match(dialogs[1].message, /Both refs match/)
@@ -509,7 +522,20 @@ async function exercise(win) {
   await text('Create recovery branch')
   await click('[data-action="recover"]')
   assert.ok(await js('document.querySelector("#modal").open'))
+  await fill('#branchName', 'invalid name')
+  await click('#recoveryForm [type="submit"]')
+  await waitFor(() =>
+    js('!!document.querySelector("#recoveryForm .modal-error").textContent'),
+  )
+  assert.equal(await js('document.activeElement.id'), 'branchName')
+  assert.equal(await js('document.activeElement.value'), 'invalid name')
   await fill('#branchName', 'recovered-history')
+  assert.equal(
+    await js(
+      'document.querySelector("#recoveryForm .modal-error").textContent',
+    ),
+    '',
+  )
   await click('#recoveryForm [type="submit"]')
   await waitFor(() => js("!document.querySelector('dialog[open]')"))
   await click('[data-action="goTo"]')

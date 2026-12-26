@@ -59,6 +59,10 @@
   color: var(--muted);
   font-size: 12px;
   font-weight: 550;
+  white-space: nowrap;
+}
+.finder-kinds button:focus-visible {
+  outline-offset: 0;
 }
 .finder-kinds button:hover {
   background: var(--hover);
@@ -69,6 +73,8 @@
   background: var(--accent-wash);
 }
 .finder-kinds button span {
+  display: inline-block;
+  min-width: 1ch;
   margin-left: 6px;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -149,6 +155,14 @@
   color: var(--text);
   font-weight: 600;
 }
+#finder .finder-path [data-file-step] {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--edge);
+}
+#finder .finder-path [data-file-step] + [data-file-step] {
+  margin-left: -4px;
+}
 #copyObject {
   display: inline-flex;
   align-items: center;
@@ -222,6 +236,10 @@
   margin-right: 4px;
   font-size: 11px;
 }
+#copyLocation .icon {
+  width: 15px;
+  height: 15px;
+}
 #blobLine {
   padding: 6px 8px;
   width: 76px;
@@ -253,6 +271,9 @@
 #finder .line-authors {
   flex: none;
   z-index: 1;
+}
+#finder .blob-view pre:first-child {
+  cursor: pointer;
 }
 #finder #copyOrigin {
   min-height: 26px;
@@ -290,5 +311,11 @@
   }
   #finder .finder-footer {
     gap: 6px;
+  }
+  .finder-kinds button {
+    padding-inline: 6px;
+  }
+  .blob-tools {
+    gap: 5px;
   }
 }

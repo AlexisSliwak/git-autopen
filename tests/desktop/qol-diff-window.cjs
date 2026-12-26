@@ -39,6 +39,54 @@ module.exports = async function checkDiff({
   }
   const selected = '.patch-files button[aria-pressed=true]'
   const source = await js(`document.querySelector('${selected}').dataset.index`)
+  const viewedCount = () =>
+    js('document.querySelector("#diffViewedCount").innerText')
+  assert.ok(await key('.patch', 'j'))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.ok(await js('document.activeElement.matches(".patch")'))
+  assert.ok(await key('.patch', 'k'))
+  assert.equal(await name(), 'timeline.ts')
+  assert.equal(await key('#diffFilter', 'v'), false)
+  assert.equal(await viewedCount(), '(0)')
+  assert.ok(await key(selected, 'v'))
+  assert.ok(
+    await js(`document.activeElement.matches('${selected}') &&
+    document.querySelector('#diffViewed').checked &&
+    document.querySelector('#diffFile').selectedOptions[0].text === '✓ timeline.ts'`),
+  )
+  assert.equal(await viewedCount(), '(1)')
+  await click('#diffHideViewed')
+  assert.equal(await name(), 'timeline.test.ts')
+  await fill('#diffFilter', 'timeline.ts')
+  await expect(`document.querySelector('#patchView').innerText.includes('All matching files viewed') &&
+    !document.querySelector('.patch')`)
+  await fill('#diffFilter', 'missing')
+  await expect(
+    `document.querySelector('#patchView').innerText.includes('No matching files')`,
+  )
+  await click(button('diff-clear'))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.ok(await key('.patch', 'v'))
+  await expect(`document.querySelector('#patchView').innerText.includes('All files viewed') &&
+    document.activeElement.matches('[data-h=diff-show-viewed]')`)
+  await click(button('diff-show-viewed'))
+  assert.equal(await viewedCount(), '(2)')
+  assert.ok(await js('document.activeElement.id === "diffHideViewed"'))
+  await click('#diffViewed')
+  assert.equal(await viewedCount(), '(1)')
+  assert.ok(await key('.patch', 'j'))
+  assert.equal(await name(), 'timeline.ts')
+  assert.ok(await key('.patch', 'v'))
+  assert.equal(await viewedCount(), '(0)')
+  await click('#diffHideViewed')
+  assert.ok(await key('.patch', 'v'))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.ok(await js('document.activeElement.matches(".patch")'))
+  await click('#diffHideViewed')
+  assert.ok(await key('.patch', 'j'))
+  assert.equal(await name(), 'timeline.ts')
+  await click('#diffViewed')
+  assert.equal(await viewedCount(), '(0)')
   await js('document.querySelector("#diffFilter").focus()')
   await fill('#diffFilter', 'TEST.TS')
   assert.equal(await name(), 'timeline.test.ts')
@@ -83,18 +131,29 @@ module.exports = async function checkDiff({
   )
   await fill('#diffFilter', 'test.ts')
 
-  // The only occurrence is beyond the first batch. Extend the displayed
-  // prefix from search and return to it after changing layout and file.
+  // Jump in both directions without mounting all the intervening lines.
   assert.equal(
     await js('document.querySelectorAll(".patch .code-line").length'),
     800,
   )
-  await fill('#diffFind', 'qol-tail-marker')
+  await fill('#diffFind', 'absent from this patch')
+  await click(button('diff-more-search'))
+  await expect(`document.querySelector('#toast').textContent.includes('No later matches') &&
+    document.activeElement.id === 'diffFind' && document.querySelectorAll('.patch .code-line').length === 800`)
+  await fill('#diffFind', 'qol-final-marker')
   await expect(`document.querySelector('#diffMatches').innerText === 'No matches in shown lines' &&
     document.querySelector('[data-h=diff-more-search]').offsetWidth > 0`)
   await click(button('diff-more-search'))
+  await expect(`document.querySelector('.patch .current-hit')?.innerText.includes('qol-final-marker') &&
+    document.querySelector('#diffMatches').innerText === '1 of 1 in shown lines' &&
+    document.querySelectorAll('.patch .code-line').length <= 1600 &&
+    document.querySelector('[data-h=diff-earlier-search]').offsetWidth > 0 &&
+    document.activeElement.id === 'diffFind' && document.querySelector('.patch').scrollTop > 0`)
+  await fill('#diffFind', 'qol-tail-marker')
+  await click(button('diff-earlier-search'))
   await expect(`document.querySelector('.patch .current-hit')?.innerText.includes('qol-tail-marker') &&
-    document.querySelector('#diffMatches').innerText === '1 of 1' &&
+    document.querySelector('#diffMatches').innerText === '1 of 1 in shown lines' &&
+    document.querySelectorAll('.patch .code-line').length === 1600 &&
     document.activeElement.id === 'diffFind' && document.querySelector('.patch').scrollTop > 0`)
   const tailVisible = `(() => {
     const patch = document.querySelector('.patch').getBoundingClientRect()
@@ -186,6 +245,12 @@ module.exports = async function checkDiff({
         `document.activeElement.matches('.patch') && document.querySelector('.patch').innerText.includes('qol-tail-marker')`,
       ),
     )
+    await click(button('diff-more'))
+    await expect(`document.querySelectorAll('.patch .code-line').length === 1600 &&
+      document.querySelector('[data-h=diff-earlier]') && !document.querySelector('.patch .hunk')`)
+    await click(button('diff-earlier'))
+    await expect(`document.querySelectorAll('.patch .code-line').length === 1600 &&
+      !document.querySelector('[data-h=diff-earlier]') && !!document.querySelector('.patch .hunk')`)
     await changed('#diffFile', source)
     assert.equal(await name(), 'timeline.ts')
     await click(button('expand'))

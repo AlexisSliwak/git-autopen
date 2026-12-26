@@ -26,6 +26,7 @@
     <script src="history.js" defer></script>
     <script src="navigation.js" defer></script>
     <script src="backups.js" defer></script>
+    <script src="draft-preview.js" defer></script>
     <script src="guide.js" defer></script>
     <script src="app.js" defer></script>
   </head>
@@ -112,6 +113,11 @@
       <p></p>
     </dialog>
     <dialog id="repositories" closedby="any" aria-label="Repositories"></dialog>
+    <dialog
+      id="draftPreview"
+      closedby="any"
+      aria-labelledby="draftPreviewTitle"
+    ></dialog>
     <dialog id="finder" aria-label="Go to"></dialog>
     <dialog id="modal" aria-labelledby="recoveryTitle">
       <form id="recoveryForm">
@@ -132,8 +138,14 @@
           checkout stays on its current branch.
         </p>
         <label for="branchName">New branch name</label
-        ><input id="branchName" required maxlength="230" autocomplete="off" />
-        <p class="modal-error" role="alert"></p>
+        ><input
+          id="branchName"
+          required
+          maxlength="230"
+          autocomplete="off"
+          aria-describedby="branchError"
+        />
+        <p class="modal-error" id="branchError" role="alert"></p>
         <div class="actions">
           <button type="button" class="button" data-action="cancel">
             Cancel</button

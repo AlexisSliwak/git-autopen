@@ -78,6 +78,7 @@ async function afterPack({ appOutDir, packager }) {
     'desktop/renderer/app.js',
     'desktop/renderer/navigation.js',
     'desktop/renderer/backups.js',
+    'desktop/renderer/draft-preview.js',
     'desktop/renderer/guide.js',
     'desktop/renderer/editor.css',
     'desktop/renderer/diff.css',

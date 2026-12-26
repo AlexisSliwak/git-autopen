@@ -8,6 +8,7 @@ const events = new Set([
   'pick',
   'recent',
   'closeRepository',
+  'checkRepository',
   'reloadProfile',
   'clearRecent',
   'forgetRecent',

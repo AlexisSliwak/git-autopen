@@ -17,6 +17,12 @@ const commandNames = {
   guide: 'Open history guide',
   toggleRail: 'Toggle sidebar',
 }
+const builtInShortcuts = {
+  P: 'Go to',
+  K: 'Actions',
+  F: 'Find',
+  'Shift+O': 'Switch repository',
+}
 const optionNames = {
   match: [
     'New profile default',
@@ -34,21 +40,28 @@ const shortcutLabel = (value, isMac = mac) =>
     ? (isMac ? '⌘ ' : 'Ctrl ') +
       value.replace('Shift+', isMac ? '⇧ ' : 'Shift ')
     : 'Unassigned'
-function shortcutOwner(key) {
-  return Object.keys(commandNames).find(
-    (name) => model.preferences?.global.shortcuts[name] === key,
-  )
+function shortcutOwner(key, shortcuts = model.preferences?.global.shortcuts) {
+  return Object.keys(commandNames).find((name) => shortcuts?.[name] === key)
 }
 
-function settingRow(label, hint, control) {
-  return `<div class="setting-row"><div><h3>${escape(label)}</h3>${hint ? '<p>' + escape(hint) + '</p>' : ''}</div>${control}</div>`
+function shortcutCommands({ global, defaultShortcuts = {} }) {
+  return Object.entries(commandNames).map(([action, name]) => {
+    const current = global.shortcuts[action]
+    const original = defaultShortcuts[action] ?? current
+    return { action, name, current, original, changed: current !== original }
+  })
+}
+
+function settingRow(id, label, hint, control) {
+  return `<div class="setting-row"><div><h3>${escape(label)}</h3>${hint ? '<p id="' + id + 'Hint">' + escape(hint) + '</p>' : ''}</div>${control}</div>`
 }
 function switchRow(key, label, hint) {
   const on = model.preferences.global[key]
   return settingRow(
+    key,
     label,
     hint,
-    `<button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${escape(label)}" data-switch="${key}"><span></span></button>`,
+    `<button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${escape(label)}" aria-describedby="${key}Hint" data-switch="${key}"><span></span></button>`,
   )
 }
 function selectRow(key, hint, local = false) {
@@ -57,13 +70,20 @@ function selectRow(key, hint, local = false) {
   const value = local ? overrides[key] : global[key]
   if (!local && Object.hasOwn(overrides, key))
     hint += ' This worktree uses ' + options[overrides[key]] + '.'
+  if (local && Object.hasOwn(overrides, key))
+    hint =
+      value === global[key]
+        ? 'Matches global now. This override stays fixed if the global setting changes.'
+        : 'Overrides the global setting of ' + options[global[key]] + '.'
   const inherit = local
     ? `<option value="">Use global · ${options[global[key]]}</option>`
     : ''
+  const scope = local ? 'project' : 'global'
   return settingRow(
+    scope + key,
     label,
     hint,
-    `<select aria-label="${local ? 'Project' : 'Global'} ${label.toLowerCase()}" data-option="${key}" data-scope="${local ? 'project' : 'global'}">${inherit}${Object.entries(
+    `<select aria-label="${local ? 'Project' : 'Global'} ${label.toLowerCase()}" ${hint ? 'aria-describedby="' + scope + key + 'Hint"' : ''} data-option="${key}" data-scope="${scope}">${inherit}${Object.entries(
       options,
     )
       .map(
@@ -94,14 +114,53 @@ function generalSettings() {
   </section>`
 }
 
-function updatePolicy({ autoCheck, autoDownload }) {
-  if (!autoCheck)
-    return autoDownload
+function updatePolicy({ autoCheck, autoDownload, notify }) {
+  const policy = autoCheck
+    ? autoDownload
+      ? 'Automatic checks and downloads'
+      : 'Automatic checks · manual downloads'
+    : autoDownload
       ? 'Manual checks · automatic downloads paused'
       : 'Manual checks only'
-  return autoDownload
-    ? 'Automatic checks and downloads'
-    : 'Automatic checks · manual downloads'
+  if (notify === false) return policy + ' · notifications off'
+  if (notify && !autoCheck) return policy + ' · notifications paused'
+  return policy
+}
+function installerSize(bytes) {
+  if (bytes < 1024) return bytes + (bytes === 1 ? ' byte' : ' bytes')
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KiB'
+  return (bytes / 1048576).toFixed(1) + ' MiB'
+}
+function checkedLabel({ checked, running, channel }) {
+  if (!checked) return ''
+  const target = running === channel ? '' : labelChannel(channel) + ' '
+  return ' · Checked ' + target + new Date(checked).toLocaleString()
+}
+
+// A fast check or transfer can finish before its initial IPC reply arrives.
+// Only prefer a status pushed during this command, never an older offer.
+function updateCommandResult(snapshot, before, latest) {
+  if (
+    before === latest ||
+    !['checking', 'downloading'].includes(snapshot.update.phase)
+  )
+    return snapshot
+  const { preferences } = snapshot
+  const policy = { ...latest.permissions, channel: latest.channel }
+  return {
+    ...snapshot,
+    update: latest,
+    preferences: {
+      ...preferences,
+      global: { ...preferences.global, ...policy },
+      effective: { ...preferences.effective, ...policy },
+    },
+  }
+}
+async function readUpdateCommand(method) {
+  const before = model.update
+  const snapshot = await api[method]()
+  readSettings(updateCommandResult(snapshot, before, model.update))
 }
 
 async function copyDigest() {
@@ -115,16 +174,7 @@ async function copyDigest() {
 }
 
 function updateStatus(update = model.update) {
-  const {
-    phase,
-    checked,
-    available,
-    error,
-    percent,
-    channel,
-    previous,
-    later,
-  } = update
+  const { phase, available, error, percent, channel, previous, later } = update
   const name = labelChannel(channel)
   const check = button('check', 'Check for updates', 'refresh-cw', 'mini')
   let message = 'Check GitHub for the newest ' + name + ' release.'
@@ -139,10 +189,10 @@ function updateStatus(update = model.update) {
         : 'Downloading ' + available.name + ' · ' + percent + '%'
     actions = button('cancelUpdate', 'Cancel', null, 'mini')
     if (phase === 'downloading')
-      detail = `<progress value="${percent}" max="100" aria-label="Download progress"></progress>`
+      detail = `<progress value="${percent}" max="100" aria-label="Download progress"></progress><p>${installerSize(available.size)} · Git Autopen will verify the download before you can open it.</p>`
   } else if (phase === 'current') {
     message = 'You’re up to date on ' + name + '.'
-    detail = `<p>Checked ${escape(new Date(checked).toLocaleString())}</p>`
+    detail = ''
   } else if (phase === 'failed') {
     message = 'Couldn’t check for updates'
     actions = button('check', 'Try again', 'refresh-cw', 'mini')
@@ -155,7 +205,7 @@ function updateStatus(update = model.update) {
     if (phase === 'blocked') {
       message = name + ' v' + available.version + ' · Installation paused'
     } else if (phase === 'ready') {
-      detail = `<p>${escape(available.name)}</p>
+      detail = `<p>${escape(available.name)} · ${installerSize(available.size)}</p>
       <p>${later ? 'Saved for later. ' : ''}Finish your work, follow the system installer prompts, then open the installed app.</p>
       <details><summary>Verified SHA-256</summary><code>${escape(available.sha256)}</code>${button('copyDigest', 'Copy SHA-256', 'copy', 'mini quiet')}</details>`
       actions =
@@ -164,7 +214,7 @@ function updateStatus(update = model.update) {
         button('reveal', 'Show in folder', 'folder-open', 'mini') +
         check
     } else {
-      detail = `<p>${escape(available.name)} · ${(available.size / 1048576).toFixed(1)} MB</p>`
+      detail = `<p>${escape(available.name)} · ${installerSize(available.size)}</p>`
       actions =
         button(
           'download',
@@ -196,6 +246,12 @@ function refreshStatus(status, previous) {
     status.querySelector('h3').textContent =
       'Downloading ' + update.available.name + ' · ' + update.percent + '%'
     return
+  }
+  // A fresh timestamp alone must not rebuild a selected or expanded digest.
+  if (update.phase !== 'checking') {
+    const checked = document.querySelector('#updateChecked')
+    const label = checkedLabel(update)
+    if (checked.textContent !== label) checked.textContent = label
   }
   // A periodic check should leave a readable result in place. Keep its DOM
   // intact, including an expanded digest, text selection and keyboard focus.
@@ -258,7 +314,7 @@ function updateSettings() {
   const channelButton = (id) =>
     `<button data-channel="${id}" aria-pressed="${channel === id}">${labelChannel(id)}</button>`
   return `<section class="panel release-panel">
-    <div class="release-head"><img src="icon.png" width="48" height="48" alt=""><div><h2>Git Autopen <span class="channel-chip">${labelChannel(running)}</span></h2><p>Running v${escape(version)}</p><p id="updatePolicy">${updatePolicy(model.update.permissions)}</p></div>
+    <div class="release-head"><img src="icon.png" width="48" height="48" alt=""><div><h2>Git Autopen <span class="channel-chip">${labelChannel(running)}</span></h2><p>Running v${escape(version)}<span id="updateChecked">${escape(checkedLabel(model.update))}</span></p><p id="updatePolicy">${updatePolicy(model.update.permissions)}</p></div>
     <div class="release-links">${button('runningNotes', 'What’s New', 'book-open', 'mini')}${button('releases', 'All releases', 'chevron-right', 'quiet mini')}</div></div>
     <div class="setting-row"><div><h3>Release channel</h3><p>Stable is recommended. Nightly offers early builds for testing.</p></div><div class="channel-picker" role="group" aria-label="Release channel">${channelButton('stable')}${channelButton('nightly')}</div></div>
     <div class="switch-pending" ${running === channel ? 'hidden' : ''}>${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}.</span></div>
@@ -272,6 +328,28 @@ function updateSettings() {
   <p class="settings-note">${icon('lock-keyhole')}GitHub receives requests only for release information and installers. Repository and key data stay on this device.</p>`
 }
 
+function shortcutMatches(filter, current, original) {
+  if (filter === 'customized') return current !== original
+  if (filter === 'unassigned') return !current
+  return true
+}
+function filterShortcuts(filter) {
+  content.querySelector('#shortcutFilter').value = filter
+  for (const { action, current, original } of shortcutCommands(
+    model.preferences,
+  )) {
+    const row = content
+      .querySelector(`[data-binding="${action}"]`)
+      .closest('.shortcut-row')
+    row.hidden = !shortcutMatches(filter, current, original)
+  }
+}
+function shortcutLink(owner, assigned = false) {
+  const name = commandNames[owner]
+  const label = assigned ? 'assigned to ' + name : 'Show command'
+  return `<button type="button" class="link" data-show-binding="${owner}" aria-label="${escape(assigned ? 'Show shortcut ' + label : label + ' · ' + name)}">${escape(label)}</button>`
+}
+
 // A duplicate can be corrected in place. The main process still validates
 // each write against the latest preferences from both channels.
 function assignShortcut(binding, key) {
@@ -281,48 +359,75 @@ function assignShortcut(binding, key) {
   const owner = key && shortcutOwner(key)
   if (owner && owner !== binding) {
     const row = target.closest('.setting-row')
-    row.querySelector('.shortcut-conflict').textContent =
-      shortcutLabel(key) +
-      ' is already in use by ' +
-      commandNames[owner] +
-      '. Try another shortcut or press Escape.'
+    row.querySelector('.shortcut-conflict').innerHTML =
+      escape(
+        shortcutLabel(key) + ' is already in use by ' + commandNames[owner],
+      ) +
+      '. ' +
+      shortcutLink(owner)
     row.scrollIntoView({ block: 'nearest' })
     return
   }
+  // Keep the command visible for focus restoration after a clear or reset.
+  const filter = content.querySelector('#shortcutFilter')
+  if (
+    !shortcutMatches(
+      filter.value,
+      key,
+      model.preferences.defaultShortcuts[binding],
+    )
+  )
+    filter.value = ''
   return editSettings('preferences', 'shortcut', binding, key)
 }
 function shortcutSettings() {
-  const { global, defaultShortcuts } = model.preferences
-  const items = Object.entries(commandNames).map(([action, name]) => {
-    const current = global.shortcuts[action]
-    const original = defaultShortcuts[action]
+  const commands = shortcutCommands(model.preferences)
+  const filters = [
+    ['', 'All commands'],
+    ['customized', 'Customized'],
+    ['unassigned', 'Unassigned'],
+  ]
+  const requested = content.querySelector('#shortcutFilter')?.value || ''
+  const filter = commands.some(({ current, original }) =>
+    shortcutMatches(requested, current, original),
+  )
+    ? requested
+    : ''
+  const choices = filters.map(([value, name]) => {
+    const count = commands.filter(({ current, original }) =>
+      shortcutMatches(value, current, original),
+    ).length
+    return `<option value="${value}" ${filter === value ? 'selected' : ''} ${count ? '' : 'disabled'}>${name} (${count})</option>`
+  })
+  const items = commands.map(({ action, name, current, original, changed }) => {
     const active = model.recording === action
     const label = active ? 'Press a shortcut…' : shortcutLabel(current)
-    const changed = current !== original
     const owner = changed && shortcutOwner(original)
+    const builtIn = builtInShortcuts[current]
     const restore = changed
       ? `<button type="button" class="button mini quiet" data-restore-binding="${action}" aria-label="Restore ${escape(shortcutLabel(original))} for ${escape(name)}" ${owner ? 'data-block disabled' : ''}>Restore ${escape(shortcutLabel(original))}</button>`
       : ''
     const clear = `<button type="button" class="icon-button" data-clear-binding="${action}" aria-label="Clear shortcut for ${escape(name)}" title="Clear shortcut" ${current ? '' : 'data-block disabled'}>${icon('x')}</button>`
-    return `<div class="setting-row shortcut-row">
+    return `<div class="setting-row shortcut-row" ${shortcutMatches(filter, current, original) ? '' : 'hidden'}>
       <div><h3>${escape(name)}</h3>
-      ${owner ? `<p>Default assigned to ${escape(commandNames[owner])}. Clear it there first.</p>` : ''}
-      <p class="shortcut-conflict issue" role="alert"></p></div>
+      ${builtIn ? `<p>Clear this shortcut to restore ${builtIn}.</p>` : ''}
+      ${owner ? `<p>Default assigned to ${escape(commandNames[owner])}. ${shortcutLink(owner)}</p>` : ''}</div>
       <div class="binding-controls">${restore}
-        <button class="shortcut-edit" aria-label="Change shortcut for ${escape(name)}, ${escape(shortcutLabel(current))}" aria-pressed="${active}" data-binding="${action}"><kbd>${escape(label)}</kbd></button>
-        ${clear}</div></div>`
+        <button class="shortcut-edit" aria-label="Change shortcut for ${escape(name)}, ${escape(shortcutLabel(current))}" aria-describedby="recordHint" aria-pressed="${active}" data-binding="${action}"><kbd>${escape(label)}</kbd></button>
+        ${clear}</div>
+      <p class="shortcut-conflict issue" role="alert"></p></div>`
   })
-  const hints = [
-    ['P', 'Go to'],
-    ['K', 'Actions'],
-    ['F', 'Find in History, Backups, Settings or the guide'],
-  ].map(([key, name]) => {
+  const hints = Object.entries(builtInShortcuts).map(([key, name]) => {
     const owner = shortcutOwner(key)
-    return owner
-      ? `${shortcutLabel(key)} is assigned to ${commandNames[owner]}. Clear it to restore ${name}.`
-      : `${shortcutLabel(key)} opens ${name}.`
+    return `<span tabindex="-1" data-builtin="${key}"><kbd>${shortcutLabel(key)}</kbd> ${owner ? '<s>' + name + '</s> · ' + shortcutLink(owner, true) : name}</span>`
   })
-  return `<section class="panel">${panelHead('Keyboard shortcuts', 'keyboard', button('resetShortcuts', 'Restore shortcuts', 'refresh-cw', 'mini quiet'))}<p class="settings-note" id="recordHint">Select a shortcut, then press ${mac ? '⌘' : 'Ctrl'} with a letter, number or comma. Add Shift if you like. Backspace removes the shortcut. Escape cancels.</p><p class="settings-note">${hints.join(' ')}</p>${items.join('')}</section>`
+  const controls =
+    `<select id="shortcutFilter" aria-label="Filter shortcuts">${choices.join('')}</select>` +
+    button('resetShortcuts', 'Restore shortcuts', 'refresh-cw', 'mini quiet')
+  return `<section class="panel shortcut-panel">${panelHead('Keyboard shortcuts', 'keyboard', controls)}
+    <p class="settings-note" id="recordHint">Use ↑ ↓ to move. Select a shortcut and press ${mac ? '⌘' : 'Ctrl'} with a letter, number or comma. Shift is optional. Backspace clears. Esc cancels.</p>
+    <div class="builtin-shortcuts" role="group" aria-label="Built-in shortcuts">${hints.join('')}</div>
+    ${items.join('')}</section>`
 }
 
 function diagnosticView(log, action = '', outcome = '') {
@@ -330,14 +435,21 @@ function diagnosticView(log, action = '', outcome = '') {
   // Keep a selected action even if it rolls out of the latest 80 records.
   // Refresh must never broaden a filtered clipboard export.
   const actions = new Set(action ? [action] : [])
+  const counts = { failed: 0, canceled: 0, complete: 0 }
+  let latestFailure = ''
   const shown = rows.filter((line) => {
     const [, name, result] = line.split('  ')
     actions.add(name)
-    return (!action || action === name) && (!outcome || outcome === result)
+    if (result === 'failed') latestFailure ||= name
+    if (action && action !== name) return false
+    counts[result]++
+    return !outcome || outcome === result
   })
   return {
     action,
     outcome,
+    counts,
+    latestFailure,
     text: shown.join('\n'),
     total: rows.length,
     count: shown.length,
@@ -354,24 +466,47 @@ function currentDiagnostics() {
 function visibleDiagnostics() {
   return currentDiagnostics().text
 }
+function diagnosticOutcomes({ counts, outcome }) {
+  return htmlOptions(
+    [
+      ['', 'All outcomes'],
+      ['failed', 'Failed (' + counts.failed + ')'],
+      ['canceled', 'Canceled (' + counts.canceled + ')'],
+      ['complete', 'Complete (' + counts.complete + ')'],
+    ],
+    outcome,
+  )
+}
 function diagnosticReport({ action, outcome, text, count, total }) {
   const empty = total
     ? 'No matching events. Change the filters to see more.'
     : 'No events yet.'
   const filtered = action || outcome
   const copyLabel = filtered ? 'Copy shown events' : 'Copy diagnostics'
-  return `<pre class="diagnostic-log" tabindex="0" aria-label="Diagnostic events">${escape(text || empty)}</pre>
+  const events = text.split('\n').map((line) => {
+    if (line.endsWith('  failed'))
+      return '<span class="failed">' + escape(line) + '</span>'
+    if (line.endsWith('  canceled'))
+      return '<span class="issue">' + escape(line) + '</span>'
+    return escape(line)
+  })
+  return `<pre class="diagnostic-log" tabindex="0" aria-label="Diagnostic events">${text ? events.join('\n') : empty}</pre>
     <div class="form-foot diagnostic-footer"><span role="status">${count} of ${total} ${total === 1 ? 'event' : 'events'}</span>
     ${filtered ? button('clearLogFilters', 'Clear filters', null, 'mini quiet') : ''}
     <button type="button" class="button mini" data-action="copyLog" ${count ? '' : 'data-block disabled'}>${icon('copy')}${copyLabel}</button></div>`
 }
 function updateDiagnosticReport() {
+  const filters = currentDiagnostics()
+  content.querySelector('#diagnosticOutcome').innerHTML =
+    diagnosticOutcomes(filters)
+  const latest = content.querySelector('[data-failed-action]')
+  if (latest) latest.hidden = !!(filters.action || filters.outcome)
   content.querySelector('#diagnosticReport').innerHTML =
-    diagnosticReport(currentDiagnostics())
+    diagnosticReport(filters)
 }
 function supportSettings() {
   const filters = currentDiagnostics()
-  const { actions } = filters
+  const { actions, latestFailure: failure } = filters
   return `<section class="panel">${panelHead('Help and feedback', 'book-open')}
     <div class="settings-foot"><p>Open a GitHub issue in your browser. Review what you share before posting. No diagnostics are attached automatically.</p>
       <div class="actions">${button('bug', 'Report a bug', 'alert-circle', 'mini')}${button('idea', 'Suggest an improvement', 'plus', 'mini')}</div></div></section>
@@ -380,15 +515,8 @@ function supportSettings() {
       ${model.logWarning ? '<p class="settings-note issue">' + escape(model.logWarning) + '</p>' : ''}
       <div class="diagnostic-filters">
         <select id="diagnosticAction" aria-label="Filter by action">${htmlOptions([['', 'All actions'], ...actions.map((name) => [name, name])], filters.action)}</select>
-        <select id="diagnosticOutcome" aria-label="Filter by outcome">${htmlOptions(
-          [
-            ['', 'All outcomes'],
-            ['failed', 'Failed'],
-            ['canceled', 'Canceled'],
-            ['complete', 'Complete'],
-          ],
-          filters.outcome,
-        )}</select>
+        <select id="diagnosticOutcome" aria-label="Filter by outcome">${diagnosticOutcomes(filters)}</select>
+        ${failure ? `<button type="button" class="link" data-failed-action="${escape(failure)}" title="Show failed ${escape(failure)} events" ${filters.action || filters.outcome ? 'hidden' : ''}>Latest failure · ${escape(failure)}</button>` : ''}
       </div>
       <div id="diagnosticReport">${diagnosticReport(filters)}</div>
     </section>`
@@ -397,12 +525,17 @@ function supportSettings() {
 // The local search and Go to share the same destinations. A result can
 // only focus a control, including for imports, resets and online checks.
 function settingsDestinations({ repo, preferences } = model, isMac = mac) {
+  const { global, overrides = {} } = preferences
   const entries = []
-  function add(section, label, selector, hint) {
+  function add(section, label, selector, hint, details = {}) {
     entries.push({
       section,
       label,
       hint,
+      ...details,
+      keywords:
+        (details.keywords || '') +
+        (details.customized ? ' customized customizations modified' : ''),
       kind: 'Settings',
       graphic: 'sliders',
       open: () => focusSetting(section, selector),
@@ -412,11 +545,12 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
     'general',
     'Reopen last workspace',
     '[data-switch=restore]',
-    'Restore the repository and history selection at startup',
+    (global.restore ? 'On' : 'Off') +
+      ' · Restore the repository and history selection at startup',
   )
   for (const [key, [label, options]] of Object.entries(optionNames)) {
     const values = Object.values(options).join(' · ')
-    const hint =
+    const keywords =
       {
         match: 'Signing identity',
         dates: 'Time zone',
@@ -426,11 +560,29 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
       values
     for (const scope of repo ? ['global', 'project'] : ['global']) {
       const prefix = scope === 'global' ? 'Global' : 'Project'
+      const selected = options[global[key]]
+      const overridden = repo && Object.hasOwn(overrides, key)
+      const project = scope === 'project'
+      const hint = project
+        ? overridden
+          ? 'Override · ' +
+            options[overrides[key]] +
+            ' · Global setting is ' +
+            selected
+          : 'Inherited from global · ' + selected
+        : 'Current · ' +
+          selected +
+          (overridden ? ' · This worktree uses ' + options[overrides[key]] : '')
       add(
         'general',
         prefix + ' · ' + label,
         `[data-scope="${scope}"][data-option="${key}"]`,
         hint,
+        {
+          scope,
+          keywords: keywords + (project ? ' worktree overrides' : ''),
+          customized: project && overridden,
+        },
       )
     }
   }
@@ -488,13 +640,43 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
     '[data-switch=notify]',
     'Banner and sidebar indicator',
   )
-  for (const [action, name] of Object.entries(commandNames))
-    add(
-      'shortcuts',
-      'Shortcut · ' + name,
+  function shortcut(name, selector, value, detail, customized = false) {
+    const key = shortcutLabel(value, isMac)
+    const keys = value
+      ? isMac
+        ? 'Cmd+' + value + ' ' + key.replaceAll(' ', '')
+        : 'Ctrl+' + value
+      : ''
+    add('shortcuts', 'Shortcut · ' + name, selector, key + detail, {
+      key,
+      customized,
+      keywords: keys,
+    })
+  }
+  for (const { action, name, current, original, changed } of shortcutCommands(
+    preferences,
+  )) {
+    const builtIn = builtInShortcuts[current]
+    shortcut(
+      name,
       `[data-binding="${action}"]`,
-      shortcutLabel(preferences.global.shortcuts[action], isMac),
+      current,
+      (changed ? ' · Default ' + shortcutLabel(original, isMac) : '') +
+        (builtIn ? ' · Replaces ' + builtIn : ''),
+      changed,
     )
+  }
+  for (const [key, name] of Object.entries(builtInShortcuts)) {
+    if (shortcutOwner(key, global.shortcuts)) continue
+    shortcut(
+      name,
+      `[data-builtin="${key}"]`,
+      key,
+      key === 'F'
+        ? ' · Built-in for History, Backups, Settings and the guide'
+        : ' · Built-in',
+    )
+  }
   add(
     'shortcuts',
     'Restore shortcuts',
@@ -522,7 +704,11 @@ async function focusSetting(section, selector) {
   await settingsSection(section)
   if (model.error || model.page !== 'settings' || model.section !== section)
     return
+  revealSetting(selector)
+}
+function revealSetting(selector) {
   const target = content.querySelector(selector)
+  if (target?.closest('.shortcut-row[hidden]')) filterShortcuts('')
   target?.focus({ preventScroll: true })
   target?.scrollIntoView({ block: 'center' })
 }
@@ -534,32 +720,45 @@ function matchingSettings(query, entries) {
       .replaceAll('⇧', 'shift ')
       .replace(/[+\s]+/g, ' ')
       .trim()
+      .replace(/\bcontrol /g, 'ctrl ')
+      .replace(/\bcommand /g, 'cmd ')
   const normalized = normalize(query)
   if (!normalized) return []
-  if (/^(ctrl|cmd) (shift )?[a-z0-9,]$/.test(normalized))
-    return entries.filter(
-      ({ section, hint }) =>
-        section === 'shortcuts' && normalize(hint) === normalized,
-    )
-  const terms = /^(ctrl|cmd) /.test(normalized)
-    ? [normalized]
-    : normalized.split(' ')
-  return entries.filter(({ label, hint, section }) => {
-    const text = normalize([label, hint, sections[section]].join(' '))
-    return terms.every((term) => text.includes(term))
+  // Hints can mention both the original key and the other setting scope.
+  // Treat a complete key or a scope as a request for the actual control.
+  const chord = normalized.match(
+    /\b(?:ctrl|cmd) (?:shift )?[a-z0-9,](?= |$)/,
+  )?.[0]
+  const rest = chord ? normalized.replace(chord, '').trim() : normalized
+  const terms = /^(ctrl|cmd) /.test(rest) ? [rest] : rest.split(' ')
+  return entries.filter(({ key, label, hint, section, keywords, scope }) => {
+    if (chord && (!key || normalize(key) !== chord)) return false
+    const text = normalize([label, hint, sections[section], keywords].join(' '))
+    return terms.every((term) => {
+      if (scope && term === 'global') return scope === 'global'
+      if (scope && (term === 'project' || term === 'worktree'))
+        return scope === 'project'
+      return text.includes(term)
+    })
   })
 }
 
-function settingResults(query) {
+function settingResults(query, destinations = settingsDestinations()) {
   if (!query.trim()) return ''
-  const entries = matchingSettings(query, settingsDestinations())
+  const entries = matchingSettings(query, destinations)
+  const custom = query.trim().toLowerCase() === 'customized'
   const summary = entries.length
     ? entries.length +
       (entries.length === 1 ? ' match' : ' matches') +
       ' · Enter to open · Esc to clear'
-    : 'No matching settings. Try “UTC” or “shortcut”.'
+    : custom
+      ? 'No customized shortcuts or project overrides to show.'
+      : 'No matching settings. Try “UTC” or “shortcut”.'
+  const context = model.repo
+    ? 'Customized shortcuts and overrides for this worktree.'
+    : 'Customized shortcuts. Open a worktree to see its overrides.'
   return (
-    `<p class="settings-note" role="status">${summary}</p>` +
+    `<p class="settings-note" role="status">${summary}${custom && entries.length ? '<br>' + context : ''}</p>` +
     entries
       .map(
         ({ label, hint, section }, i) =>
@@ -581,6 +780,7 @@ function searchSettings(input) {
 function settingsKey(event) {
   if (
     model.page !== 'settings' ||
+    event.defaultPrevented ||
     model.busy ||
     model.recording ||
     event.isComposing ||
@@ -603,6 +803,25 @@ function settingsKey(event) {
       input.focus()
       input.select()
     }
+    return
+  }
+  if (
+    event.target.dataset?.binding &&
+    !event.shiftKey &&
+    ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)
+  ) {
+    const buttons = [
+      ...content.querySelectorAll('.shortcut-row:not([hidden]) [data-binding]'),
+    ]
+    const index = buttons.indexOf(event.target)
+    event.preventDefault()
+    const next = {
+      ArrowDown: index + 1,
+      ArrowUp: index - 1,
+      Home: 0,
+      End: buttons.length - 1,
+    }[event.key]
+    buttons[next]?.focus()
     return
   }
   const item = event.target.dataset?.settingIndex
@@ -634,12 +853,20 @@ function settingsClick(event) {
   const item = event.target.closest('button')
   if (!item || item.disabled || item.getAttribute('aria-disabled') === 'true')
     return
-  const { settingIndex, clearBinding, restoreBinding, action } = item.dataset
+  const { settingIndex, clearBinding, restoreBinding, showBinding, action } =
+    item.dataset
   if (settingIndex !== undefined) {
     const query = content.querySelector('#settingsQuery').value
     matchingSettings(query, settingsDestinations())[
       Number(settingIndex)
     ]?.open()
+  } else if (showBinding) revealSetting(`[data-binding="${showBinding}"]`)
+  else if (action === 'showCustomized') {
+    const input = content.querySelector('#settingsQuery')
+    input.value = 'customized'
+    searchSettings(input)
+    input.focus()
+    input.select()
   } else if (clearBinding) assignShortcut(clearBinding, '')
   else if (restoreBinding)
     assignShortcut(
@@ -647,13 +874,16 @@ function settingsClick(event) {
       model.preferences.defaultShortcuts[restoreBinding],
     )
   else if (action === 'copyDigest') copyDigest()
-  else if (action === 'clearLogFilters') {
-    for (const control of content.querySelectorAll(
-      '.diagnostic-filters select',
-    ))
-      control.value = ''
+  else if (action === 'clearLogFilters' || item.dataset.failedAction) {
+    const failure = item.dataset.failedAction
+    content.querySelector('#diagnosticAction').value = failure || ''
+    content.querySelector('#diagnosticOutcome').value = failure ? 'failed' : ''
     updateDiagnosticReport()
     content.querySelector('#diagnosticAction').focus()
+    if (failure)
+      content
+        .querySelector('#diagnosticReport')
+        .scrollIntoView({ block: 'nearest' })
   }
 }
 function settingsView() {
@@ -674,15 +904,20 @@ function settingsView() {
   const previous = content.querySelector('#settingsQuery')
   const query = previous?.dataset.tab === model.section ? previous.value : ''
   const hint = shortcutOwner('F') ? '' : `<kbd>${shortcutLabel('F')}</kbd>`
+  const entries = settingsDestinations()
+  const count = entries.filter((entry) => entry.customized).length
+  const customized = count
+    ? `<button type="button" class="settings-customized" data-action="showCustomized" title="Review customized shortcuts and project overrides">Customized <span>${count}</span></button>`
+    : ''
   return `<div class="settings-heading">
     ${title('Settings', 'Manage Git Autopen on this device.')}
     <label class="settings-search">${glyph('search')}
       <input id="settingsQuery" data-tab="${model.section}" type="search" placeholder="Find a setting…" aria-label="Find a setting" aria-controls="settingsResults" spellcheck="false" autocomplete="off" maxlength="128" value="${escape(query)}">${hint}
     </label>
   </div>
-  <section id="settingsResults" aria-label="Matching settings" class="panel" ${query.trim() ? '' : 'hidden'}>${settingResults(query)}</section>
+  <section id="settingsResults" aria-label="Matching settings" class="panel" ${query.trim() ? '' : 'hidden'}>${settingResults(query, entries)}</section>
   <div id="settingsBody" ${query.trim() ? 'hidden' : ''}>
-    <nav class="settings-nav" aria-label="Settings sections">${tabs}</nav>
+    <nav class="settings-nav" aria-label="Settings sections">${tabs}${customized}</nav>
     ${renderSection[model.section]()}
   </div>`
 }
@@ -692,6 +927,8 @@ if (typeof module !== 'undefined') {
     settingsDestinations,
     matchingSettings,
     diagnosticView,
+    installerSize,
+    updateCommandResult,
     updatePolicy,
   }
 } else {
@@ -702,6 +939,14 @@ if (typeof module !== 'undefined') {
   })
   root.addEventListener('change', (event) => {
     if (event.target.closest('.diagnostic-filters')) updateDiagnosticReport()
+    if (event.target.id === 'shortcutFilter')
+      filterShortcuts(event.target.value)
+  })
+  root.addEventListener('focusout', (event) => {
+    if (model.page !== 'settings' || model.section !== 'shortcuts') return
+    const row = event.target.closest('.shortcut-row')
+    if (row && !row.contains(event.relatedTarget))
+      row.querySelector('.shortcut-conflict').replaceChildren()
   })
   document.addEventListener('keydown', settingsKey)
 }

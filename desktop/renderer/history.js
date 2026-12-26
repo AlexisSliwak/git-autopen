@@ -45,6 +45,7 @@ function htmlOptions(items, value) {
 const historyWorkspace = (() => {
   const initial = () => ({
     data: null,
+    staleHead: false,
     scope: 'head',
     sourceName: '',
     folded: new Set(),
@@ -53,6 +54,9 @@ const historyWorkspace = (() => {
     query: '',
     search: '',
     type: 'all',
+    refine: null,
+    filtersOpen: false,
+    returnFocus: '',
     searchMode: 'loaded',
     selected: new Set(),
     selectionView: null,
@@ -262,6 +266,9 @@ const historyWorkspace = (() => {
       )
     filter(state)
   }
+  function hasCriteria(refine) {
+    return !!(refine?.person.trim() || refine?.from || refine?.through)
+  }
   function filter(state = s) {
     if (!state.data) return
     const query =
@@ -269,23 +276,24 @@ const historyWorkspace = (() => {
       (state.searchMode === 'loaded' ? state.search : '')
     const rows = state.selectionView ? selectedRows(state) : state.data.rows
     const kind = state.selectionView ? 'all' : state.type
-    state.visible =
-      !query.trim() && kind === 'all'
-        ? rows
-        : commitGraph.filter(
-            rows,
-            query,
-            kind,
-            state.refs,
-            model.repo?.profile,
-            state.checks,
-          )
-    const filtered =
-      !!state.selectionView || !!state.query || kind !== 'all' || !!query.trim()
+    const refine = state.selectionView ? null : state.refine
+    state.dates = model.preferences.effective.dates
+    const filtered = kind !== 'all' || !!query.trim() || hasCriteria(refine)
+    state.visible = !filtered
+      ? rows
+      : commitGraph.filter(
+          rows,
+          query,
+          kind,
+          state.refs,
+          model.repo?.profile,
+          state.checks,
+          { ...refine, utc: state.dates === 'utc' },
+        )
     const settings = {
       more: state.data.more,
       first: state.order === 'first',
-      filtered,
+      filtered: !!state.selectionView || !!state.query || filtered,
       laneStart: state.laneStart,
     }
     state.layout = commitGraph.layout(state.visible, settings)
@@ -299,8 +307,14 @@ const historyWorkspace = (() => {
     state.entries = new Map()
     for (const entry of state.layout.entries)
       state.entries.set(entry.row.id, entry)
-    if (!state.editor && !state.entries.has(state.focus)) {
-      state.focus = state.visible[0]?.id || ''
+    // A temporary filter can hide the inspected row. Revisit it when
+    // possible unless the user has chosen another result in the meantime.
+    const restore = state.entries.has(state.returnFocus)
+    if (!state.editor && (restore || !state.entries.has(state.focus))) {
+      const id = restore ? state.returnFocus : state.visible[0]?.id || ''
+      if (restore) state.returnFocus = ''
+      if (id === state.focus) return
+      state.focus = id
       state.comparison = null
       state.showBranch = false
       state.branchName = ''
@@ -363,16 +377,23 @@ const historyWorkspace = (() => {
       next.redoSelection = null
       next.range = null
       next.anchor = ''
+      next.returnFocus = ''
+      if (saved || Object.hasOwn(patch, 'scope')) {
+        next.refine = null
+        next.filtersOpen = false
+      }
       next.comparison = null
       clearChecks(next)
       next.review = null
       next.editor = null
+      next.staleHead = false
       next.showBranch = false
       next.branchName = ''
       next.issue = ''
       next.tab = 'details'
       next.expanded = false
-      if (!same || options.scope !== next.scope) next.focus = ''
+      if (patch.scope === 'head') next.focus = data.head
+      else if (!same || options.scope !== next.scope) next.focus = ''
       next.details = new Map()
     }
     if (Object.hasOwn(patch, 'scope')) next.sourceName = sourceName
@@ -393,8 +414,10 @@ const historyWorkspace = (() => {
       next.searchMode = options.filter
       next.type = 'all'
     }
-    if (restore) Object.assign(next, saved.position)
-    else if (saved)
+    if (restore) {
+      Object.assign(next, saved.position)
+      next.filtersOpen = !!next.refine
+    } else if (saved)
       next.issue =
         'Refs or results changed. Showing current history with the old selection cleared.'
     index(next)
@@ -411,7 +434,20 @@ const historyWorkspace = (() => {
     changedDraft()
   }
   async function open() {
-    if (s.data || !model.repo) return
+    if (!model.repo) return
+    if (s.data) {
+      if (
+        s.dates !== model.preferences.effective.dates &&
+        (s.refine?.from || s.refine?.through)
+      ) {
+        filter()
+        if (!s.editor && s.focus) {
+          alignFocus()
+          if (!s.details.has(s.focus)) retain(await api.detail(s.focus))
+        }
+      }
+      return
+    }
     const saved = session()
     model.historyView = null
     if (!saved) return load()
@@ -430,6 +466,7 @@ const historyWorkspace = (() => {
           ...initial(),
           ...saved.request,
           ...saved.position,
+          filtersOpen: !!saved.position.refine,
           selected: new Set(saved.position.selected),
           folded: new Set(saved.folded),
           pin: pinned ? comparisonPin(pinned) : null,
@@ -463,9 +500,16 @@ const historyWorkspace = (() => {
     reason = 'The branch was rewritten. Discard the old draft and refresh history.',
   ) {
     if (s.editor) {
+      s.staleHead = true
       s.review = null
       s.issue = reason
     } else reset()
+  }
+  function checkHead(branch, tip) {
+    if (s.data && (s.data.branch !== branch || s.data.head !== tip))
+      invalidate(
+        'The branch or tip changed. Your edits are intact. Check the current branch and tip before reviewing again.',
+      )
   }
   function reload(patch = {}, sourceName = '') {
     return run('Reading local history…', async () => {
@@ -609,7 +653,7 @@ const historyWorkspace = (() => {
     if (s.selectionView)
       return `<div class="graph-tools selection-tools">
         ${histButton('resumeGraph', 'Back to graph', 'previous', 'quiet')}
-        <form class="commit-search" id="commitSearch">${glyph('search')}<input type="search" id="historyQuery" aria-label="Search selected commits" maxlength="4096" placeholder="Search selected commits…" value="${escape(s.selectionView.search)}"></form>
+        <form class="commit-search" id="commitSearch">${glyph('search')}<input type="search" id="historyQuery" aria-label="Search selected commits" maxlength="4096" placeholder="Search selected commits…" title="Use ↑ and ↓ to inspect matches" value="${escape(s.selectionView.search)}"></form>
         ${histButton('copySelection', 'Copy selected IDs', 'copy', '', 'title="Copy IDs for all selected commits, including hidden rows"')}
       </div>`
     const hint =
@@ -620,7 +664,7 @@ const historyWorkspace = (() => {
         code: 'Exact text added or removed…',
       }[s.searchMode] || 'Search full history…'
     return `<div class="graph-tools"><label class="scope-control" title="Browse a branch, tag or backup">${icon('git-branch')}<select aria-label="History source" id="historyScope">${scopeOptions()}</select></label>
-    <form class="commit-search" id="commitSearch">${glyph('search')}<input type="search" aria-label="Search commits" id="historyQuery" maxlength="4096" placeholder="${hint}" title="${s.searchMode === 'loaded' ? 'Search loaded commits, people and refs' : hint}" value="${escape(s.search)}">
+    <form class="commit-search" id="commitSearch">${glyph('search')}<input type="search" aria-label="Search commits" id="historyQuery" maxlength="4096" placeholder="${hint}" title="${s.searchMode === 'loaded' ? 'Search loaded commits, people and refs · ↑ and ↓ inspect matches' : hint}" value="${escape(s.search)}">
       <select id="historySearchMode" aria-label="Search field" title="Search loaded commits or press Enter to search Git history">${htmlOptions(
         [
           ['loaded', 'Loaded'],
@@ -661,7 +705,91 @@ const historyWorkspace = (() => {
         ],
         s.order,
       )}</select>
+      ${histButton('filters', 'Filters', 'filter', 'quiet', 'aria-controls="historyFilters"')}
+    </div>
+    <div class="graph-tools history-filters" role="group" aria-label="Filter loaded commits" id="historyFilters" hidden>
+      <div class="filter-person">
+        <select id="historyRole" aria-label="Person and date to show" title="Filter and display the author or committer and their date">
+          <option value="author">Author</option><option value="committer">Committer</option>
+        </select>
+        <input type="search" id="historyPerson" aria-label="Filter by name or email" title="Match a name or email · ↑ and ↓ inspect matches" placeholder="Name or email" maxlength="4096" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="filter-days">
+        <label>From <input type="date" id="historyFrom" max="9999-12-31"></label>
+        <label>Through <input type="date" id="historyThrough" max="9999-12-31"></label>
+      </div>
+      <div class="filter-summary">
+        <div><span id="filteredCount" role="status"></span><span>${model.preferences.effective.dates === 'utc' ? 'UTC' : 'Local time'}</span></div>
+        ${histButton('resetFilters', 'Clear', 'x', 'quiet', 'aria-label="Clear person and date filters"')}
+      </div>
     </div>`
+  }
+  function updateFilters() {
+    const group = document.getElementById('historyFilters')
+    if (!group) return
+    const {
+      role = 'author',
+      person = '',
+      from = '',
+      through = '',
+    } = s.refine || {}
+    group.hidden = !s.filtersOpen
+    const toggle = document.querySelector('[data-h=filters]')
+    toggle.setAttribute('aria-expanded', String(s.filtersOpen))
+    toggle.toggleAttribute('data-active', hasCriteria(s.refine))
+    toggle.title = [
+      'Filter loaded commits by person and date',
+      person && (role === 'author' ? 'Author ' : 'Committer ') + person,
+      from && 'From ' + from,
+      through && 'Through ' + through,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const committer = role === 'committer'
+    document.getElementById('graphRole').textContent = committer
+      ? 'Committer'
+      : 'Author'
+    document.getElementById('graphDate').title = committer
+      ? 'Committer date'
+      : 'Author date'
+    for (const [id, value] of Object.entries({
+      historyRole: role,
+      historyPerson: person,
+      historyFrom: from,
+      historyThrough: through,
+    })) {
+      const input = document.getElementById(id)
+      if (input.value !== value) input.value = value
+    }
+    const count = document.getElementById('filteredCount')
+    count.textContent =
+      s.visible.length.toLocaleString() +
+      ' of ' +
+      s.data.rows.length.toLocaleString() +
+      ' loaded'
+    const inverted = !!(through && from > through)
+    for (const field of group.querySelectorAll('[type=date]'))
+      field.setAttribute(
+        'aria-invalid',
+        String(inverted || !field.validity.valid),
+      )
+  }
+  function readFilters() {
+    const role = document.getElementById('historyRole').value
+    const person = document.getElementById('historyPerson').value
+    const from = document.getElementById('historyFrom').value
+    const through = document.getElementById('historyThrough').value
+    s.refine =
+      person || from || through || role === 'committer'
+        ? { role, person, from, through }
+        : null
+    localFilter()
+  }
+  function personFilter(row, role) {
+    const email = role === 'author' ? row.email : row.committerEmail
+    const value = email || row[role]
+    if (!value || value.length > 4096 || /[\r\n]/.test(value)) return ''
+    return value
   }
   function renderWorkspace() {
     if (!model.repo)
@@ -698,11 +826,11 @@ const historyWorkspace = (() => {
     return `<div class="history-workspace">${searchView()}
       ${hint ? `<div class="history-hint">${icon('alert-circle')}${escape(hint)}</div>` : ''}
       ${s.checked ? `<div class="history-hint">${icon('shield-check')}<span>${escape(s.checked)}</span>${histIcon('hideChecks', 'Dismiss verification summary', 'x')}</div>` : ''}
-      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>PgUp PgDn</kbd> Page</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>S</kbd> Selected only</span> <span><kbd>${shortcutLabel('Z')}</kbd> Undo selection</span> <span><kbd>${shortcutLabel('C')}</kbd> Copy IDs</span> ${shortcutOwner('F') ? '' : `<span><kbd>${shortcutLabel('F')}</kbd> Search</span>`}${shortcutOwner('P') ? '' : `<span><kbd>${shortcutLabel('P')}</kbd> Go to</span>`} <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
+      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>PgUp PgDn</kbd> Page</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>S</kbd> Selected only</span> <span><kbd>${shortcutLabel('Z')}</kbd> Undo selection</span> <span><kbd>${shortcutLabel('C')}</kbd> Copy IDs</span> ${shortcutOwner('F') ? '' : `<span><kbd>${shortcutLabel('F')}</kbd> Search</span>`}${shortcutOwner('P') ? '' : `<span><kbd>${shortcutLabel('P')}</kbd> Go to</span>`} <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>Shift D</kbd> Compare with HEAD</span> <span><kbd>H</kbd> Go to HEAD</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
       ${s.query ? `<div class="history-hint">${glyph('search')}<span>Filtered history · ${escape({ follow: 'with renames', code: 'code changes', grep: 'messages' }[s.filter] || s.filter)} · ${escape(s.query)}</span>${['path', 'follow'].includes(s.filter) ? histButton('follow', s.filter === 'path' ? 'Follow renames' : 'Exact path', 'history', 'quiet') : ''}${histButton('resetSearch', 'Clear', 'x', 'quiet')}</div>` : ''}
       <div id="comparePin"></div>
       <div id="historySplit" class="history-split ${s.expanded ? 'expanded' : ''} ${s.editor ? 'editing' : ''}">
-        <section class="commit-list" aria-label="Commit graph"><div id="graphLabels" class="graph-labels"><span><button type="button" data-h="toggleVisible" role="checkbox" aria-checked="false"></button><span id="tracksLabel">Graph</span></span><span>${s.selectionView ? 'Selected commits' : 'Commit'}</span><span>Author</span><span>Date</span></div>
+        <section class="commit-list" aria-label="Commit graph"><div id="graphLabels" class="graph-labels"><span><button type="button" data-h="toggleVisible" role="checkbox" aria-checked="false"></button><span id="tracksLabel">Graph</span></span><span>${s.selectionView ? 'Selected commits' : 'Commit'}</span><span id="graphRole">Author</span><span id="graphDate">Date</span></div>
           <div class="graph-viewport" role="listbox" aria-label="Commits" aria-multiselectable="true" tabindex="0" id="graphViewport"><div id="graphContent"></div></div>
           <div id="graphFooter" class="graph-footer"></div></section>
         <div id="paneDivider" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="inspector"
@@ -756,7 +884,7 @@ const historyWorkspace = (() => {
     return `<svg class="graph-edges" width="${width}" height="${height}" fill="none" stroke-width="1.8" aria-hidden="true">${content}${point}</svg>`
   }
   function trackWidth() {
-    return Math.min(160, 26 + (s.layout.width - 1) * 19)
+    return Math.max(33, Math.min(160, 26 + (s.layout.width - 1) * 19))
   }
   function height() {
     return model.preferences.effective.density === 'compact' ? 36 : 42
@@ -766,6 +894,10 @@ const historyWorkspace = (() => {
       chosen = s.selected.has(row.id),
       active = s.focus === row.id
     const label = row.message || '(no subject)'
+    const committer = !s.selectionView && s.refine?.role === 'committer'
+    const name = committer ? row.committer : row.author
+    const email = committer ? row.committerEmail : row.email
+    const when = committer ? row.committed : row.date
     const valid = s.checks.get(row.id)
     const signature = row.signature
       ? `<span class="row-signed ${valid === true ? 'matches' : valid === false ? 'unchecked-key' : ''}" title="${escape(row.signature)} · ${valid === true ? 'Matches your saved key' : valid === false ? 'Could not verify with your saved key' : 'Signature present · verify in Details'}">${icon(valid === true ? 'shield-check' : valid === false ? 'alert-circle' : 'fingerprint')}</span>`
@@ -773,24 +905,29 @@ const historyWorkspace = (() => {
     const hidden = entry.hidden
       ? `<span class="row-gap" title="Some parents are outside the view">${entry.hidden}↘</span>`
       : ''
-    return `<div class="commit-row ${active ? 'focused' : ''} ${chosen ? 'selected' : ''}" data-oid="${row.id}" id="commit-${row.id}" role="option" aria-selected="${chosen}" aria-posinset="${index + 1}" aria-setsize="${s.visible.length}" aria-label="${escape(label + ', ' + row.author + ', ' + short(row.id))}">
+    return `<div class="commit-row ${active ? 'focused' : ''} ${chosen ? 'selected' : ''}" data-oid="${row.id}" id="commit-${row.id}" role="option" aria-selected="${chosen}" aria-posinset="${index + 1}" aria-setsize="${s.visible.length}" aria-label="${escape(label + ', ' + name + ', ' + short(row.id))}">
       <div class="row-left"><span class="row-check" data-check="${row.id}" title="Select commit · Shift for a range">${chosen ? icon('check') : ''}</span>${tracks(entry, height())}</div>
       <div class="subject"><bdi title="${escape(label)}">${escape(label)}</bdi><div class="row-meta"><code>${short(row.id)}</code>${signature}${hidden}${row.id === s.data.head ? '<span class="head-label">HEAD</span>' : ''}${refBadges(row, 2)}</div></div>
-      <div class="row-author" title="${escape(row.author + ' <' + row.email + '>')}">${avatar(row.author)}<bdi>${escape(row.author || 'Unknown')}</bdi></div>
-      <time title="${escape(date(row.date))}">${escape(date(row.date, true))}</time>
+      <div class="row-author" title="${escape(name + ' <' + email + '>')}">${avatar(name)}<bdi>${escape(name || 'Unknown')}</bdi></div>
+      <time title="${escape(date(when))}">${escape(date(when, true))}</time>
     </div>`
   }
   function selectedRows(state = s) {
     return state.data?.rows.filter((row) => state.selected.has(row.id)) || []
   }
+  function alignFocus() {
+    const index = s.entries.get(s.focus)?.index || 0
+    s.scroll = Math.max(0, (index - 2) * height())
+  }
   function showSelection(show) {
     if (show) {
       if (s.editor || !s.selected.size || s.selectionView) return
-      const { focus, anchor, scroll, laneStart } = s
+      const { focus, anchor, scroll, laneStart, returnFocus } = s
       s.selectionView = {
-        position: { focus, anchor, scroll, laneStart },
+        position: { focus, anchor, scroll, laneStart, returnFocus },
         search: '',
       }
+      s.returnFocus = ''
       s.laneStart = 0
     } else {
       if (!s.selectionView) return
@@ -806,7 +943,7 @@ const historyWorkspace = (() => {
     filter()
     if (show) {
       s.anchor = s.focus
-      s.scroll = Math.max(0, (s.entries.get(s.focus).index - 2) * height())
+      alignFocus()
     }
     render()
     document.querySelector('#graphViewport').focus({ preventScroll: true })
@@ -1096,6 +1233,14 @@ const historyWorkspace = (() => {
     if (!n) {
       viewport.removeAttribute('aria-activedescendant')
       const matches = s.data.rows.length || s.query
+      if (
+        !s.selectionView &&
+        s.refine?.through &&
+        s.refine.from > s.refine.through
+      ) {
+        list.innerHTML = `<div class="no-commits" role="alert">${glyph('filter')}<h3>Check date range</h3><p>Choose a start date on or before the end date.</p>${histButton('resetFilters', 'Clear person and date filters', 'x')}</div>`
+        return
+      }
       list.innerHTML = `<div class="no-commits">${icon('git-branch')}<h3>${matches ? 'No matching commits' : 'No commits here yet'}</h3><p>${s.selectionView ? 'Try another search within the selection.' : matches ? 'Try another search or clear your filters.' : 'Choose another ref or make a first commit with Git.'}</p>${matches ? histButton('clearFilters', 'Clear filters', 'refresh-cw') : ''}</div>`
       return
     }
@@ -1187,6 +1332,7 @@ const historyWorkspace = (() => {
     parent.style.setProperty('--tree-width', trackWidth() + 'px')
     parent.style.setProperty('--row-height', height() + 'px')
     mountDivider()
+    updateFilters()
     footer()
     positionGraph(viewport, false)
     viewport.addEventListener('contextmenu', (event) => {
@@ -1246,8 +1392,17 @@ const historyWorkspace = (() => {
     const children = s.children.get(row.id) || []
     const same =
       row.author === row.committer && row.email === row.committerEmail
-    const person = (name, email, time, role) =>
-      `<div class="person">${avatar(name)}<div><h3>${escape(name || 'Unknown')}</h3><bdi>${escape(email)}</bdi><p title="${escape(time)}">${role} ${escape(date(time))}</p></div></div>`
+    const person = (name, email, time, label, role) =>
+      `<div class="person">${avatar(name)}<div><h3>${escape(name || 'Unknown')}</h3><bdi>${escape(email)}</bdi><p title="${escape(time)}">${label} ${escape(date(time))}</p></div>${
+        !s.editor && !s.selectionView && personFilter(row, role)
+          ? histIcon(
+              'filterPerson',
+              'Filter loaded commits by ' + role + (email ? ' email' : ' name'),
+              'filter',
+              `data-role="${role}"`,
+            )
+          : ''
+      }</div>`
     const verified = s.checks.get(row.id)
     const warning = row.flags.filter((flag) =>
       ['legacy', 'lossy', 'truncated', 'malformed'].includes(flag),
@@ -1263,8 +1418,8 @@ const historyWorkspace = (() => {
       ${tags ? `<div class="detail-refs">${tags}</div>` : ''}
       ${body ? `<div class="commit-message" dir="auto">${escape(body)}</div>` : ''}
       ${warning.length ? `<p class="key-warning">Display may be incomplete · ${escape(warning.join(', '))} ${escape(row.encoding)}</p>` : ''}
-      <div class="persons">${person(row.author, row.email, row.date, same && row.date === row.committed ? 'Created' : 'Authored')}
-      ${same ? (row.date !== row.committed ? `<p class="same-person">Committed ${escape(date(row.committed))}</p>` : '') : person(row.committer, row.committerEmail, row.committed, 'Committed')}</div>
+      <div class="persons">${person(row.author, row.email, row.date, same && row.date === row.committed ? 'Created' : 'Authored', 'author')}
+      ${same ? (row.date !== row.committed ? `<p class="same-person">Committed ${escape(date(row.committed))}</p>` : '') : person(row.committer, row.committerEmail, row.committed, 'Committed', 'committer')}</div>
       <div class="signature-state ${verified ? 'is-verified' : ''}">${glyph(verified ? 'shield-check' : row.signature ? 'fingerprint' : 'lock-keyhole')}<div><strong>${row.signature ? escape(row.signature) + (verified ? ' · verified' : ' signature') : 'Unsigned'}</strong>
         ${row.signature ? `<p>${verified !== undefined ? (verified ? 'Matches your saved key.' : 'Could not verify with your saved key.') : 'Signature present. Not yet verified.'}</p>` : ''}</div><span class="grow"></span>
         ${row.signature ? (model.repo.profile ? histButton('verify', 'Verify', '', 'quiet') : button('profile', 'Set up key', null, 'quiet mini')) : histButton('sign', 'Sign', 'fingerprint', 'quiet')}</div>
@@ -1319,7 +1474,11 @@ const historyWorkspace = (() => {
       ${view}`
     if (s.tab === 'files' && s.comparison) diffViewer.mount(s.comparison)
   }
-  function refresh({ reveal = false, focus = false } = {}) {
+  function refresh({
+    reveal = false,
+    focus = false,
+    keepInspector = false,
+  } = {}) {
     const split = document.querySelector('#historySplit')
     if (!split || !s.data) return
     if (
@@ -1328,6 +1487,7 @@ const historyWorkspace = (() => {
     ) {
       split.classList.toggle('expanded', s.expanded)
       split.classList.toggle('editing', !!s.editor)
+      keepInspector = false
       sizeInspector()
     }
     split
@@ -1336,7 +1496,7 @@ const historyWorkspace = (() => {
     const viewport = split.querySelector('#graphViewport')
     footer()
     positionGraph(viewport, reveal)
-    inspector()
+    if (!keepInspector) inspector()
     if (focus) viewport.focus({ preventScroll: true })
   }
   function positionGraph(viewport, reveal) {
@@ -1391,6 +1551,7 @@ const historyWorkspace = (() => {
         const target = [...pane.querySelectorAll('button')].find(
           ({ dataset }) =>
             dataset.h === focus.h &&
+            dataset.role === focus.role &&
             dataset.id === focus.id &&
             dataset.action === focus.action,
         )
@@ -1408,8 +1569,9 @@ const historyWorkspace = (() => {
       update()
     }, 85)
   }
-  function focusRow(id, select = false, range = false) {
+  function focusRow(id, { select = false, range = false, focus = true } = {}) {
     if (!s.entries.has(id) || s.editor) return
+    s.returnFocus = ''
     if (select || range) {
       const anchor = s.entries.has(s.anchor) ? s.anchor : s.focus
       if (!range || !s.selectionView) {
@@ -1439,17 +1601,26 @@ const historyWorkspace = (() => {
       s.laneStart = Math.floor(column / 9) * 9
       filter()
     }
-    refresh({ reveal: true, focus: true })
+    refresh({ reveal: true, focus })
     detailSoon()
   }
+  function enterGraph() {
+    const viewport = document.getElementById('graphViewport')
+    if (!s.focus || s.editor) return
+    s.returnFocus = ''
+    s.anchor = s.focus
+    s.range = null
+    positionGraph(viewport, true)
+    viewport.focus({ preventScroll: true })
+  }
   function localFilter() {
+    const previous = s.focus
+    if (!s.editor) s.returnFocus ||= previous
     s.range = null
     filter()
-    const viewport = document.querySelector('#graphViewport')
-    if (viewport) viewport.scrollTop = 0
-    s.scroll = 0
-    refresh()
-    detailSoon()
+    updateFilters()
+    refresh({ reveal: true, keepInspector: previous === s.focus })
+    if (previous !== s.focus) detailSoon()
   }
   function jump(id) {
     if (s.editor || !s.byId.has(id))
@@ -1470,6 +1641,8 @@ const historyWorkspace = (() => {
   function clearLocalFilters() {
     s.search = s.query
     s.type = 'all'
+    s.refine = null
+    s.filtersOpen = false
     s.searchMode = s.filter || 'loaded'
     s.range = null
   }
@@ -1482,7 +1655,7 @@ const historyWorkspace = (() => {
     }
     return reload({ scope: id, order: 'topo', filter: 'path', query: path })
   }
-  async function finder(tab) {
+  async function finder(tab, positions) {
     if (tab !== 'actions' && model.repo && !s.data)
       await run('Reading local history…', open)
     const row = current()
@@ -1493,17 +1666,23 @@ const historyWorkspace = (() => {
       }
       if (s.data && model.page === 'history') callback(value)
     }
-    historyFinder.open(tab, {
-      data: s.data,
-      row,
-      refName,
-      date,
-      jump: inHistory(jump),
-      compare: inHistory((id) =>
-        openFiles(false, { target: s.data.head, base: id, comparing: true }),
-      ),
-      trace: inHistory((path) => trace(row.id, path)),
-    })
+    historyFinder.open(
+      tab,
+      {
+        data: s.data,
+        loadJump:
+          model.repo && !s.data ? (saved) => finder('jump', saved) : null,
+        row,
+        refName,
+        date,
+        jump: inHistory(jump),
+        compare: inHistory((id) =>
+          openFiles(false, { target: s.data.head, base: id, comparing: true }),
+        ),
+        trace: inHistory((path) => trace(row.id, path)),
+      },
+      positions,
+    )
   }
   function menuFor(id, point) {
     const viewport = document.querySelector('#graphViewport')
@@ -1521,7 +1700,7 @@ const historyWorkspace = (() => {
     const range = !s.selectionView && anchor !== id && s.entries.has(anchor)
     showCommitMenu(viewport, s, point, range, (action) => {
       if (action === 'toggle' || action === 'range')
-        return focusRow(id, true, action === 'range')
+        return focusRow(id, { select: true, range: action === 'range' })
       if (action === 'editOne') return openEditor(false, false)
       command(action)
     })
@@ -1567,14 +1746,14 @@ const historyWorkspace = (() => {
       changedDraft()
     })
   }
-  async function compareBackup(tip) {
-    // The open graph may be filtered or have an active draft. Read HEAD
-    // independently in that case, without retargeting any existing work.
-    let head
-    if (!s.data) {
-      await open()
-      head = s.data.head
-    } else {
+  async function compareBackup(tip, otherTip) {
+    // An open graph can be filtered or have an active draft. Read HEAD
+    // independently only when it is one of the comparison endpoints.
+    const hadGraph = !!s.data
+    // Resolve a changed display time zone before installing the new comparison.
+    await open()
+    let target = otherTip || s.data.head
+    if (!otherTip && hadGraph) {
       const page = await api.graph({
         scope: 'head',
         order: 'topo',
@@ -1583,15 +1762,21 @@ const historyWorkspace = (() => {
         offset: 0,
         snapshot: '',
       })
-      head = page.head
+      target = page.head
     }
-    if (!head)
+    if (!target)
       throw new Error('HEAD has no commit to compare with this backup.')
     const comparison = await diffViewer.load(
       s,
-      { id: head, parents: [] },
+      { id: target, parents: [] },
       null,
-      { base: tip, target: head, comparing: true, backup: tip },
+      {
+        base: tip,
+        target,
+        comparing: true,
+        backup: tip,
+        bothBackups: !!otherTip,
+      },
     )
     s.comparison = comparison
     s.tab = 'files'
@@ -1616,15 +1801,26 @@ const historyWorkspace = (() => {
     ) {
       s.tab = 'files'
       inspector()
+      patchTarget()?.focus({ preventScroll: true })
       return
     }
-    return run('Reading changes…', async () => {
-      const next = await diffViewer.load(s, target, selected, options)
-      s.comparison = next
-      s.tab = 'files'
-      s.issue = ''
-      s.expanded = true
-    })
+    return run(
+      'Reading changes…',
+      async () => {
+        const next = await diffViewer.load(s, target, selected, options)
+        s.comparison = next
+        s.tab = 'files'
+        s.issue = ''
+        s.expanded = true
+      },
+      { focusDiff: true },
+    )
+  }
+  function patchTarget() {
+    return (
+      content.querySelector('#patchView .patch') ||
+      content.querySelector('#inspector [data-h=expand]')
+    )
   }
   async function copy(value, label) {
     await api.copy(value)
@@ -1662,6 +1858,33 @@ const historyWorkspace = (() => {
         )
       case 'tree':
         return finder('tree')
+      case 'filters':
+        s.filtersOpen = !s.filtersOpen || s.expanded
+        s.expanded = false
+        updateFilters()
+        refresh({ reveal: true, keepInspector: true })
+        if (s.filtersOpen) document.getElementById('historyPerson').focus()
+        else document.querySelector('[data-h=filters]').focus()
+        break
+      case 'filterPerson': {
+        const role = button.dataset.role
+        const person = personFilter(row, role)
+        if (!person || s.selectionView || s.editor) return
+        s.refine = { from: '', through: '', ...s.refine, role, person }
+        s.filtersOpen = true
+        s.expanded = false
+        localFilter()
+        const input = document.getElementById('historyPerson')
+        input.focus()
+        input.select()
+        break
+      }
+      case 'resetFilters':
+        s.refine = null
+        s.filtersOpen = true
+        localFilter()
+        document.getElementById('historyPerson').focus()
+        break
       case 'reflog':
         return finder('events')
       case 'trace':
@@ -1775,6 +1998,20 @@ const historyWorkspace = (() => {
         break
       case 'jump':
         return jump(button.dataset.id)
+      case 'head':
+        if (!s.data.head || s.editor) return
+        if (s.byId.has(s.data.head)) return jump(s.data.head)
+        return reload({ scope: 'head', query: '', filter: '' }).then(() => {
+          if (!model.error && model.page === 'history') enterGraph()
+        })
+      case 'compareHead':
+        if (s.data.head && row && s.data.head !== row.id && !s.editor)
+          return openFiles(false, {
+            base: row.id,
+            target: s.data.head,
+            comparing: true,
+          })
+        break
       case 'dismiss':
         s.issue = ''
         inspector()
@@ -1785,13 +2022,13 @@ const historyWorkspace = (() => {
         break
       case 'clearFilters':
         if (s.selectionView) s.selectionView.search = ''
-        else if (s.query && s.type === 'all')
+        else if (s.query && s.type === 'all' && !hasCriteria(s.refine))
           return reload({ query: '', filter: '' })
         else clearLocalFilters()
         filter()
         s.scroll = 0
         render()
-        document.querySelector('#graphViewport').focus({ preventScroll: true })
+        enterGraph()
         detailSoon()
         break
       case 'resetSearch':
@@ -1804,6 +2041,8 @@ const historyWorkspace = (() => {
       case 'discardEdit':
         return run('Closing editor…', async () => {
           if (!(await discard())) return
+          if (s.staleHead)
+            return load(false, { scope: 'head', query: '', filter: '' })
           s.editor = null
           s.review = null
           s.tab = 'details'
@@ -1814,12 +2053,13 @@ const historyWorkspace = (() => {
           changedDraft()
           detailSoon()
         })
-      case 'previewEdit':
+      case 'previewEdit': {
+        const request = historyEditor.prepare(s, inspector)
+        if (!request) return
         return run(
           'Checking every affected commit…',
           async () => {
             s.review = null
-            const request = historyEditor.request(s)
             resetPlan()
             const result = await api.previewEdits(request)
             adopt(result)
@@ -1829,6 +2069,7 @@ const historyWorkspace = (() => {
           },
           { focusPlan: true },
         )
+      }
       case 'backEdit':
         s.review = null
         inspector()
@@ -1866,13 +2107,13 @@ const historyWorkspace = (() => {
   function click(event) {
     const row = event.target.closest('[data-oid]')
     if (row) {
-      focusRow(
-        row.dataset.oid,
-        !!event.target.closest('[data-check]') ||
+      focusRow(row.dataset.oid, {
+        select:
+          !!event.target.closest('[data-check]') ||
           event.ctrlKey ||
           event.metaKey,
-        event.shiftKey,
-      )
+        range: event.shiftKey,
+      })
       return true
     }
     const el = event.target.closest('button[data-h]')
@@ -1883,6 +2124,8 @@ const historyWorkspace = (() => {
     return false
   }
   function input(el) {
+    if (['historyPerson', 'historyFrom', 'historyThrough'].includes(el.id))
+      return readFilters()
     if (el.id === 'historyQuery') {
       if (s.selectionView) s.selectionView.search = el.value
       else s.search = el.value
@@ -1901,6 +2144,8 @@ const historyWorkspace = (() => {
   }
   function change(el) {
     switch (el.id) {
+      case 'historyRole':
+        return readFilters()
       case 'historyScope':
         return reload(
           { scope: el.value, query: '', filter: '' },
@@ -1923,6 +2168,7 @@ const historyWorkspace = (() => {
         s.searchMode = el.value
         s.range = null
         filter()
+        if (!s.editor) alignFocus()
         render()
         document.querySelector('#historyQuery')?.focus()
         detailSoon()
@@ -1948,8 +2194,7 @@ const historyWorkspace = (() => {
   function submit(form) {
     if (form.id === 'commitSearch') {
       if (s.selectionView || s.searchMode === 'loaded') {
-        document.querySelector('#graphViewport')?.focus()
-        return
+        return enterGraph()
       }
       const query = ['path', 'follow', 'code'].includes(s.searchMode)
         ? s.search
@@ -2028,6 +2273,27 @@ const historyWorkspace = (() => {
       showSelection(false)
       return true
     }
+    if (
+      !s.editor &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      s.focus &&
+      (event.target.id === 'historyPerson' ||
+        (event.target.id === 'historyQuery' &&
+          (s.selectionView || s.searchMode === 'loaded')))
+    ) {
+      if (event.key === 'Enter') {
+        enterGraph()
+        return true
+      }
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        const index = s.entries.get(s.focus).index
+        const next = s.visible[index + (event.key === 'ArrowUp' ? -1 : 1)]
+        if (next) focusRow(next.id, { focus: false })
+        return true
+      }
+    }
     if (event.target.closest?.('input,select,textarea,[contenteditable]'))
       return false
     const graph = event.target.id === 'graphViewport'
@@ -2063,7 +2329,11 @@ const historyWorkspace = (() => {
       if (!event.repeat) showSelection(!s.selectionView)
       return true
     }
-    if (mod || s.editor || !s.visible.length) return false
+    if (!mod && !s.editor && graph && s.data.head && event.key === 'h') {
+      if (!event.repeat) command('head')
+      return true
+    }
+    if (mod || s.editor || s.expanded || !s.visible.length) return false
     if (
       event.target.id === 'graphViewport' &&
       (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))
@@ -2091,13 +2361,15 @@ const historyWorkspace = (() => {
     }
     if (Object.hasOwn(moves, event.key)) {
       const next = Math.max(0, Math.min(s.visible.length - 1, moves[event.key]))
-      focusRow(s.visible[next].id, false, event.shiftKey)
+      focusRow(s.visible[next].id, { range: event.shiftKey })
       return true
     }
     if (event.key === ' ' && event.target.id === 'graphViewport')
-      focusRow(s.focus, true, event.shiftKey)
+      focusRow(s.focus, { select: true, range: event.shiftKey })
     else if (event.key === 'e') openEditor()
-    else if (event.key === 'd') openFiles()
+    else if (graph && event.shiftKey && letter === 'd') {
+      if (!event.repeat) command('compareHead')
+    } else if (event.key === 'd') openFiles()
     else if (event.key === 'p' && event.target.id === 'graphViewport')
       command('pin')
     else if (
@@ -2133,10 +2405,12 @@ const historyWorkspace = (() => {
     changedDraft,
     branchCreated,
     compareBackup,
+    patchTarget,
     snapshot: () => historyEditor.snapshot(s),
     session,
     restoreDraft,
     savedProfileChanged,
+    checkHead,
     identities: (match) => signingKeys.identities(s.data?.rows || [], match),
     invalidate,
     hasEditor: () => !!s.editor,

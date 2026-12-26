@@ -46,6 +46,13 @@ const signingKeys = (() => {
       !identityIssue(name, email) && !name.includes('�') && !email.includes('�')
     )
   }
+  function trimIdentity(name, email) {
+    const strip = (value) =>
+      value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+    const trimmed = { name: strip(name), email: strip(email) }
+    if (trimmed.name === name && trimmed.email === email) return null
+    return usableIdentity(trimmed.name, trimmed.email) ? trimmed : null
+  }
   function uid(key, email) {
     if (key?.source && isSSH(key)) return null
     const labels = key?.label?.split('\n') || []
@@ -64,21 +71,28 @@ const signingKeys = (() => {
       .map((label) => uid({ label }))
       .filter(Boolean)
   }
-  // History replaces its row array on refresh or pagination. Reuse the
-  // current tally while the same profile is edited, tested or redisplayed.
+  // Index both roles together. Changing the rule only rebuilds the picker,
+  // and typing in either field never has to scan the loaded graph.
   const tallies = new WeakMap()
-  function identities(rows, match) {
-    const cached = tallies.get(rows)
-    if (cached && cached.match === match && cached.length === rows.length)
-      return cached.values
-    const byName = new Map()
-    function add(name, email) {
+  const breakdowns = new WeakMap()
+  function tally(rows) {
+    const counts = new Map()
+    // Keep insertion order per role as the tie-breaker in the picker.
+    const order = { author: [], committer: [], either: [] }
+    function person(name, email) {
       if (!name || !email) return
       const id = name + '\0' + email
-      const existing = byName.get(id)
-      if (existing) existing.count++
-      else if (usableIdentity(name, email))
-        byName.set(id, { name, email, count: 1 })
+      let entry = counts.get(id)
+      if (!entry && usableIdentity(name, email)) {
+        entry = { name, email, author: 0, committer: 0, either: 0 }
+        counts.set(id, entry)
+      }
+      return entry
+    }
+    function add(entry, rule) {
+      if (!entry) return
+      if (!entry[rule]) order[rule].push(entry)
+      entry[rule]++
     }
     for (const row of rows) {
       if (
@@ -87,18 +101,41 @@ const signingKeys = (() => {
         )
       )
         continue
-      if (match !== 'committer') add(row.author, row.email)
-      if (
-        match !== 'author' &&
-        (match === 'committer' ||
-          row.committer !== row.author ||
-          row.committerEmail !== row.email)
-      )
-        add(row.committer, row.committerEmail)
+      const author = person(row.author, row.email)
+      const committer =
+        row.author === row.committer && row.email === row.committerEmail
+          ? author
+          : person(row.committer, row.committerEmail)
+      add(author, 'author')
+      add(committer, 'committer')
+      add(author, 'either')
+      if (committer !== author) add(committer, 'either')
     }
-    const values = [...byName.values()].sort((a, b) => b.count - a.count)
-    tallies.set(rows, { length: rows.length, match, values })
+    return { length: rows.length, counts, order }
+  }
+  function identities(rows, match = 'either') {
+    let cached = tallies.get(rows)
+    if (!cached || cached.length !== rows.length) {
+      cached = tally(rows)
+      tallies.set(rows, cached)
+    }
+    if (cached.match === match) return cached.values
+    const values = cached.order[match].map((entry) => ({
+      name: entry.name,
+      email: entry.email,
+      count: entry[match],
+    }))
+    values.sort((a, b) => b.count - a.count)
+    cached.match = match
+    cached.values = values
+    breakdowns.set(values, cached.counts)
     return values
+  }
+  function matchCounts(history, name, email) {
+    const entry = breakdowns.get(history)?.get(name + '\0' + email)
+    if (!entry) return
+    const { author, committer, either } = entry
+    return { author, committer, either }
   }
   function sources(keys, history) {
     const options = new Map()
@@ -129,6 +166,23 @@ const signingKeys = (() => {
     return /^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$/.test(hex)
       ? hex.toUpperCase()
       : ''
+  }
+  function profileChanges(draft, original) {
+    if (!original || draft.conflict) return []
+    const changes = ['name', 'email', 'match'].filter(
+      (field) => draft[field] !== original[field],
+    )
+    // Only a saved profile can supply a trusted local signer. The starting
+    // values of a new draft are for comparing identity fields only.
+    if (original.fingerprint) {
+      const ssh = original.fingerprint.startsWith('SHA256:')
+      if (
+        draft.mode !== (ssh ? 'ssh-keep' : 'keep') ||
+        fingerprint(draft.fingerprint, ssh) !== original.fingerprint
+      )
+        changes.push('key')
+    }
+    return changes
   }
   function source(key) {
     return {
@@ -177,6 +231,9 @@ const signingKeys = (() => {
     identities,
     sources,
     identityIssue,
+    trimIdentity,
+    matchCounts,
+    profileChanges,
     fingerprint,
     source,
     search,
@@ -198,23 +255,25 @@ function identityPicker() {
   const history = historyWorkspace.identities(model.draft.match)
   let list = signingIdentities.get(model.draft)
   if (!list || list.history !== history || list.keys !== model.keys) {
-    const counts = new Map(),
-      names = new Set(),
+    const names = new Set(),
       emails = new Set()
-    for (const { name, email, count } of history) {
-      counts.set(name + '\0' + email, count)
+    for (const { name, email } of history) {
       names.add(name)
       emails.add(email)
     }
     list = {
+      initial: list?.initial,
       options: signingKeys.sources(model.keys, history),
       history,
       keys: model.keys,
-      counts,
       names,
       emails,
     }
     signingIdentities.set(model.draft, list)
+  }
+  if (!model.repo.profile && !model.busy && !model.draft.dirty) {
+    const { name, email, match } = model.draft
+    list.initial = { name, email, match }
   }
   const { options } = list
   if (!options.length) return ''
@@ -257,13 +316,31 @@ function chooseIdentity(index) {
 }
 function identityMatches() {
   const d = model.draft
+  const { history, names, emails, initial } = signingIdentities.get(d)
+  const saved = model.repo.profile
+  const changes = signingKeys.profileChanges(d, saved || initial)
+  const review = changes.length
+    ? `<button type="button" class="link" data-signing="review" aria-haspopup="dialog">Review ${saved ? 'profile' : 'identity'} edits (${changes.length})</button>`
+    : saved && d.dirty && !d.conflict
+      ? '<span>Draft matches the saved profile.</span>'
+      : ''
   const issue = signingKeys.identityIssue(d.name, d.email)
-  if (issue)
-    return `<span class="${!d.name || !d.email ? '' : 'match-none'}">${issue}</span>`
-  const { counts, names, emails } = signingIdentities.get(d)
-  if (!counts.size)
-    return 'Name and email must both match exactly. Load commits in History to see a count.'
-  const count = counts.get(d.name + '\0' + d.email) || 0
+  if (issue) {
+    const fix = signingKeys.trimIdentity(d.name, d.email)
+      ? '<button type="button" class="link" data-signing="trim">Trim extra whitespace</button>'
+      : ''
+    return `<span class="${!d.name || !d.email ? '' : 'match-none'}">${issue}</span>${fix}${review}`
+  }
+  const counts = signingKeys.matchCounts(history, d.name, d.email)
+  if (!history.length && !counts)
+    return (
+      '<span>Name and email must both match exactly. Load commits in History to see a count.</span>' +
+      review
+    )
+  const count = counts?.[d.match] || 0
+  const breakdown = counts
+    ? `<span class="match-counts" title="Either counts each commit once, even when both roles match.">Author ${counts.author.toLocaleString()} · Committer ${counts.committer.toLocaleString()} · Either ${counts.either.toLocaleString()}</span>`
+    : ''
   const sameEmail = !count && emails.has(d.email)
   const sameName = !count && !sameEmail && names.has(d.name)
   const nearby =
@@ -271,7 +348,7 @@ function identityMatches() {
       ? `<button type="button" class="link" data-signing="${sameEmail ? 'email' : 'name'}" aria-haspopup="dialog">See other ${sameEmail ? 'names for this email' : 'emails for this name'}</button>`
       : ''
   return `<strong class="${count ? 'match-some' : 'match-none'}">${count.toLocaleString()} loaded commit${count === 1 ? '' : 's'} match${count === 1 ? 'es' : ''}</strong>
-  <span>Both fields must match exactly. Preview checks the full branch.</span>${nearby}`
+  ${breakdown}<span>Both fields must match exactly. Preview checks the full branch.</span>${nearby}${review}`
 }
 function currentKey() {
   const ssh = signerIsSSH()
@@ -298,8 +375,7 @@ function refreshSigningFields(field) {
       !signingKeys.fingerprint(field.value, signerIsSSH())
   }
   form.querySelector('#keyInfo').innerHTML = keyInformation()
-  if (field.name === 'name' || field.name === 'email')
-    form.querySelector('#identityMatches').innerHTML = identityMatches()
+  form.querySelector('#identityMatches').innerHTML = identityMatches()
 }
 function useSigningKey(key, automatic = false) {
   const d = model.draft
@@ -595,17 +671,21 @@ function signingFields() {
   </div>`
 }
 
+function rememberSigner() {
+  const d = model.draft
+  previousSigner.set(d, {
+    mode: d.mode,
+    fingerprint: d.fingerprint,
+    saved: JSON.stringify(model.repo.profile),
+  })
+  if (!signerIsSSH()) d.gpgMode = d.mode
+}
+
 function selectKeyType(method) {
   const d = model.draft
   if ((method === 'ssh') === signerIsSSH()) return
   const previous = previousSigner.get(d)
-  const saved = JSON.stringify(model.repo.profile)
-  previousSigner.set(d, {
-    mode: d.mode,
-    fingerprint: d.fingerprint,
-    saved,
-  })
-  if (!signerIsSSH()) d.gpgMode = d.mode
+  rememberSigner()
   d.mode = method === 'ssh' ? 'ssh-select' : d.gpgMode || 'auto'
   d.fingerprint = ''
   if (previous) {
@@ -614,7 +694,8 @@ function selectKeyType(method) {
     if (previous.mode === 'keep' && d.gpgMode !== 'keep') d.mode = 'select'
     if (
       method === 'ssh' &&
-      (previous.mode !== 'ssh-keep' || previous.saved === saved)
+      (previous.mode !== 'ssh-keep' ||
+        previous.saved === JSON.stringify(model.repo.profile))
     )
       d.mode = previous.mode
   } else {
@@ -636,19 +717,33 @@ function selectKeyType(method) {
 // local and pressing Enter cannot submit the profile or start a signing test.
 function signingControl(button) {
   const kind = button.dataset.signing
+  if (kind === 'trim') {
+    const d = model.draft
+    const trimmed = signingKeys.trimIdentity(d.name, d.email)
+    if (!trimmed) return
+    const target = trimmed.name !== d.name ? '#identityName' : '#identityEmail'
+    Object.assign(d, trimmed)
+    markDraftEdited()
+    render()
+    content.querySelector(target).focus()
+    announce('Removed leading and trailing whitespace from the identity.')
+    return
+  }
   const dialog = document.createElement('dialog')
   dialog.id = 'signingDialog'
   dialog.setAttribute('aria-labelledby', 'signingTitle')
   const key = kind === 'keys' || kind === 'keyEmail'
   const compare = kind === 'compare'
   const method = signerIsSSH() ? 'SSH' : 'OpenPGP'
-  const title = compare
-    ? 'Compare fingerprint'
-    : key
-      ? 'Choose an ' + method + ' key'
-      : kind === 'userIds'
-        ? 'Choose an OpenPGP user ID'
-        : 'Choose a commit identity'
+  const title =
+    {
+      review: model.repo.profile
+        ? 'Review profile edits'
+        : 'Review identity edits',
+      compare: 'Compare fingerprint',
+      userIds: 'Choose an OpenPGP user ID',
+    }[kind] ||
+    (key ? 'Choose an ' + method + ' key' : 'Choose a commit identity')
   dialog.innerHTML = `<div class="modal-head"><h2 id="signingTitle">${title}</h2><button type="button" aria-label="Close" class="icon-button">${icon('x')}</button></div>`
   button.form.after(dialog)
   dialog.querySelector('button').addEventListener('click', () => dialog.close())
@@ -661,12 +756,109 @@ function signingControl(button) {
     }
   })
   if (compare) compareFingerprint(dialog)
+  else if (kind === 'review') reviewSigningEdits(dialog)
   else signingResults(dialog, kind)
   dialog.showModal()
   dialog.querySelector('input').focus()
   dialog
     .querySelector('[aria-selected="true"]')
     ?.scrollIntoView({ block: 'nearest' })
+}
+
+function reviewSigningEdits(dialog) {
+  const d = model.draft
+  const saved = model.repo.profile
+  const original = saved || signingIdentities.get(d).initial
+  const changes = signingKeys.profileChanges(d, original)
+  const fields = {
+    name: ['Name', '#identityName'],
+    email: ['Email', '#identityEmail'],
+    match: ['Match rule', '#matchField'],
+    key: ['Key and source', '#localKey'],
+  }
+  function value(field, profile) {
+    if (field === 'match')
+      return {
+        author: 'Author',
+        committer: 'Committer',
+        either: 'Author or committer',
+      }[profile.match]
+    if (field !== 'key')
+      return profile[field]
+        ? `<bdi>${escape(profile[field])}</bdi>`
+        : '<em>Empty</em>'
+    const source =
+      profile === saved || ['keep', 'ssh-keep'].includes(profile.mode)
+        ? saved.program
+        : {
+            auto: 'Discover GnuPG automatically',
+            pick: profile.picked,
+            select: 'GnuPG executable needed',
+            'ssh-select': 'Local SSH key needed',
+          }[profile.mode] || signingKeys.source({ source: profile.mode })
+    return `<code>${escape(profile.fingerprint || 'No fingerprint')}</code><bdi>${escape(source)}</bdi>`
+  }
+  const from = saved ? 'Saved profile' : 'Starting values'
+  dialog.setAttribute('aria-describedby', 'reviewIntro')
+  dialog.insertAdjacentHTML(
+    'beforeend',
+    `<p id="reviewIntro">Select fields to restore in this draft. Unchecked fields stay as edited.</p>
+    <div class="signing-review"><table>
+      <thead><tr><th scope="col">Restore</th><th scope="col">${from}</th><th scope="col">Draft</th></tr></thead>
+      <tbody>${changes
+        .map(
+          (field) => `<tr>
+        <th scope="row"><label><input type="checkbox" value="${field}" aria-describedby="original-${field} draft-${field}">${fields[field][0]}</label></th>
+        <td id="original-${field}"><span class="sr-only">${from} </span>${value(field, original)}</td>
+        <td id="draft-${field}"><span class="sr-only">Draft </span>${value(field, d)}</td>
+      </tr>`,
+        )
+        .join('')}</tbody>
+    </table></div>
+    <div class="signing-pager"><div class="grow"></div><button type="button" class="button quiet" id="cancelRestore">Cancel</button>
+      <button type="button" class="button primary" id="restoreFields" disabled>Restore selected</button></div>`,
+  )
+  const restore = dialog.querySelector('#restoreFields')
+  dialog
+    .querySelector('#cancelRestore')
+    .addEventListener('click', () => dialog.close())
+  dialog.addEventListener('change', () => {
+    restore.disabled = !dialog.querySelector('input:checked')
+  })
+  restore.addEventListener('click', () => {
+    if (
+      !dialog.open ||
+      model.busy ||
+      model.draft !== d ||
+      model.repo.profile !== saved ||
+      d.conflict
+    )
+      return
+    const selected = changes.filter(
+      (field) => dialog.querySelector(`input[value="${field}"]`).checked,
+    )
+    if (!selected.length) return
+    for (const field of selected) {
+      if (field !== 'key') d[field] = original[field]
+      else {
+        // Restore both parts of the saved binding together, never a path
+        // from an import, an old draft or the displayed program label.
+        const ssh = saved.fingerprint.startsWith('SHA256:')
+        if (ssh !== signerIsSSH()) rememberSigner()
+        d.mode = ssh ? 'ssh-keep' : 'keep'
+        d.fingerprint = saved.fingerprint
+      }
+    }
+    dialog.close()
+    markDraftEdited()
+    render()
+    content.querySelector(fields[selected[0]][1]).focus()
+    announce(
+      'Restored ' +
+        selected.map((field) => fields[field][0]).join(', ') +
+        ' in this draft.',
+    )
+  })
 }
 
 function compareFingerprint(dialog) {

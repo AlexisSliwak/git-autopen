@@ -418,6 +418,74 @@
 .selection-tools .button.mini.quiet {
   color: var(--accent);
 }
+.graph-tools [data-h='filters'] {
+  height: 34px;
+  flex: none;
+}
+#historyKind,
+#historyOrder {
+  flex-shrink: 0;
+}
+.graph-tools [data-h='filters']:is([aria-expanded='true'], [data-active]) {
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+.graph-tools [data-h='filters'][data-active]::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+}
+.history-filters {
+  padding-top: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.filter-person,
+.filter-days,
+.filter-summary,
+.history-filters label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  color: var(--muted);
+  font: inherit;
+}
+.filter-person {
+  flex: 1 1 205px;
+  min-width: 0;
+  gap: 0;
+}
+.filter-person select {
+  border-radius: 6px 0 0 6px;
+  background: var(--inset);
+}
+.filter-person input {
+  flex: 1;
+  border-radius: 0 6px 6px 0;
+  margin-left: -1px;
+}
+.filter-person :focus {
+  z-index: 1;
+}
+.history-filters input[aria-invalid='true'] {
+  border-color: var(--red);
+}
+.filter-days {
+  flex-wrap: wrap;
+}
+.filter-summary > div {
+  display: grid;
+  gap: 1px;
+  font-size: 11px;
+}
+#filteredCount {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
 .history-hint {
   flex: none;
   color: var(--muted);
@@ -1142,6 +1210,15 @@
 .person {
   align-items: flex-start;
   gap: 11px;
+  position: relative;
+}
+.person:has([data-h='filterPerson']) :is(h3, bdi) {
+  display: block;
+  padding-right: 30px;
+}
+.person [data-h='filterPerson'] {
+  position: absolute;
+  right: 0;
 }
 .person + .person {
   margin-top: 14px;
@@ -2359,7 +2436,13 @@
     padding-inline: 12px;
   }
   .scope-control {
-    max-width: 162px;
+    max-width: 140px;
+  }
+  .filter-days input {
+    padding-inline: 6px;
+  }
+  .filter-summary .button.mini {
+    padding-inline: 4px;
   }
   .history-hint {
     padding-inline: 12px;

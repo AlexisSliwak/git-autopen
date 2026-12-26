@@ -2,6 +2,9 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const {
   search,
+  filterResults,
+  matchCursor,
+  nearbyFiles,
   followPath,
   sourceLines,
   findLines,
@@ -53,6 +56,53 @@ test('large result pages stay bounded even when the chosen row is on the last pa
     assert.equal(first % 120, 0)
     assert.ok(rows.slice(first, first + 120).includes(rows[index]))
   }
+})
+
+test('Go to and Actions narrow the same query without invoking a destination', () => {
+  const rows = [
+    { kind: 'commit', label: 'History search' },
+    { kind: 'tag', label: 'history', ref: 'refs/tags/history' },
+    { kind: 'annotated', label: 'history-v2', ref: 'refs/tags/history-v2' },
+    ...[
+      'Recent repository',
+      'History',
+      'Workspace',
+      'Settings',
+      'History guide',
+    ].map((kind) => ({ kind, label: 'History', open: assert.fail })),
+  ]
+  const found = search(rows, 'history')
+  const scope = (group) => filterResults(found, 'jump', group)
+  assert.deepEqual(scope('commit').hits, [rows[0]])
+  assert.deepEqual(scope('ref').hits, [rows[1], rows[2]])
+  assert.deepEqual(scope('recent').hits, [rows[3]])
+  assert.deepEqual(scope('action').hits, [rows[4], rows[5]])
+  assert.deepEqual(scope('Settings').hits, [rows[6]])
+  assert.deepEqual(scope('History guide').hits, [rows[7]])
+  assert.equal(scope('ref').counts.get('action'), 2)
+  assert.equal(scope('commit').counts.get(''), rows.length)
+  assert.deepEqual(filterResults(found, 'actions', 'History').hits, [rows[4]])
+  assert.deepEqual(filterResults(found, 'refs', 'tag').hits, [rows[1], rows[2]])
+  assert.equal(scope('').hits, found)
+  assert.deepEqual(filterResults([], 'jump', 'commit').hits, [])
+  const resolve = { kind: 'ID', prefix: 'abcdef0' }
+  assert.deepEqual(filterResults([resolve], 'jump', 'commit').hits, [resolve])
+  assert.deepEqual(filterResults([resolve], 'jump', 'ref').hits, [])
+})
+
+test('preview navigation skips directories and keeps the filtered order, even for duplicate names', () => {
+  const files = [
+    folder(0, 'docs'),
+    file(1, 'same'),
+    { ...file(2, 'module'), kind: 'commit' },
+    { ...file(1, 'same'), lossy: true },
+    folder(4, 'later'),
+    file(5, 'last'),
+  ]
+  assert.deepEqual(nearbyFiles(files, 1), { previous: -1, next: 3 })
+  assert.deepEqual(nearbyFiles(files, 3), { previous: 1, next: 5 })
+  assert.deepEqual(nearbyFiles(files, 5), { previous: 3, next: -1 })
+  assert.deepEqual(nearbyFiles([files[3]], 0), { previous: -1, next: -1 })
 })
 
 const oid = (n) => n.toString(16).padStart(40, '0')
@@ -204,4 +254,49 @@ test('preview search treats code literally, matches lines once and honors page b
   assert.equal(blameStart(400), 1)
   assert.equal(blameStart(401), 401)
   assert.equal(blameStart(262144), 262001)
+})
+
+test('matching line navigation crosses blame pages, wraps and handles a single off-page match', () => {
+  const matches = [7, 400, 401, 804]
+  assert.deepEqual(matchCursor(matches, 400), {
+    index: 1,
+    next: 401,
+    previous: 7,
+  })
+  assert.deepEqual(matchCursor(matches, 402), {
+    index: -1,
+    next: 804,
+    previous: 401,
+  })
+  assert.deepEqual(matchCursor(matches, 1), {
+    index: -1,
+    next: 7,
+    previous: 804,
+  })
+  assert.deepEqual(matchCursor(matches, 804), {
+    index: 3,
+    next: 7,
+    previous: 401,
+  })
+  assert.deepEqual(matchCursor(matches, 805), {
+    index: -1,
+    next: 7,
+    previous: 804,
+  })
+  assert.deepEqual(matchCursor([805], 1), {
+    index: -1,
+    next: 805,
+    previous: 805,
+  })
+  assert.deepEqual(matchCursor([], 1), {
+    index: -1,
+    next: undefined,
+    previous: undefined,
+  })
+  const everyLine = Array.from({ length: 262144 }, (_, i) => i + 1)
+  assert.deepEqual(matchCursor(everyLine, 262144), {
+    index: 262143,
+    next: 1,
+    previous: 262143,
+  })
 })

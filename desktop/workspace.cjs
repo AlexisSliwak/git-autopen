@@ -324,6 +324,7 @@ class ReadWorker {
 
 const reads = new Set([
   'inspect',
+  'check-repository',
   'detail',
   'graph',
   'diff',
@@ -671,6 +672,23 @@ class Workspace {
     if (binding !== this.binding || repo.dir !== this.directory())
       throw new Error('The repository changed. Open it again.')
     return repo
+  }
+  async checkRepository() {
+    const fields = await this.request('check-repository')
+    const [branch, tip] = fields
+    if (
+      fields.length !== 2 ||
+      !branch.startsWith('refs/heads/') ||
+      branch === 'refs/heads/'
+    )
+      throw new Error('The repository check returned an incomplete result.')
+    history.id(tip)
+    // Observing a moved tip can expire a review, never establish one.
+    const plan = this.review?.summary
+    const expired = !!plan && (plan.branch !== branch || plan.tip !== tip)
+    if (expired) this.review = null
+    this.repo.branch = branch.slice('refs/heads/'.length)
+    return { branch, tip, expired }
   }
   async createBranch(tip, name, backup) {
     history.id(tip)

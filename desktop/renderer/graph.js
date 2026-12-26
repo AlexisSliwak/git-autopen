@@ -34,6 +34,8 @@ const commitGraph = (() => {
         type: ['verified', 'unverified'].includes(state.type)
           ? 'all'
           : state.type,
+        ...(state.refine && { refine: { ...state.refine } }),
+        ...(state.returnFocus && { returnFocus: state.returnFocus }),
         selected: new Set(state.selected),
       },
     }
@@ -83,6 +85,8 @@ const commitGraph = (() => {
     return (
       data.rows.length === saved.count &&
       (!saved.position.focus || present.has(saved.position.focus)) &&
+      (!saved.position.returnFocus ||
+        present.has(saved.position.returnFocus)) &&
       (!saved.position.anchor || present.has(saved.position.anchor)) &&
       [...saved.position.selected].every((id) => present.has(id))
     )
@@ -171,13 +175,28 @@ const commitGraph = (() => {
     return { width, entries }
   }
 
-  function filter(rows, query, kind, refs, profile, checks) {
+  // Add the inclusive last day in calendar space before applying the
+  // display zone. A local day can last 23 or 25 hours, or be skipped.
+  function midnight(value, utc, nextDay = false) {
+    const date = new Date(value + 'T00:00:00Z')
+    if (!Number.isFinite(+date)) return NaN
+    if (nextDay) date.setUTCDate(date.getUTCDate() + 1)
+    if (utc) return +date / 1000
+    return Date.parse(date.toISOString().slice(0, -1)) / 1000
+  }
+  function filter(rows, query, kind, refs, profile, checks, refine = {}) {
     const text = query.trim().toLocaleLowerCase()
+    const { role = 'author', person = '', from, through, utc } = refine
+    const address = role === 'author' ? 'email' : 'committerEmail'
+    const time = role === 'author' ? 'date' : 'committed'
+    const identity = person.trim().toLocaleLowerCase()
+    const start = from ? midnight(from, utc) : -Infinity
+    const end = through ? midnight(through, utc, true) : Infinity
     const match = (item, who) =>
       profile &&
       item[who] === profile.name &&
       item[who === 'author' ? 'email' : 'committerEmail'] === profile.email
-    const byId = new Map(rows.map((r) => [r.id, r]))
+    const byId = kind === 'empty' && new Map(rows.map((r) => [r.id, r]))
     return rows.filter((row) => {
       if (kind === 'merges' && row.parents.length < 2) return false
       if (kind === 'roots' && row.parents.length) return false
@@ -199,6 +218,16 @@ const commitGraph = (() => {
           ((profile.match !== 'committer' && match(row, 'author')) ||
             (profile.match !== 'author' && match(row, 'committer')))
         )
+      )
+        return false
+      if (from || through) {
+        const seconds = timestampSeconds(row[time])
+        if (!(seconds >= start && seconds < end)) return false
+      }
+      if (
+        identity &&
+        !row[role]?.toLocaleLowerCase().includes(identity) &&
+        !row[address]?.toLocaleLowerCase().includes(identity)
       )
         return false
       if (!text) return true
@@ -227,11 +256,14 @@ const commitGraph = (() => {
     return result
   }
 
+  function timestampSeconds(value) {
+    const seconds = Number(/^(\d+) [+-]\d{4}$/.exec(value)?.[1])
+    // Use the same upper bound as Date without allocating one per row.
+    return seconds <= 8_640_000_000_000 ? seconds : NaN
+  }
   function timestamp(value) {
-    const [seconds, zone] = String(value).split(' ')
-    if (!/^\d+$/.test(seconds) || !/^[+-]\d{4}$/.test(zone)) return null
-    const date = new Date(Number(seconds) * 1000)
-    return Number.isFinite(+date) ? date : null
+    const seconds = timestampSeconds(value)
+    return Number.isFinite(seconds) ? new Date(seconds * 1000) : null
   }
   // Git's topological and date-order walks visit every child before its
   // parents. First mark descendants of the lower endpoint in reverse,
@@ -278,8 +310,11 @@ const commitGraph = (() => {
     if (!Number.isFinite(+local)) return ''
     return local.toISOString().slice(0, 19)
   }
+  function validZone(zone) {
+    return /^(?:[+-](?:0\d|1[0-3])[0-5]\d|[+-]1400)$/.test(zone)
+  }
   function gitDate(value, zone) {
-    if (!/^(?:[+-](?:0\d|1[0-3])[0-5]\d|[+-]1400)$/.test(zone))
+    if (!validZone(zone))
       throw new Error('Use a UTC offset such as +0530 or -0800.')
     if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?$/.test(value))
       throw new Error('Choose a full date and time.')
@@ -301,6 +336,7 @@ const commitGraph = (() => {
     ancestry,
     timestamp,
     localDate,
+    validZone,
     gitDate,
     bookmark,
     restorePages,

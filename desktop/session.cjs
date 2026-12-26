@@ -11,6 +11,15 @@ const pages = [
 ]
 const sections = ['general', 'updates', 'shortcuts', 'support']
 
+function calendarDay(value) {
+  return (
+    value === '' ||
+    (typeof value === 'string' &&
+      /^(?!0000)\d{4}-\d\d-\d\d$/.test(value) &&
+      new Date(value).toISOString().slice(0, 10) === value)
+  )
+}
+
 // Keep at most ten pages of positions. Never persist commit contents, trust
 // decisions or engine commands alongside the window layout.
 function historyView(value) {
@@ -70,6 +79,20 @@ function historyView(value) {
         laneStart,
       },
     }
+    if (Object.hasOwn(position, 'refine')) {
+      const { role, person, from, through } = position.refine
+      if (
+        !['author', 'committer'].includes(role) ||
+        /[\r\n]/.test(requireText(person)) ||
+        !calendarDay(from) ||
+        !calendarDay(through) ||
+        (from && through && from > through)
+      )
+        return null
+      view.position.refine = { role, person, from, through }
+    }
+    if (Object.hasOwn(position, 'returnFocus'))
+      view.position.returnFocus = id(position.returnFocus)
     return Buffer.byteLength(JSON.stringify(view, null, 2)) <= 216 * 1024
       ? view
       : null

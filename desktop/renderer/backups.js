@@ -6,6 +6,8 @@ const backupList = (() => {
   const pageSize = 25
   let source,
     records,
+    pinned,
+    inspected,
     query = '',
     current = false,
     start = 0
@@ -48,9 +50,95 @@ const backupList = (() => {
   }
   function reset() {
     source = records = undefined
+    pinned = inspected = undefined
     query = ''
     current = false
     start = 0
+  }
+  function matches(entry, saved) {
+    return !!saved && entry.ref === saved.ref && entry.tip === saved.tip
+  }
+  function pin(index) {
+    const entry = model.backups[index]
+    pinned = entry && !matches(entry, pinned) ? parse(entry, index) : undefined
+    const results = document.querySelector('#backupResults')
+    results.innerHTML = contentRows()
+    const control =
+      entry &&
+      results.querySelector(`[data-action=pinBackup][data-index="${index}"]`)
+    ;(control || document.querySelector('#backupQuery')).focus()
+    announce(
+      pinned
+        ? 'Backup pinned. Choose another backup to compare.'
+        : 'Backup unpinned.',
+    )
+  }
+  function compare(index) {
+    return run(
+      'Comparing saved tips…',
+      async () => {
+        if (!model.backups.some((entry) => matches(entry, pinned)))
+          throw new Error(
+            'The pinned backup changed. Refresh and choose it again.',
+          )
+        await historyWorkspace.compareBackup(
+          pinned.tip,
+          model.backups[index].tip,
+        )
+        await page('history')
+      },
+      { focusDiff: true },
+    )
+  }
+  async function inspect(index) {
+    const entry = model.backups[index]
+    const pending = matches(entry, inspected)
+      ? undefined
+      : { ...entry, loading: true }
+    inspected = pending
+    const results = document.querySelector('#backupResults')
+    results.innerHTML = contentRows()
+    results
+      .querySelector(`[data-action=inspectBackup][data-index="${index}"]`)
+      .focus({ preventScroll: true })
+    if (!pending) return
+    // A background detail read must leave the list usable and must never
+    // replace a newer preview, even when two backups point to the same tip.
+    try {
+      const commit = await api.detail(entry.tip)
+      if (inspected !== pending) return
+      if (commit.id !== entry.tip)
+        throw new Error('The saved commit changed. Refresh backups.')
+      // Only keep a short preview of one commit, even in long backup lists.
+      const message = commit.message.trimEnd()
+      inspected = {
+        ...entry,
+        author: previewText(commit.author),
+        email: previewText(commit.email),
+        date: commitGraph.timestamp(commit.date),
+        message: previewText(message),
+        clipped:
+          [message, commit.author, commit.email].some(
+            (value) => value.length > 4096,
+          ) ||
+          commit.flags.some((flag) =>
+            ['legacy', 'lossy', 'truncated', 'malformed'].includes(flag),
+          ),
+      }
+    } catch (error) {
+      if (inspected !== pending) return
+      inspected = { ...entry, error: error.message }
+    }
+    const box = document.querySelector('#backupPreview')
+    if (box) box.innerHTML = preview()
+  }
+  function preview() {
+    if (inspected.loading) return '<p>Reading the saved commit…</p>'
+    if (inspected.error) return `<p role="alert">${escape(inspected.error)}</p>`
+    const { author, email, date, message, clipped } = inspected
+    return `<p><bdi>${escape(author)} &lt;${escape(email)}&gt;</bdi>${date ? ' · ' + escape(formatBackupDate(date)) : ''}</p>
+      <pre dir="auto">${escape(message || '(no message)')}</pre>
+      ${clipped ? '<p>This preview may be incomplete. Browse the backup for commit details.</p>' : ''}`
   }
   function row({ ref, tip, index, branch, nanos }) {
     const date = nanos
@@ -61,19 +149,30 @@ const backupList = (() => {
       last?.backup === ref && last.tip === tip
         ? `<span class="backup-badge">${last.redo ? 'Redo source' : 'Undo source'}</span>`
         : ''
-    const action = (name, label, image, quiet = false) =>
-      `<button class="button mini${quiet ? ' quiet' : ''}" data-action="${name}" data-index="${index}">${glyph(image)}${label}</button>`
-    return `<article class="backup-item" data-ref="${escape(ref)}"><div class="backup-meta">
+    const selected = matches({ ref, tip }, pinned)
+    const open = matches({ ref, tip }, inspected)
+    const action = (name, label, image, quiet = false, extra = '') =>
+      `<button class="button mini${quiet ? ' quiet' : ''}" data-action="${name}" data-index="${index}" ${extra}>${glyph(image)}${label}</button>`
+    const comparison =
+      model.backups.length < 2
+        ? ''
+        : pinned && !selected
+          ? action('compareSaved', 'Compare with pin', 'diff')
+          : action(
+              'pinBackup',
+              selected ? 'Unpin' : 'Pin for comparison',
+              'pin',
+              true,
+              `aria-pressed="${selected}"`,
+            )
+    return `<article class="backup-item${selected ? ' pinned' : ''}" data-ref="${escape(ref)}"><div class="backup-meta">
       <h3>${icon('git-branch')}<bdi>${escape(branch || ref)}</bdi>${badge}</h3><p>${escape(date)}</p></div>
-      <div class="backup-id"><code>${escape(tip)}</code>${action('copyTip', 'Copy ID', 'copy', true)}</div>
+      <div class="backup-id"><code>${escape(tip)}</code>${action('inspectBackup', open ? 'Hide details' : 'Details', 'fold', true, `aria-expanded="${open}"`)}${action('copyTip', 'Copy ID', 'copy', true)}</div>
+      ${open ? `<div class="backup-preview" id="backupPreview" aria-live="polite">${preview()}</div>` : ''}
       <div class="backup-id"><code>${escape(ref)}</code>${action('copy', 'Copy ref', 'copy', true)}</div>
-      <div class="actions">${action('historyAt', 'Browse', 'history')}${action('compareBackup', 'Compare with HEAD', 'diff')}${action('recover', 'Create recovery branch', 'git-branch')}</div></article>`
+      <div class="actions">${action('historyAt', 'Browse', 'history')}${action('compareBackup', 'Compare with HEAD', 'diff')}${comparison}${action('recover', 'Create recovery branch', 'git-branch')}</div></article>`
   }
   function contentRows() {
-    if (source !== model.backups) {
-      source = model.backups
-      records = sorted(source)
-    }
     const {
       items,
       count,
@@ -86,7 +185,8 @@ const backupList = (() => {
         count +
         (count === 1 ? ' backup' : ' backups')
       : 'No matching backups'
-    return `<div class="backup-count"><span role="status">${countText}</span>
+    return `${pinned ? `<div class="backup-pin">${glyph('pin')}<span>Compare from <bdi>${escape(pinned.branch || pinned.ref)}</bdi> · <code>${escape(pinned.tip.slice(0, 12))}</code></span>${button('unpinBackup', 'Clear pin', 'x', 'mini quiet')}</div>` : ''}
+    <div class="backup-count"><span role="status">${countText}</span>
       ${
         count > pageSize
           ? `<span class="grow"></span><button class="button mini" data-action="prevBackups" ${start ? '' : 'disabled data-block'}>Previous</button>
@@ -102,6 +202,18 @@ const backupList = (() => {
   function view() {
     if (!model.backups)
       return '<div class="list-empty"><h2>Backup history unavailable</h2><p>Refresh to try reading the backup refs again.</p></div>'
+    if (source !== model.backups) {
+      source = model.backups
+      records = sorted(source)
+      if (pinned && !records.some((r) => matches(r, pinned))) {
+        pinned = undefined
+        toast(
+          'The pinned backup changed or disappeared. Choose another backup.',
+        )
+      }
+      if (inspected && !records.some((r) => matches(r, inspected)))
+        inspected = undefined
+    }
     if (!model.backups.length)
       return `<div class="list-empty"><span class="tile">${icon('archive')}</span><h2>No backups yet</h2><p>Applying an edit or a signing plan saves the original tip here.</p></div>`
     if (!model.repo.branch) current = false
@@ -135,7 +247,18 @@ const backupList = (() => {
     update()
     input.focus()
   }
-  return { reset, view, update, clear, sorted, filter }
+  return {
+    reset,
+    view,
+    update,
+    clear,
+    sorted,
+    filter,
+    pin,
+    compare,
+    inspect,
+    matches,
+  }
 })()
 
 function reversalNotice() {
@@ -155,7 +278,7 @@ function reversalNotice() {
 function backupView() {
   const heading = title(
     'Backups',
-    'Browse a saved tip or compare it with HEAD without changing your checkout.',
+    'Inspect a saved commit, compare two backups or compare with HEAD. Your checkout stays in place.',
   )
   if (!model.repo)
     return (

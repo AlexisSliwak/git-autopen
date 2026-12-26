@@ -55,6 +55,20 @@ async function exercise({
     await text('Recover draft')
     const saved = await js('window.autopen.readDraft()')
     assert.equal(saved.history.overrides[1][1].message, 'WIP: ')
+    await click(button('viewDraft'))
+    await expect('document.querySelector("#draftPreview").open')
+    await click('#draftPreview [data-draft-step="-1"]')
+    await expect(
+      'document.querySelector("#draftPreview").innerText.includes("Override 2 of 2")',
+    )
+    assert.ok(
+      await js(
+        'document.querySelector("#draftPreview").innerText.includes("WIP:")',
+      ),
+    )
+    await click('[data-draft-close]')
+    await expect('!document.querySelector("#draftPreview").open')
+    assert.deepEqual(await js('window.autopen.readDraft()'), saved)
     await click(button('discardRecovery'))
     await waitFor(async () => !(await draftFile()))
     await assert.rejects(fs.stat(interrupted), { code: 'ENOENT' })
@@ -359,6 +373,16 @@ async function exercise({
   if (stage === 'draft-stale') {
     await text('This draft belongs to main')
     assert.ok(await draftFile())
+    await click(button('viewDraft'))
+    await expect('document.querySelector("#draftPreview").open')
+    const preview = await js(
+      'document.querySelector("#draftPreview").textContent',
+    )
+    assert.ok(preview.includes(message) && preview.includes(name))
+    assert.ok(await js('!document.querySelector("#draftPreview local")'))
+    await click('[data-draft-close]')
+    await expect('!document.querySelector("#draftPreview").open')
+    assert.match(await fresh(), /fresh edit preview/)
     await click('.draft-notice ' + button('exportDraft'))
     await expect(
       'document.querySelector("#toast").innerText.includes("Draft exported")',

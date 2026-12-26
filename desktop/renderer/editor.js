@@ -38,7 +38,7 @@ const historyEditor = (() => {
     shift: '',
     shiftField: 'both',
   })
-  function forRow(row, sign = false) {
+  function forRow(row, { sign = false, reword = true } = {}) {
     const fields = newFields()
     if (row)
       Object.assign(fields, {
@@ -52,7 +52,7 @@ const historyEditor = (() => {
         commitZone: row.committed.split(' ')[1] || '+0000',
       })
     if (sign) fields.sign = 'sign'
-    else if (row && canReword(row)) {
+    else if (reword && row && canReword(row)) {
       fields.mode = 'reword'
       fields.message = row.message.replace(/\n$/, '')
       fields.original = fields.message
@@ -80,7 +80,7 @@ const historyEditor = (() => {
       order: [...rows].reverse(),
       operation: 'edit',
       scope: 'all',
-      common: forRow(single ? rows[0] : null, sign),
+      common: forRow(single ? rows[0] : null, { sign }),
       dirty: false,
       overrides: new Map(),
       inspected: null,
@@ -163,49 +163,116 @@ const historyEditor = (() => {
   }
   const target = (d) =>
     d.rows.length === 1 ? d.rows[0] : d.details.get(d.scope)
-  function assign(item, fields) {
-    if (
-      fields.mode !== 'keep' &&
-      !(fields.mode === 'reword' && fields.message === fields.original)
-    ) {
+  class EditProblem extends Error {
+    constructor(scope, field, message) {
+      super(message)
+      this.scope = scope
+      this.field = field
+    }
+  }
+  const editsMessage = (f) =>
+    f.mode !== 'keep' && !(f.mode === 'reword' && f.message === f.original)
+  const hasEdits = (f) =>
+    !!(
+      editsMessage(f) ||
+      f.sign !== 'keep' ||
+      f.trailer.trim() ||
+      f.changeAuthor ||
+      f.changeCommitter ||
+      f.dateMode !== 'keep'
+    )
+  function assign(fields, scope) {
+    const item = {}
+    const invalid = (field, message) => {
+      throw new EditProblem(scope, field, message)
+    }
+    if (editsMessage(fields)) {
+      if (fields.mode === 'replace' && !fields.find)
+        invalid(
+          'find',
+          'Enter the text to find. Leave the replacement empty to remove it.',
+        )
+      if (
+        fields.mode === 'prefix' &&
+        (!fields.message || /[\r\n]/.test(fields.message))
+      )
+        invalid('message', 'Enter a single line to prefix each subject.')
+      if (
+        ['append', 'reword'].includes(fields.mode) &&
+        !/\P{White_Space}/u.test(fields.message)
+      )
+        invalid(
+          'message',
+          fields.mode === 'append'
+            ? 'Enter a paragraph to append.'
+            : 'Enter a commit message.',
+        )
       item.mode = fields.mode
       item.message = fields.message
       if (item.mode === 'replace') item.find = fields.find
     }
     if (fields.sign !== 'keep') item.sign = fields.sign
-    if (fields.trailer.trim()) item.trailer = fields.trailer.trim()
-    if (fields.changeAuthor) {
-      if (!fields.author || !fields.email)
-        throw new Error('Enter both the author name and email.')
-      item.author = fields.author
-      item.email = fields.email
+    if (fields.trailer.trim()) {
+      item.trailer = fields.trailer.trim()
+      if (!/^[a-zA-Z0-9-]+: [^\p{Cc}]+$/u.test(item.trailer))
+        invalid(
+          'trailer',
+          'Use one trailer such as Reviewed-by: Name <you@example.com>.',
+        )
     }
-    if (fields.changeCommitter) {
-      if (!fields.committer || !fields.committerEmail)
-        throw new Error('Enter both the committer name and email.')
-      item.committer = fields.committer
-      item.committerEmail = fields.committerEmail
+    const person = (name, email) => {
+      for (const key of [name, email]) {
+        const value = fields[key]
+        const label = name + (key === name ? ' name' : ' email')
+        if (!value || (key === email && !value.includes('@')))
+          invalid(key, 'Enter a valid ' + label + '.')
+        if (/^\p{White_Space}|\p{White_Space}$/u.test(value))
+          invalid(
+            key,
+            'Remove leading or trailing spaces from the ' + label + '.',
+          )
+        if (/[<>\p{Cc}]/u.test(value))
+          invalid(
+            key,
+            'Remove angle brackets or control characters from the ' +
+              label +
+              '.',
+          )
+        item[key] = value
+      }
+    }
+    if (fields.changeAuthor) person('author', 'email')
+    if (fields.changeCommitter) person('committer', 'committerEmail')
+    const date = (key) => {
+      const zone = fields[key + 'Zone']
+      try {
+        return datesApi.gitDate(fields[key + 'Time'], zone)
+      } catch (error) {
+        invalid(
+          key + (datesApi.validZone(zone) ? 'Time' : 'Zone'),
+          error.message,
+        )
+      }
     }
     if (fields.dateMode === 'shift') {
       const delta = Number(fields.shift) * 60
       if (!Number.isSafeInteger(delta) || !delta)
-        throw new Error('Enter a nonzero offset in minutes.')
+        invalid('shift', 'Enter a nonzero offset in minutes.')
       if (fields.shiftField !== 'committer') item.date = '~' + delta
       if (fields.shiftField !== 'author') item.committed = '~' + delta
     }
-    if (['author', 'both'].includes(fields.dateMode))
-      item.date = datesApi.gitDate(fields.authorTime, fields.authorZone)
+    if (['author', 'both'].includes(fields.dateMode)) item.date = date('author')
     if (['committer', 'both'].includes(fields.dateMode))
-      item.committed = datesApi.gitDate(fields.commitTime, fields.commitZone)
+      item.committed = date('commit')
     return item
   }
   // Mirror the v1 record sizes in desktop/history.cjs before Electron
   // serializes a shared edit once per target. Main still validates every field.
   const utf8 = new TextEncoder()
   const hexSize = (value) => (value ? 2 * utf8.encode(value).length : 0)
-  function editFields(fields) {
-    const item = assign({}, fields)
-    if (!Object.keys(item).length) return null
+  function editFields(fields, scope = 'all') {
+    if (!hasEdits(fields)) return null
+    const item = assign(fields, scope)
     const size =
       12 +
       (item.sign ?? 'keep').length +
@@ -231,7 +298,11 @@ const historyEditor = (() => {
       if (!count || count === d.files.length)
         throw new Error('Leave at least one changed file in each commit.')
       if (!d.groupMessage.trim())
-        throw new Error('Enter a message for the first commit.')
+        throw new EditProblem(
+          'all',
+          'groupMessage',
+          'Enter a message for the first commit.',
+        )
     }
     const edits = []
     // v1 and six delimiters, then the branch, tip and operation.
@@ -247,7 +318,9 @@ const historyEditor = (() => {
       edit && d.overrides.size < ids.length ? editFields(d.common) : null
     for (const { id } of ids) {
       const fields =
-        edit && d.overrides.has(id) ? editFields(d.overrides.get(id)) : group
+        edit && d.overrides.has(id)
+          ? editFields(d.overrides.get(id), id)
+          : group
       if (edit && !fields) continue
       size += id.length + (fields?.size ?? 20)
       if (size > 8 * 1024 * 1024)
@@ -270,6 +343,48 @@ const historyEditor = (() => {
       result.message = d.groupMessage
     if (d.operation === 'split') result.paths = [...d.paths]
     return result
+  }
+  // A batch can fail on a field outside the current form. Load just that
+  // commit before focusing the field, leaving the draft and selection intact.
+  function prepare(s, refresh) {
+    if (!s.editor || s.review) return
+    try {
+      return request(s)
+    } catch (error) {
+      const reveal = () => {
+        const notice = document.querySelector('#editProblem')
+        if (!notice) return
+        clearProblem(notice.closest('form'))
+        const scope =
+          error.scope && s.editor.rows.length > 1
+            ? (error.scope === 'all'
+                ? 'Group settings'
+                : 'Commit ' + error.scope.slice(0, 10)) + ' · '
+            : ''
+        notice.textContent = scope + error.message
+        const field =
+          error.field && document.querySelector('#edit-' + error.field)
+        if (field) {
+          field.setAttribute('aria-invalid', 'true')
+          field.setAttribute('aria-errormessage', 'editProblem')
+          refocus('#edit-' + error.field)
+        } else refocus('#previewEdits')
+      }
+      if (error instanceof EditProblem && s.editor.scope !== error.scope) {
+        showScope(s, error.scope, refresh).then((opened) => {
+          if (opened) reveal()
+        })
+      } else reveal()
+    }
+  }
+  function clearProblem(form, changed) {
+    const problem = form?.querySelector('#editProblem:not(:empty)')
+    if (!problem) return
+    const field = form.querySelector('[aria-invalid="true"]')
+    if (field && changed && field !== changed) return
+    field?.removeAttribute('aria-invalid')
+    field?.removeAttribute('aria-errormessage')
+    problem.textContent = ''
   }
   function field(key, label, value, placeholder = '', extra = '') {
     return `<label class="edit-field"><span>${label}</span><input data-field="${key}" id="edit-${key}" maxlength="4096" value="${escape(value)}" placeholder="${escape(placeholder)}" ${extra}></label>`
@@ -359,9 +474,12 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
   function overrideNote(d) {
     const n = d.overrides.size
     const here = d.overrides.has(d.scope)
+    const skip = d.scope !== 'all' && !here && hasEdits(d.common)
     return `${n ? `<p class="edit-note">${n} individual override${n === 1 ? ' takes' : 's take'} priority over group settings.</p>` : ''}
       ${d.scope !== 'all' && !here ? '<p class="edit-note">Changing a field here creates an individual override.</p>' : ''}
+      ${here && !hasEdits(d.overrides.get(d.scope)) ? '<p class="edit-note">No direct edits. A change to a parent can still change this commit’s ID.</p>' : ''}
       ${n > Number(here) ? histButton('nextOverride', 'Next override', 'arrow', 'quiet') : ''}
+      ${skip ? histButton('skipGroup', 'Skip group edits', '', 'quiet') : ''}
       ${here ? histButton('removeOverride', 'Reset this override', 'refresh-cw', 'quiet') : ''}`
   }
   const nativeLimit = 128
@@ -735,6 +853,13 @@ ${emphasize(oldValue, span?.leftEnd)}</pre></div>
       <div><span>${label} · After</span><pre>
 ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
   }
+  function editableImpact(s, item) {
+    return (
+      s.review.operation === 'edit' &&
+      s.editor.rows.length > 1 &&
+      (item.role === 'edit' || item.role === 'selected')
+    )
+  }
   function impactView(s, item) {
     const op = s.review.operation
     const role = {
@@ -754,8 +879,11 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       replace: 'Replace signature',
     }[item.signature]
     const row = s.byId.get(item.id)
+    const adjust = editableImpact(s, item)
+    const override = adjust && s.editor.overrides.has(item.id)
     return `<article tabindex="-1"><header>${glyph('commit')}<code title="${item.id}">${item.id.slice(0, 10)}</code>
-      <span>${escape(role || item.role)}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}</header>
+      <span>${override ? 'Override' : escape(role || item.role)}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}
+      ${adjust ? histButton('editImpact', 'Edit', 'edit', 'quiet', `data-id="${item.id}" aria-label="Edit commit ${item.id.slice(0, 10)} in this group"`) : ''}</header>
       ${item.newMessage && op === 'edit' ? beforeAfter(item.oldMessage, item.newMessage, 'Message') : `<p><bdi>${escape(row?.message || item.subject)}</bdi></p>`}
       ${op === 'squash' && item.newMessage ? `<pre class="squashed-text">${escape(item.newMessage)}</pre>` : ''}
       ${beforeAfter(identityLabel(item.oldAuthor), identityLabel(item.author), 'Author')}
@@ -844,19 +972,30 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
   const pageSize = 150
   const categories = {
     selected: ['Selected commits', (item) => item.role !== 'descendant'],
+    overrides: [
+      'Individual overrides',
+      (item, s) => editableImpact(s, item) && s.editor.overrides.has(item.id),
+    ],
     descendants: ['Descendants', (item) => item.role === 'descendant'],
     messages: ['Messages', (item) => !!item.newMessage],
     people: ['Identity or date', (item) => !!(item.author || item.committer)],
     signatures: ['Signatures', (item) => !!item.signature],
   }
-  function reviewTools(r) {
-    const { query, kind } = reviewFilters.get(r)
-    const choices = Object.entries(categories)
-      .filter(([, [, match]]) => r.impacts.some(match))
+  function reviewTools(s) {
+    const r = s.review
+    const filters = reviewFilters.get(r)
+    const { query, kind } = filters
+    // A read-only preview has a fixed set of changes, even when its tab is reopened.
+    filters.choices ??= Object.entries(categories)
+      .filter(
+        ([id, [, match]]) =>
+          (id !== 'overrides' || s.editor.overrides.size) &&
+          r.impacts.some((item) => match(item, s)),
+      )
       .map(([id, [name]]) => [id, name])
     return `<div class="impact-tools">
       <input type="search" id="impactFind" aria-label="Search affected commits" placeholder="Find ID, message or identity" maxlength="4096" value="${escape(query)}">
-      <select id="impactKind" aria-label="Filter affected commits">${htmlOptions([['all', 'All changes'], ...choices], kind)}</select>
+      <select id="impactKind" aria-label="Filter affected commits">${htmlOptions([['all', 'All changes'], ...filters.choices], kind)}</select>
     </div>`
   }
   const impactTerms = new WeakMap()
@@ -925,7 +1064,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       const size = textOnly ? terms.withText.length : impacts.length
       for (let n = 0; n < size; n++) {
         const i = textOnly ? terms.withText[n] : n
-        if (match && !match(impacts[i])) continue
+        if (match && !match(impacts[i], s)) continue
         if (
           terms &&
           !(
@@ -1042,11 +1181,12 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
         ${reviewSummary(r)}
         <section class="review-changes">
         ${operationReview(s)}
+        ${r.operation === 'edit' && r.selected < s.editor.rows.length ? `<p class="edit-note review-skipped">Direct edits cover ${r.selected.toLocaleString()} of ${s.editor.rows.length.toLocaleString()} commits in this group. Changes to parents can still affect the others.</p>` : ''}
         ${r.impacts.length < r.affected ? '<p class="hint">The list is truncated. Totals include all affected commits.</p>' : ''}
         ${
           r.impacts.length
             ? `<h3>Affected commits</h3>
-          ${r.impacts.length > 1 ? reviewTools(r) : ''}
+          ${r.impacts.length > 1 ? reviewTools(s) : ''}
           <div id="impactResults">${impactResults(s)}</div>`
             : ''
         }
@@ -1067,7 +1207,8 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
         ${d.rows.length === 1 ? `<code>${d.rows[0].id.slice(0, 8)}</code>` : ''}</div>
       ${select('operation', 'Operation', list, d.operation)}
       ${d.operation === 'edit' ? metadata(d) : structure(d)}
-    </div><div class="edit-footer">${histButton('discardEdit', 'Cancel', '', 'quiet')}<span class="grow"></span>
+    </div><p id="editProblem" aria-live="assertive" aria-atomic="true"></p>
+    <div class="edit-footer">${histButton('discardEdit', 'Cancel', '', 'quiet')}<span class="grow"></span>
       <button type="submit" class="button primary mini" id="previewEdits" title="Review changes (${mac ? '⌘' : 'Ctrl+'}Enter)" aria-keyshortcuts="${mac ? 'Meta' : 'Control'}+Enter" ${disabled(d.operation !== 'edit' && d.rows.length > 128)}>${icon('scan-line')}Review changes</button></div></form>`
   }
   function input(s, el) {
@@ -1098,6 +1239,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       el.form.querySelector('#splitResults').innerHTML = splitResults(d)
       return false
     }
+    clearProblem(el.form, el)
     if (el.dataset.pathIndex !== undefined) {
       if (!selectPaths(d, [el])) return false
       if (el.form)
@@ -1111,10 +1253,16 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       Object.hasOwn(active(d), key)
     ) {
       const before = d.overrides.size
+      const edited = d.overrides.has(d.scope) && hasEdits(active(d))
       beginOverride(d)
       active(d)[key] = el.type === 'checkbox' ? el.checked : el.value
-      if (before !== d.overrides.size && el.form) {
+      if (
+        el.form &&
+        d.scope !== 'all' &&
+        (before !== d.overrides.size || edited !== hasEdits(active(d)))
+      )
         el.form.querySelector('#overrideNote').innerHTML = overrideNote(d)
+      if (before !== d.overrides.size && el.form) {
         const option = el.form.querySelector('#edit-scope')?.selectedOptions[0]
         if (option) option.textContent = '• ' + option.textContent
         if (d.scopeSearch)
@@ -1173,12 +1321,15 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     if (page) page.scrollTop = top
     refocus(selector)
   }
-  async function showScope(d, id, refresh, action) {
+  async function showScope(s, id, refresh, action) {
+    const d = s.editor
     const set = (row) => {
       d.inspected =
         row && !d.overrides.has(id) ? inherited(row, d.common) : null
       d.scope = id
       d.scopeSearch = null
+      // Leave a review only after the requested commit is ready to inspect.
+      s.review = null
     }
     if (id === 'all' || d.details.has(id)) {
       set(d.details.get(id))
@@ -1189,12 +1340,13 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       await run('Reading commit details…', async () =>
         set(await readRow(d, id)),
       )
-      if (d.scope !== id) return
+      if (d.scope !== id || s.review) return false
     }
     const selector = `#editForm [data-h="${action}"]:enabled`
     refocus(
       action && document.querySelector(selector) ? selector : scopeControl(d),
     )
+    return true
   }
   function move(d, i, next, refresh, action = 'moveTo') {
     if (!d.order[i] || !d.order[next]) return
@@ -1230,7 +1382,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       d.operation = value
       d.dirty = true
     } else if (key === 'scope') {
-      return showScope(d, value, refresh)
+      return showScope(s, value, refresh)
     } else if (key === 'mode') {
       beginOverride(d)
       const f = active(d)
@@ -1245,7 +1397,19 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       return
     redraw(refresh, '#edit-' + key)
   }
-  function reviewCommand(s, action, button) {
+  function reviewCommand(s, action, button, refresh) {
+    if (action === 'editImpact') {
+      const { id } = button.dataset
+      const { editor: d, review } = s
+      if (
+        !d.rows.some((row) => row.id === id) ||
+        !review.impacts.some(
+          (item) => item.id === id && editableImpact(s, item),
+        )
+      )
+        return
+      return showScope(s, id, refresh)
+    }
     const filters = reviewFilters.get(s.review)
     if (action === 'pageReviewFiles') {
       const list = button.closest('.review-file-page')
@@ -1270,7 +1434,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
   function command(s, action, button, refresh) {
     const d = s.editor
     if (!d) return
-    if (s.review) return reviewCommand(s, action, button)
+    if (s.review) return reviewCommand(s, action, button, refresh)
     if (action === 'browseScope') {
       const current = Math.max(
         0,
@@ -1294,7 +1458,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     }
     if (action === 'chooseScope') {
       const row = d.rows[Number(button.dataset.index)]
-      if (row) return showScope(d, row.id, refresh)
+      if (row) return showScope(s, row.id, refresh)
       return
     }
     if (
@@ -1303,16 +1467,16 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       )
     ) {
       const current = d.rows.findIndex((row) => row.id === d.scope)
-      if (action === 'scopeAll') return showScope(d, 'all', refresh)
+      if (action === 'scopeAll') return showScope(s, 'all', refresh)
       if (action === 'nextOverride') {
         const next =
           d.rows.find((row, i) => i > current && d.overrides.has(row.id)) ||
           d.rows.find((row) => d.overrides.has(row.id))
-        if (next) return showScope(d, next.id, refresh, action)
+        if (next) return showScope(s, next.id, refresh, action)
         return
       }
       const row = d.rows[current + (action === 'scopeNext' ? 1 : -1)]
-      if (row) return showScope(d, row.id, refresh, action)
+      if (row) return showScope(s, row.id, refresh, action)
       return
     }
     if (action === 'splitPage') {
@@ -1323,6 +1487,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     if (['includePaths', 'excludePaths', 'invertPaths'].includes(action)) {
       const boxes = button.form.querySelectorAll('[data-path-index]')
       if (!selectPaths(d, boxes, action)) return
+      clearProblem(button.form)
       button.form.querySelector('.split-count').innerHTML = splitSummary(d)
       d.dirty = true
       return
@@ -1336,7 +1501,18 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       return move(d, i, i + (action === 'moveUp' ? -1 : 1), refresh, action)
     }
     let selector = `#editForm [data-h="${action}"]`
-    if (action === 'removeOverride') {
+    if (action === 'skipGroup') {
+      if (
+        d.operation !== 'edit' ||
+        d.scope === 'all' ||
+        d.overrides.has(d.scope) ||
+        !hasEdits(d.common) ||
+        !target(d)
+      )
+        return
+      d.overrides.set(d.scope, forRow(target(d), { reword: false }))
+      selector = '[data-h="removeOverride"]'
+    } else if (action === 'removeOverride') {
       d.overrides.delete(d.scope)
       d.scope = 'all'
       d.scopeSearch = null
@@ -1404,6 +1580,22 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
   function key(event) {
     if (event.shiftKey || event.altKey || event.isComposing) return false
     if (
+      event.key.toLowerCase() === 'f' &&
+      (mac
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey) &&
+      !shortcutOwner('F')
+    ) {
+      const input = event.target
+        .closest?.('#editForm, .edit-review')
+        ?.querySelector('#scopeFind, #splitFind, #impactFind')
+      if (input) {
+        input.focus()
+        input.select()
+        return true
+      }
+    }
+    if (
       !event.ctrlKey &&
       !event.metaKey &&
       event.target.closest?.('.scope-picker')
@@ -1421,11 +1613,13 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     return event.target.id === 'splitFind'
   }
   return {
+    operations,
     view,
     create,
     input,
     key,
     change,
+    prepare,
     request,
     command,
     snapshot,

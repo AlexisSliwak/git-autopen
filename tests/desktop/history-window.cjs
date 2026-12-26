@@ -224,6 +224,7 @@ async function exercise({
     return require('./qol-workspace-window.cjs').exercise({
       win,
       js,
+      cancelRead,
       click,
       text,
       fill,
@@ -336,6 +337,7 @@ async function exercise({
       text,
       click,
       fill,
+      changed,
       expect,
       waitFor,
       clipboardText,
@@ -715,6 +717,17 @@ async function exercise({
   await click(button('compare'))
   await text('2 files')
   await text('Left is an ancestor')
+  assert.ok(await js('document.activeElement.matches(".patch")'))
+  const firstFile = await js(
+    'document.querySelector(".patch-title bdi").textContent',
+  )
+  await js(
+    'document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"j",bubbles:true,cancelable:true}))',
+  )
+  assert.notEqual(
+    await js('document.querySelector(".patch-title bdi").textContent'),
+    firstFile,
+  )
   await click('.patch-files button[title="timeline.ts"]')
   await text('const first')
   await shot('diff')

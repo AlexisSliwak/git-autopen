@@ -42,6 +42,37 @@ fn fields(result: Output) -> Vec<String> {
 }
 
 #[test]
+fn repository_check_reports_the_first_blocker_without_signing_or_writing() {
+    let c = TestContext::new();
+    let check = || engine(&c, &["check-repository"]);
+    assert_refused(&check(), "no commit history");
+    let file = c.repository.join("notes.txt");
+    fs::write(&file, "initial").unwrap();
+    c.git_ok(["add", "notes.txt"]);
+    let head = c.commit("First draft", MATCHING, OTHER);
+    let before = c.all_objects();
+    let index = c.repository.join(".git/index");
+    let staged = fs::read(&index).unwrap();
+    fs::write(c.repository.join("untracked"), "leave alone").unwrap();
+    assert_eq!(fields(check()), ["refs/heads/main", &head]);
+    fs::write(&file, "in progress").unwrap();
+    assert_refused(&check(), "commit or stash");
+    let marker = c.repository.join(".git/MERGE_HEAD");
+    fs::write(&marker, format!("{head}\n")).unwrap();
+    assert_refused(&check(), "merge is in progress");
+    fs::remove_file(marker).unwrap();
+    assert_eq!(fs::read(&index).unwrap(), staged);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "in progress");
+    fs::write(&file, "initial").unwrap();
+    c.git_ok(["switch", "--detach"]);
+    assert_refused(&check(), "detached HEAD");
+    c.git_ok(["switch", "main"]);
+    assert_eq!(fields(check()), ["refs/heads/main", &head]);
+    assert_eq!(c.all_objects(), before);
+    c.assert_unpublished(&head);
+}
+
+#[test]
 fn reviewed_plan_is_bound_to_profile_branch_tip_and_counts() {
     let context = TestContext::configured("author");
     let old = context.commit("before preview", MATCHING, MATCHING);
@@ -295,6 +326,8 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
     let mut tests = String::from("expect(ticks(1, 8, 2)).toEqual([2, 4, 6, 8])\n");
     tests.push_str(&"// Test case\n".repeat(820));
     tests.push_str("// qol-tail-marker\n");
+    tests.push_str(&"// More cases\n".repeat(2400));
+    tests.push_str("// qol-final-marker\n");
     fs::write(c.repository.join("timeline.test.ts"), tests).unwrap();
     c.git_ok(["add", "."]);
     c.git(["commit","-m","Snap timeline ticks to the beat grid","-m","Keep markers aligned with the start of each bar, even when a selection begins between beats.\n\nRefs: #148"])

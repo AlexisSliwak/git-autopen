@@ -79,11 +79,20 @@ function workspaceDestinations() {
 // of search results. For those workflows, reveal the relevant controls.
 function contextActions() {
   const items = []
+  const foldersHint = shortcutOwner('Shift+O')
+    ? 'Manage pinned and recent folders'
+    : 'Manage recent folders · ' + shortcutLabel('Shift+O')
   const add = (label, graphic, hint, open, kind = 'Workspace', keywords = '') =>
     items.push({ label, graphic, hint, open, kind, keywords })
 
   if (model.page === 'history') {
     const controls = [
+      [
+        'filters',
+        'Filter loaded commits',
+        'filter',
+        'Search by author, committer and date',
+      ],
       [
         'selection',
         'Show selected commits',
@@ -117,7 +126,18 @@ function contextActions() {
           `[data-h="${id}"]:not(:disabled):not([aria-disabled=true])`,
         )
       if (enabled())
-        add(label, graphic, hint, () => enabled()?.click(), 'History')
+        add(
+          label,
+          graphic,
+          hint,
+          () => {
+            const input =
+              id === 'filters' && content.querySelector('#historyPerson')
+            if (input && input.offsetWidth) input.focus()
+            else enabled()?.click()
+          },
+          'History',
+        )
     }
     for (const [tab, label, graphic] of [
       ['refs', 'Browse branches, tags and backups', 'git-branch'],
@@ -134,6 +154,14 @@ function contextActions() {
         )
   }
   if (model.repo) {
+    add(
+      'Check repository',
+      'list-checks',
+      'Check the current branch, unfinished operations and tracked changes',
+      actions.checkRepository,
+      'Workspace',
+      'rewrite ready safety status',
+    )
     if (historyWorkspace.hasEditor())
       add(
         'Resume history edits',
@@ -220,9 +248,21 @@ function contextActions() {
     add(
       'Switch or close repository',
       'folder-git-2',
-      'Manage pinned and recent folders',
+      foldersHint,
       actions.repositories,
     )
+    const previous = model.recent.findIndex(({ dir }) => dir !== model.repo.dir)
+    if (previous >= 0) {
+      const { name, dir } = model.recent[previous]
+      add(
+        'Previous repository · ' + name,
+        'previous',
+        dir,
+        () => actions.recent(previous),
+        'Workspace',
+        'switch back',
+      )
+    }
   }
   if (model.page !== 'workspace' || model.repo)
     add(
@@ -235,7 +275,7 @@ function contextActions() {
     add(
       'Open repository switcher',
       'folder-open',
-      'Manage recent folders',
+      foldersHint,
       actions.repositories,
     )
   return items

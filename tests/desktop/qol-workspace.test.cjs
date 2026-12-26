@@ -1,6 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { sorted, filter } = require('../../desktop/renderer/backups.js')
+const { sorted, filter, matches } = require('../../desktop/renderer/backups.js')
+const { fields } = require('../../desktop/renderer/draft-preview.js')
 const backup = (stamp, branch, tip) => ({
   ref: 'refs/git-autopen/backups/' + stamp + '-abc123/' + branch,
   tip,
@@ -23,6 +24,17 @@ test('backup sorting preserves nanosecond order and original operation indices',
     assert.deepEqual(items[index], { ref, tip })
   assert.equal(results[3].branch, 'topic/wip')
   assert.equal(results.at(-1).nanos, 0n)
+})
+
+test('a pinned backup survives reordering but never follows a duplicate tip or a moved ref', () => {
+  const saved = backup('1790000000123456789', 'release/next', '0'.repeat(64))
+  const other = backup('1790000000123456790', 'release/next', saved.tip)
+  const [first, second] = sorted([saved, other])
+  assert.ok(matches(second, saved))
+  assert.ok(!matches(first, saved))
+  assert.ok(!matches({ ...second, tip: '1'.repeat(64) }, saved))
+  assert.ok(!matches(second, undefined))
+  assert.ok(matches(sorted([other, saved])[1], second))
 })
 
 test('backup filters combine literal search terms and the exact current branch', () => {
@@ -60,4 +72,106 @@ test('a refreshed backup list clamps the last page and keeps duplicate tips dist
   const after = filter(rows.slice(0, 50), '', 'main', 50)
   assert.equal(after.start, 25)
   assert.deepEqual(after.items, rows.slice(25, 50))
+})
+
+test('a draft inspection distinguishes group changes, skipped commits and individual edits', () => {
+  const ids = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)]
+  const keep = { mode: 'keep', dateMode: 'keep', sign: 'keep' }
+  const edit = {
+    operation: 'edit',
+    ids,
+    common: {
+      ...keep,
+      mode: 'replace',
+      find: 'typo',
+      message: '',
+      sign: 'renew',
+      dateMode: 'shift',
+      shift: '-35',
+      shiftField: 'committer',
+    },
+    overrides: [
+      [ids[0], keep],
+      [
+        ids[2],
+        {
+          ...keep,
+          mode: 'prefix',
+          message: 'WIP: ',
+          trailer: 'Fixes: 3',
+          changeAuthor: true,
+          author: 'Pat',
+          email: 'a@example.test',
+          changeCommitter: true,
+          committer: 'Lee',
+          committerEmail: 'b@example.test',
+          dateMode: 'both',
+          authorTime: '2026-03-14T10:11',
+          authorZone: '-0300',
+          commitTime: '2026-03-14T13:15',
+          commitZone: '+0000',
+        },
+      ],
+    ],
+  }
+  assert.deepEqual(fields(edit, 0), [
+    ['Find', 'typo'],
+    ['Replacement', ''],
+    ['Shift dates', '-35 min · committer'],
+    ['Signature', 'renew'],
+  ])
+  assert.deepEqual(fields(edit, 1), [
+    ['Commit ID', ids[0]],
+    ['Edits', 'Skip group edits'],
+  ])
+  assert.deepEqual(fields(edit, 2), [
+    ['Commit ID', ids[2]],
+    ['Subject prefix', 'WIP: '],
+    ['Trailer', 'Fixes: 3'],
+    ['Author', 'Pat <a@example.test>'],
+    ['Committer', 'Lee <b@example.test>'],
+    ['Author date', '2026-03-14T10:11 -0300'],
+    ['Committer date', '2026-03-14T13:15 +0000'],
+  ])
+})
+
+test('draft inspection shows other saved message text without treating it as an active edit', () => {
+  const common = {
+    mode: 'keep',
+    sign: 'keep',
+    dateMode: 'keep',
+    original: 'Source text',
+    textByMode: {
+      keep: '',
+      reword: 'Source text',
+      append: 'Some unfinished notes',
+    },
+  }
+  assert.deepEqual(fields({ operation: 'edit', ids: ['a'], common }, 0), [
+    ['Edits', 'No changes'],
+    ['Unused paragraph', 'Some unfinished notes'],
+  ])
+})
+
+test('structural draft inspection shows the requested order and split paths without exposing inactive edits', () => {
+  const base = {
+    common: { message: 'unrelated text' },
+    overrides: [],
+    groupMessage: 'New title',
+    order: ['c', 'a', 'b'],
+  }
+  assert.deepEqual(fields({ ...base, operation: 'reorder' }, 0), [
+    ['Oldest to newest', 'c\na\nb'],
+  ])
+  assert.deepEqual(
+    fields({ ...base, operation: 'split', paths: ['foo/bar', 'a\nb'] }, 0),
+    [
+      ['Paths in first commit (2)', 'foo/bar\n"a\\nb"'],
+      ['First commit message', 'New title'],
+    ],
+  )
+  assert.deepEqual(fields({ ...base, operation: 'squash' }, 0), [
+    ['Combined message', 'New title'],
+  ])
+  assert.deepEqual(fields({ ...base, operation: 'drop' }, 0), [])
 })

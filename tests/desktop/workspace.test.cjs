@@ -194,6 +194,69 @@ function reviewed(overrides = {}) {
     ...overrides,
   }
 }
+test('a repository check keeps matching reviews and expires plans for a different branch or tip', async (t) => {
+  const branch = 'refs/heads/main'
+  for (const edit of [false, true]) {
+    const current = [branch, tip]
+    const { instance, root, calls } = await workspace(
+      t,
+      reviewed({ 'check-repository': current }),
+    )
+    await instance.open(root)
+    if (edit) await instance.previewEdits(edits())
+    else await instance.preview()
+    assert.deepEqual(await instance.checkRepository(), {
+      branch,
+      tip,
+      expired: false,
+    })
+    assert.deepEqual(calls.at(-1), {
+      dir: root,
+      action: 'check-repository',
+      args: [binding],
+    })
+    assert.ok(instance.review)
+    if (edit) current[0] = 'refs/heads/other'
+    else current[1] = newTip
+    assert.deepEqual(await instance.checkRepository(), {
+      branch: current[0],
+      tip: current[1],
+      expired: true,
+    })
+    const unexpected = () => assert.fail('A check never authorizes a rewrite')
+    await assert.rejects(
+      edit ? instance.applyEdits(unexpected) : instance.apply(unexpected),
+      /fresh .*preview/,
+    )
+    assert.equal(
+      instance.state().repo.branch,
+      current[0].slice('refs/heads/'.length),
+    )
+  }
+})
+
+test('a repository check rejects incomplete engine replies and needs no profile', async (t) => {
+  const reply = ['refs/heads/first', 'd'.repeat(64)]
+  const { instance, root } = await workspace(t, {
+    inspect: ['first', ''],
+    'check-repository': reply,
+  })
+  await instance.open(root)
+  assert.equal((await instance.checkRepository()).tip, reply[1])
+  assert.equal(instance.review, null)
+  for (const bad of [
+    [],
+    ['refs/heads/first'],
+    ['refs/tags/first', tip],
+    ['refs/heads/', tip],
+    ['refs/heads/first', tip, 'extra'],
+    ['refs/heads/first', 'zz'],
+  ]) {
+    reply.splice(0, reply.length, ...bad)
+    await assert.rejects(instance.checkRepository(), /invalid|incomplete/i)
+  }
+})
+
 test('edit apply can consume only the immutable reviewed bytes once, with a matching publication record', async (t) => {
   const { instance, root, calls } = await workspace(t, reviewed())
   await instance.open(root)

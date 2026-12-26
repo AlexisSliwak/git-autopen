@@ -34,6 +34,7 @@ const executable = path.join(
 )
 // Only operations that cannot change a repository may be stopped mid-read.
 const cancelable = new Set([
+  'checkRepository',
   'preview',
   'previewEdits',
   'graph',
@@ -259,6 +260,7 @@ function register() {
     return switchRepository(dir, draft, { recent: true })
   })
   handle('closeRepository', (draft) => switchRepository(null, draft))
+  handle('checkRepository', () => workspace.checkRepository())
   handle('reloadProfile', () => workspace.reloadProfile())
   handle('forgetRecent', async (dir) => {
     if (!workspace.recent.includes(dir))

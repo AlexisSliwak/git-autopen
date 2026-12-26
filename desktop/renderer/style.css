@@ -725,13 +725,28 @@ body.rail-hidden {
   margin-top: 3px;
   font-size: 13px;
 }
-.welcome-recent {
-  max-height: 33vh;
+.recent-rows {
+  max-height: 26vh;
   overflow: auto;
+  padding: 3px;
+  margin: -3px;
 }
-.welcome-recent h2 {
+.recent-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.recent-heading h2 {
   font-size: 15px;
-  margin-bottom: 8px;
+}
+.recent-heading .list-filter {
+  max-width: 226px;
+}
+.recent-heading input {
+  padding-block: 6px;
 }
 
 /* Overview, signing review and shared panels */
@@ -742,6 +757,19 @@ body.rail-hidden {
   letter-spacing: 0;
   font: 13px var(--mono);
   text-transform: none;
+}
+.overview .eyebrow .icon-button {
+  width: 25px;
+  height: 25px;
+}
+.overview .eyebrow .icon-button .icon {
+  width: 14px;
+  height: 14px;
+}
+.overview .repository-check {
+  margin: 18px 0 0;
+  white-space: normal;
+  align-items: center;
 }
 .overview h1 {
   margin: 10px 0 6px;
@@ -903,11 +931,27 @@ body.rail-hidden {
 .notice span {
   min-width: 0;
 }
+.notice.recovery-notice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.recovery-notice code {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+}
+.notice.recovery-notice .actions {
+  grid-column: 2;
+}
+.recovery-notice .actions button {
+  margin: 0;
+}
 .profile-conflict {
   flex-wrap: wrap;
   justify-content: space-between;
 }
 .profile-conflict .actions,
+.recovery-notice .actions,
 .draft-notice .actions {
   flex: none;
   margin: 0;
@@ -1095,6 +1139,49 @@ input.mono {
 .backup-id {
   justify-content: space-between;
 }
+.backup-id code {
+  margin-right: auto;
+}
+.backup-id [aria-expanded='true'] .glyph {
+  transform: rotate(180deg);
+}
+.backup-preview {
+  margin-block: 8px;
+  border-left: 2px solid var(--line);
+  padding: 6px 14px;
+}
+.backup-preview pre {
+  margin: 7px 0 0;
+  font: 13px/1.55 var(--mono);
+  max-height: 11lh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.backup-item.pinned {
+  box-shadow: inset 3px 0 var(--accent);
+}
+.backup-pin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 22px;
+  font-size: 13px;
+  color: var(--accent);
+  background: var(--accent-wash);
+  overflow-wrap: anywhere;
+}
+.backup-pin button {
+  margin-left: auto;
+  flex: none;
+}
+.backup-pin .glyph {
+  flex: none;
+}
+.backup-pin .button,
+.backup-item .button[aria-pressed='true'] {
+  color: var(--accent);
+}
 .backup-id .button {
   flex: none;
   min-height: 26px;
@@ -1143,10 +1230,31 @@ input.mono {
 .backup-item .actions {
   margin-top: 12px;
 }
+.guide-list {
+  overflow: clip;
+}
+.guide-list .list-tools {
+  position: sticky;
+  top: 58px;
+  z-index: 1;
+  background: var(--panel);
+}
 .guide-block {
   padding: 0 22px;
 }
+.guide-block mark {
+  color: inherit;
+  background: var(--amber-wash);
+  border-bottom: 1px solid var(--amber);
+}
+.guide-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 14px -3px;
+}
 .guide-block summary {
+  scroll-margin-top: 72px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1210,6 +1318,71 @@ dialog .actions {
   color: var(--red);
 }
 .modal-error:empty {
+  display: none;
+}
+#draftPreview {
+  width: min(640px, 90vw);
+  max-height: 85vh;
+}
+#draftPreview .modal-head {
+  margin-bottom: 4px;
+}
+#draftPreview h3 {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--edge);
+}
+#draftPreview dl {
+  margin: 10px 0;
+}
+#draftPreview dl > div,
+.draft-pager {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+#draftPreview dt {
+  font-size: 12px;
+  color: var(--muted);
+  width: 122px;
+  flex: none;
+}
+#draftPreview dd {
+  margin: 0;
+  padding-block: 6px;
+  flex: 1;
+  font: 12px/1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12lh;
+  overflow: auto;
+}
+#draftPreview .icon-button {
+  align-self: center;
+}
+#draftPreview small {
+  display: block;
+  color: var(--muted);
+}
+.draft-pager,
+.draft-copy-status {
+  padding: 3px 10px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--accent);
+  background: var(--accent-wash);
+  border-radius: 6px;
+}
+.draft-pager {
+  align-items: center;
+  justify-content: space-between;
+}
+.draft-copy-status {
+  position: sticky;
+  bottom: 0;
+  padding: 8px 12px;
+}
+.draft-copy-status:empty {
   display: none;
 }
 #toast {

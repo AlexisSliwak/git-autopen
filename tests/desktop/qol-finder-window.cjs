@@ -60,16 +60,99 @@ async function exerciseFinder({
     await js('document.querySelector("#jump-0 bdi").textContent'),
     'Make the playhead keyboard accessible',
   )
+  assert.equal(
+    await js('document.querySelector("#jump-0 em").textContent'),
+    'Nadia Iqbal',
+  )
+  assert.match(
+    await js('document.querySelector("#finderStatus").textContent'),
+    /Nadia Iqbal, [0-9a-f]{8}$/,
+  )
+  const category = (name) => '#finder [data-finder-kind="' + name + '"]'
+  const count = (name) =>
+    js(
+      `document.querySelector(${JSON.stringify(category(name))}).querySelector('span').textContent`,
+    )
+  assert.equal(await count('commit'), '1')
+  assert.equal(await count('ref'), '0')
+  await click(category('ref'))
+  assert.equal(
+    await js('document.querySelectorAll("#finder [data-pick]").length'),
+    0,
+  )
+  assert.equal(await js('document.activeElement.id'), 'jumpQuery')
+  await click('#showAllResults')
+  assert.equal(await value('#jumpQuery'), 'NaDia playhead')
+  assert.equal(
+    await js('document.querySelector("#jump-0 small").textContent'),
+    'commit',
+  )
+  await click(category('ref'))
+  await fill('#jumpQuery', 'origin/main')
+  assert.equal(await count('ref'), '1')
+  assert.equal(
+    await js('document.querySelector("#jump-0 small").textContent'),
+    'remote',
+  )
+  await fill('#jumpQuery', original.slice(0, 8))
+  assert.notEqual(
+    await js('document.querySelector("#jump-0 small")?.textContent'),
+    'ID',
+  )
+  await key(category('ref'), 'ArrowLeft')
+  assert.equal(await js('document.activeElement.dataset.finderKind'), 'commit')
+  assert.equal(
+    await js('document.querySelector("#jump-0 small").textContent'),
+    'ID',
+  )
+  await click(category(''))
+  await js(
+    'document.querySelector("#jumpQuery").setSelectionRange(2, 5, "backward")',
+  )
+  await key('#jumpQuery', 'Tab', { ctrlKey: true })
+  await expect(
+    'document.querySelector("#finder [data-mode=actions]").ariaPressed === "true"',
+  )
+  await key('#jumpQuery', 'Tab', { ctrlKey: true, shiftKey: true })
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.id,document.activeElement.selectionStart,document.activeElement.selectionEnd,document.activeElement.selectionDirection]',
+    ),
+    ['jumpQuery', 2, 5, 'backward'],
+  )
   await key('#jumpQuery', 'Escape')
   assert.equal(await value('#jumpQuery'), '')
 
   win.setSize(820, 640)
   await expect('innerWidth < 850')
+  await fits()
+  await shot('finder-go-to-small')
   await click('#finder [data-mode=actions]')
   await expect(
     'document.activeElement.id === "jumpQuery" && !!document.querySelector("#finder [data-pick]")',
   )
+  await click(category('Settings'))
+  await fill('#jumpQuery', 'keyboard')
+  assert.ok(Number(await count('Settings')) > 0)
+  assert.ok(
+    await js(
+      '[...document.querySelectorAll("#finder .jump-item small")].every(el => el.textContent === "Settings")',
+    ),
+  )
+  await key('#jumpQuery', 'p', mod)
+  await expect(
+    'document.querySelector("#finder [data-mode=jump]").ariaPressed === "true"',
+  )
+  await key('#jumpQuery', 'k', mod)
+  assert.equal(await value('#jumpQuery'), 'keyboard')
+  assert.equal(
+    await js(
+      'document.querySelector(".finder-kinds [aria-pressed=true]").dataset.finderKind',
+    ),
+    'Settings',
+  )
   await fits()
+  await shot('finder-actions-small')
   await click('#finder [data-mode=refs]')
   await click('[data-ref-kind=remote]')
   await fill('#jumpQuery', 'Main ORIGIN')
@@ -77,6 +160,19 @@ async function exerciseFinder({
     await js('document.querySelectorAll("#finder [data-pick]").length'),
     1,
   )
+  assert.ok(
+    await js(`(() => {
+    const input = document.querySelector('#jumpQuery')
+    input.select()
+    const nativeCopy = input.dispatchEvent(new KeyboardEvent('keydown',
+      ${JSON.stringify({ key: 'c', ...mod, bubbles: true, cancelable: true })}))
+    input.setSelectionRange(0, 0)
+    return nativeCopy
+  })()`),
+  )
+  await key('#jumpQuery', 'c', mod)
+  await idle()
+  await waitFor(() => clipboardText() === 'refs/remotes/origin/main')
   await copy('#jump-0 [data-copy-result]', 'refs/remotes/origin/main')
   await click('#jumpClear')
   await click('[data-ref-kind=branch]')
@@ -157,6 +253,31 @@ async function exerciseFinder({
     await js('document.querySelector("#copyObject code").textContent'),
   )
 
+  // The gutter is one inert text node even when a very large file is open.
+  await js(`(() => {
+    const gutter = document.querySelector('.blob-view pre:first-child')
+    const y = gutter.getBoundingClientRect().top + parseFloat(getComputedStyle(gutter).lineHeight) * 3.5
+    gutter.dispatchEvent(new MouseEvent('click', { detail:1, clientY:y, bubbles:true }))
+  })()`)
+  assert.equal(await value('#blobLine'), '4')
+  await key('.blob-view', 'ArrowDown')
+  assert.equal(await value('#blobLine'), '5')
+  await copy('#copyLocation', path + ':5')
+  await key('.blob-view', 'PageDown')
+  assert.ok(Number(await value('#blobLine')) > 5)
+  const scroll = await js(`(() => {
+    const view = document.querySelector('.blob-view')
+    view.scrollTop = 200 * parseFloat(getComputedStyle(view.lastElementChild).lineHeight)
+    return view.scrollTop
+  })()`)
+  await key('.blob-view', 'ArrowDown')
+  assert.ok(Number(await value('#blobLine')) > 200)
+  assert.equal(
+    await js('document.querySelector(".blob-view").scrollTop'),
+    scroll,
+  )
+  await key('.blob-view', 'Home')
+  assert.equal(await value('#blobLine'), '1')
   await key('.blob-view', 'f', mod)
   assert.equal(await js('document.activeElement.id'), 'blobFind')
   await fill('#blobFind', '.*')
@@ -202,7 +323,7 @@ async function exerciseFinder({
   )
   assert.equal(
     await js('document.querySelector("#blobMatches").textContent'),
-    '5 of 9',
+    '7 of 11',
   )
   await key('.line-authors [tabindex="0"]', 'ArrowUp')
   assert.equal(await js('document.activeElement.dataset.line'), '404')
@@ -213,6 +334,69 @@ async function exerciseFinder({
   assert.match(
     await js('document.querySelector("#finder .origin-summary").textContent'),
     /Initialize the desktop workspace/,
+  )
+  await copy('#copyLocation', path + ':404')
+  await fill('#blobFind', 'Line 805')
+  assert.equal(await value('#blobLine'), '404')
+  assert.equal(
+    await js('document.querySelector("#blobMatches").textContent'),
+    '1 match · Enter',
+  )
+  assert.ok(await js('document.querySelector("#blobNext").offsetWidth > 0'))
+  await fits()
+  // Typing never leaves this blame page. Editing the query while an explicit
+  // cross-page read is pending must also keep the new query and its hit.
+  await js(`(() => {
+    const input = document.querySelector('#blobFind')
+    input.focus()
+    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}))
+    input.value = 'Line 404'
+    input.dispatchEvent(new Event('input', {bubbles:true}))
+  })()`)
+  await idle()
+  assert.equal(await value('#blobLine'), '404')
+  assert.equal(await value('#blobFind'), 'Line 404')
+  assert.equal(
+    await js('document.querySelector("#finderError").textContent'),
+    '',
+  )
+  await fill('#blobFind', 'Line 805')
+  await key('#blobFind', 'Enter')
+  await idle()
+  assert.equal(await value('#blobLine'), '805')
+  assert.equal(await js('document.activeElement.id'), 'blobFind')
+  assert.equal(
+    await js('document.querySelectorAll(".line-authors button").length'),
+    5,
+  )
+  await fill('#blobFind', 'lINe 40')
+  await key('#blobFind', 'Enter', { shiftKey: true })
+  await idle()
+  assert.equal(await value('#blobLine'), '409')
+  await key('#blobFind', 'Enter')
+  await idle()
+  assert.equal(await value('#blobLine'), '40')
+  const top = await js(`(() => {
+    document.querySelector('#blobFind').setSelectionRange(1, 4, 'backward')
+    const view = document.querySelector('.blob-view')
+    view.scrollTop += 21
+    return view.scrollTop
+  })()`)
+  assert.ok(top > 0)
+  await key('#blobFind', 'Tab', { ctrlKey: true })
+  await expect(
+    'document.activeElement.id === "jumpQuery" && !document.querySelector(".blob-view")',
+  )
+  await key('#jumpQuery', 'Tab', { ctrlKey: true, shiftKey: true })
+  assert.deepEqual(
+    await js(
+      `[document.activeElement.id,document.activeElement.value,document.activeElement.selectionStart,document.activeElement.selectionEnd,document.activeElement.selectionDirection,document.querySelector('.blob-view').scrollTop,document.querySelector('.line-authors [tabindex="0"]').dataset.line,CSS.highlights.has('finder-match')]`,
+    ),
+    ['blobFind', 'lINe 40', 1, 4, 'backward', top, '40', true],
+  )
+  assert.equal(
+    await js('document.querySelector("#finderStatus").textContent'),
+    'lines.txt, line 40',
   )
   await goLine(400)
   assert.equal(
@@ -228,6 +412,16 @@ async function exerciseFinder({
   )
   await fits()
   await shot('finder-blame-small')
+  await key('.line-authors [tabindex="0"]', 'Home', mod)
+  assert.equal(await js('document.activeElement.dataset.line'), '1')
+  await key('.line-authors [tabindex="0"]', 'End')
+  assert.equal(await js('document.activeElement.dataset.line'), '400')
+  await key('.line-authors [tabindex="0"]', 'ArrowDown')
+  await idle()
+  assert.equal(await js('document.activeElement.dataset.line'), '401')
+  await key('.line-authors [tabindex="0"]', 'ArrowUp')
+  await idle()
+  assert.equal(await js('document.activeElement.dataset.line'), '400')
   const pageFrom = async (start) => {
     const selector = '#finder [data-start="' + start + '"]'
     await js('document.querySelector(' + JSON.stringify(selector) + ').focus()')
@@ -267,6 +461,47 @@ async function exerciseFinder({
   await key('#jumpQuery', 'Enter')
   await idle()
   await expect('!!document.querySelector(".blob-view")')
+  await js(`(() => {
+    const input = document.querySelector('#blobFind')
+    input.focus()
+    input.dispatchEvent(new KeyboardEvent('keydown', { key:'ArrowUp',altKey:true,bubbles:true,cancelable:true }))
+    input.value = 'values'
+    input.dispatchEvent(new Event('input', { bubbles:true }))
+  })()`)
+  await idle()
+  assert.equal(await value('#blobFind'), 'values')
+  assert.equal(
+    await js(
+      'document.querySelector(".path-crumbs > :last-child").textContent',
+    ),
+    name,
+  )
+  await fill('#blobFind', 'ticks')
+  await js('document.querySelector("#blobFind").setSelectionRange(1, 3)')
+  await key('#blobFind', 'ArrowUp', { altKey: true })
+  await idle()
+  const sibling = await js(
+    'document.querySelector(".path-crumbs > :last-child").textContent',
+  )
+  assert.notEqual(sibling, name)
+  assert.equal(await js('document.activeElement.id'), 'blobFind')
+  assert.equal(await value('#blobFind'), 'ticks')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.selectionStart, document.activeElement.selectionEnd]',
+    ),
+    [1, 3],
+  )
+  assert.ok(
+    await js('document.querySelector("[data-file-step=previous]").disabled'),
+  )
+  await copy('#copyPath', sibling)
+  await js('document.querySelector("[data-file-step=next]").focus()')
+  await click('[data-file-step=next]')
+  await idle()
+  assert.equal(await js('document.activeElement.dataset.fileStep'), 'previous')
+  await copy('#copyPath', name)
+  await fits()
   await js(
     'document.querySelector("#finder").dispatchEvent(new Event("cancel", { cancelable:true }))',
   )
@@ -313,6 +548,15 @@ async function exerciseFinderPages({ js, click, expect }) {
   assert.equal(await rows(), 120)
   await step('ArrowUp')
   assert.equal(await selected(), '119')
+  const scroll = await js('document.querySelector("#jumpResults").scrollTop')
+  assert.ok(scroll > 0)
+  await click('#finder [data-mode=actions]')
+  await click('#finder [data-mode=jump]')
+  assert.equal(await selected(), '119')
+  assert.equal(
+    await js('document.querySelector("#jumpResults").scrollTop'),
+    scroll,
+  )
   await step('ArrowDown')
   assert.equal(await selected(), '120')
   await step('End')

@@ -52,6 +52,13 @@
 #identityMatches strong {
   font-size: 13px;
 }
+#identityMatches .match-counts {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+#identityMatches .link {
+  justify-self: start;
+}
 #profileForm .key-bar {
   margin-bottom: 12px;
 }
@@ -141,6 +148,68 @@
 #signingDialog h2 {
   font-size: 17px;
   letter-spacing: -0.4px;
+}
+#signingDialog #reviewIntro {
+  margin: 0 18px 12px;
+}
+.signing-review {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 44px;
+  padding: 0 18px 8px;
+}
+.signing-review table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.signing-review th,
+.signing-review td {
+  padding: 10px 8px;
+  vertical-align: top;
+}
+.signing-review thead th {
+  position: sticky;
+  top: 0;
+  background: var(--inset);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.signing-review th:first-child {
+  width: 140px;
+}
+.signing-review tr + tr {
+  border-top: 1px solid var(--edge);
+}
+.signing-review tr:has(:checked) {
+  background: var(--accent-wash);
+}
+.signing-review label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  cursor: pointer;
+}
+.signing-review input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--action);
+}
+.signing-review td {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.signing-review code {
+  display: block;
+  margin-bottom: 4px;
 }
 .signing-filter {
   padding: 0 18px 10px;

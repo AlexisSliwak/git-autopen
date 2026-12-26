@@ -1,5 +1,12 @@
 'use strict'
 
+function commandHint(action) {
+  const key = model.preferences.global.shortcuts[action]
+  return [commandNames[action], key && shortcutLabel(key)]
+    .filter(Boolean)
+    .join(' · ')
+}
+
 // Keep the MRU index used by the main process even when pins change display order.
 function recentEntries() {
   return model.recent
@@ -7,6 +14,232 @@ function recentEntries() {
     .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
 }
 
+function destinations() {
+  return [
+    ...recentEntries()
+      .filter((r) => r.dir !== model.repo?.dir)
+      .map(({ dir, name, index, pinned }) => ({
+        label: name,
+        hint: dir,
+        kind: 'Recent repository',
+        graphic: pinned ? 'pin' : 'folder-git-2',
+        open: () => actions.recent(index),
+      })),
+    ...workspaceDestinations(),
+    ...contextActions(),
+    ...settingsDestinations(),
+    ...guideDestinations(),
+  ]
+}
+function actionDestinations() {
+  return [
+    ...contextActions(),
+    ...workspaceDestinations(),
+    ...settingsDestinations(),
+    ...guideDestinations(),
+  ]
+}
+function workspaceDestinations() {
+  const pages = [
+    ['pick', 'Open repository', 'folder-open'],
+    ...(model.repo
+      ? [
+          ['workspace', 'Overview', 'panels-top-left'],
+          ['history', 'History', 'git-branch'],
+          ['profile', 'Signing profile', 'key-round'],
+          ['backups', 'Backups', 'archive'],
+        ]
+      : []),
+    ['guide', 'History guide', 'book-open'],
+  ]
+  return [
+    ...pages.map(([action, label, graphic]) => ({
+      label,
+      graphic,
+      kind: 'Workspace',
+      hint: commandHint(action),
+      open: actions[action],
+    })),
+    ...Object.entries(sections).map(([section, name]) => ({
+      label: section === 'shortcuts' ? 'Keyboard shortcuts' : name,
+      hint: {
+        general: 'Preferences and project overrides',
+        updates: 'Versions and release channels',
+        shortcuts: 'Key bindings',
+        support: 'Diagnostics, report a bug or suggest an improvement',
+      }[section],
+      kind: 'Settings',
+      graphic: 'sliders',
+      open: () => settingsSection(section),
+    })),
+  ]
+}
+
+// A match is never a command name. Keep write actions and confirmations out
+// of search results. For those workflows, reveal the relevant controls.
+function contextActions() {
+  const items = []
+  const add = (label, graphic, hint, open, kind = 'Workspace', keywords = '') =>
+    items.push({ label, graphic, hint, open, kind, keywords })
+
+  if (model.page === 'history') {
+    const controls = [
+      [
+        'selection',
+        'Show selected commits',
+        'filter',
+        'Include hidden selections',
+      ],
+      ['resumeGraph', 'Back to graph', 'previous', 'Restore previous filters'],
+      [
+        'undoSelection',
+        'Undo selection change',
+        'undo',
+        'Restore last selection',
+      ],
+      [
+        'redoSelection',
+        'Redo selection change',
+        'redo',
+        'Reapply last selection',
+      ],
+      ['copySelection', 'Copy selected commit IDs', 'copy', 'Full IDs'],
+      ['compare', 'Compare selected commits', 'diff', 'Open changes'],
+      ['comparePin', 'Compare with pinned commit', 'diff', 'Open changes'],
+      ['files', 'Show commit changes', 'diff', 'Inspect patch'],
+      ['copyId', 'Copy commit ID', 'copy', 'Full ID of focused commit'],
+      ['copyMessage', 'Copy commit message', 'copy', 'Full message'],
+      ['help', 'History keyboard shortcuts', 'keyboard', 'Show or hide hints'],
+    ]
+    for (const [id, label, graphic, hint] of controls) {
+      const enabled = () =>
+        content.querySelector(
+          `[data-h="${id}"]:not(:disabled):not([aria-disabled=true])`,
+        )
+      if (enabled())
+        add(label, graphic, hint, () => enabled()?.click(), 'History')
+    }
+    for (const [tab, label, graphic] of [
+      ['refs', 'Browse branches, tags and backups', 'git-branch'],
+      ['events', 'Search HEAD reflog', 'history'],
+      ['stashes', 'Browse stashes', 'archive'],
+    ])
+      if (model.repo && content.querySelector('#historyScope'))
+        add(
+          label,
+          graphic,
+          'Go to',
+          () => historyWorkspace.finder(tab),
+          'History',
+        )
+  }
+  if (model.repo) {
+    if (historyWorkspace.hasEditor())
+      add(
+        'Resume history edits',
+        'edit',
+        'Open the current editor',
+        resumeEditor,
+        'Drafts',
+      )
+    if (model.draft?.dirty)
+      add(
+        'Resume signing profile',
+        'key-round',
+        'Review unsaved changes',
+        actions.profile,
+        'Drafts',
+      )
+    if (model.pending)
+      add(
+        'Inspect interrupted rewrite',
+        'scan-line',
+        'Review branch and backup',
+        () => revealControl('[data-action=acknowledge]'),
+        'Recovery',
+      )
+    if (model.recoveryDraft)
+      add(
+        model.recoveryDraft.unreadable
+          ? 'Review unreadable draft'
+          : 'Recover unfinished work',
+        'history',
+        'Review local draft',
+        revealDraftNotice,
+        'Recovery',
+        model.recoveryDraft.unreadable
+          ? 'check again show in folder'
+          : 'export',
+      )
+    else if (hasDraft())
+      add(
+        'Export draft',
+        'download',
+        'Open draft tools',
+        () => showDraftTools('exportDraft'),
+        'Drafts',
+      )
+    else if (!historyWorkspace.hasEditor() && !model.pending)
+      add(
+        'Import draft',
+        'folder-open',
+        'Open draft tools',
+        () => showDraftTools('importDraft'),
+        'Drafts',
+      )
+    if (model.reversal)
+      add(
+        model.reversal.redo ? 'Review redo rewrite' : 'Review undo rewrite',
+        'history',
+        'Open Backups',
+        actions.backups,
+        'Recovery',
+      )
+    if (!model.pending && !model.recoveryDraft)
+      add(
+        'Preview history signing',
+        'scan-line',
+        model.draft?.dirty
+          ? 'Review profile first'
+          : historyWorkspace.hasEditor()
+            ? 'Resume history edits'
+            : model.repo.profile
+              ? commandHint('preview')
+              : 'Choose a signing profile',
+        actions.preview,
+        'Signing',
+      )
+    add('Copy repository path', 'copy', model.repo.dir, actions.copyPath)
+    if (model.repo.branch)
+      add(
+        'Copy branch name',
+        'git-branch',
+        model.repo.branch,
+        actions.copyBranch,
+      )
+    add(
+      'Switch or close repository',
+      'folder-git-2',
+      'Manage pinned and recent folders',
+      actions.repositories,
+    )
+  }
+  if (model.page !== 'workspace' || model.repo)
+    add(
+      model.collapsed ? 'Show sidebar' : 'Hide sidebar',
+      'panel-left',
+      commandHint('toggleRail'),
+      actions.toggleRail,
+    )
+  if (!model.repo)
+    add(
+      'Open repository switcher',
+      'folder-open',
+      'Manage recent folders',
+      actions.repositories,
+    )
+  return items
+}
 function revealControl(selector) {
   const target = content.querySelector(selector)
   if (target) {

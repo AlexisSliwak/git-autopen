@@ -1,0 +1,294 @@
+/* The persistent header keeps the shared Cancel button mounted during reads. */
+#finderBody {
+  display: contents;
+}
+#finder {
+  width: min(748px, 94vw);
+}
+#finder .finder-head {
+  gap: 5px;
+}
+#finder .finder-head [data-mode] {
+  padding: 8px 10px;
+  gap: 6px;
+  white-space: nowrap;
+}
+#finder .finder-search {
+  padding-right: 7px;
+}
+#jumpQuery {
+  min-width: 0;
+  color: var(--text);
+}
+#jumpQuery::-webkit-search-cancel-button {
+  display: none;
+}
+#finderError:not(:empty) {
+  flex: none;
+  padding: 9px 17px;
+  max-height: 12vh;
+  overflow: auto;
+}
+#finder .finder-footer {
+  min-height: 44px;
+  padding-block: 7px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+#finder .finder-footer .icon-button {
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--line);
+}
+#finder .finder-footer .link {
+  padding: 5px;
+  font-size: 12px;
+}
+.finder-kinds {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 2px 16px 6px;
+}
+.finder-kinds button {
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  padding: 5px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.finder-kinds button:hover {
+  background: var(--hover);
+}
+.finder-kinds button[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-wash);
+}
+.finder-kinds button span {
+  margin-left: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.finder-head-ref {
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--green);
+  background: var(--green-wash);
+  font-size: 10px;
+  font-weight: 650;
+}
+#finder .jump-item :is(code, small, [data-copy-result], [data-compare]) {
+  flex: none;
+}
+#finder .jump-folder {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  row-gap: 4px;
+}
+#finder .jump-folder em {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: none;
+  font: 11px var(--mono);
+  color: var(--muted);
+}
+#finder .jump-item.chosen {
+  background: var(--accent-wash);
+  border-color: var(--accent-line);
+}
+#finder .jump-item [data-copy-result] {
+  padding: 7px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+#finder .jump-item:not(:hover, :focus-within, .chosen) [data-copy-result] {
+  opacity: 0;
+}
+#finder .jump-item [data-copy-result]:hover {
+  color: var(--accent);
+  background: var(--hover);
+}
+#finder .i-check {
+  color: var(--green);
+}
+
+/* Let the path scroll horizontally instead of pushing a deep file off-screen. */
+.finder-path {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px 0;
+  min-height: 36px;
+  color: var(--muted);
+}
+#finder .path-crumbs {
+  flex: 1;
+  flex-wrap: nowrap;
+  padding: 4px;
+  min-width: 0;
+  white-space: nowrap;
+  scrollbar-width: thin;
+}
+#finder .path-crumbs > :is(button, bdi) {
+  flex: none;
+  max-width: min(40vw, 330px);
+  padding: 4px;
+  border-radius: 4px;
+}
+#finder .path-crumbs button:hover {
+  background: var(--hover);
+}
+#finder .path-crumbs > :last-child {
+  color: var(--text);
+  font-weight: 600;
+}
+#copyObject {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 4px;
+  color: var(--dim);
+}
+#copyObject:hover {
+  color: var(--accent);
+  background: var(--hover);
+}
+#copyObject .icon {
+  width: 13px;
+  height: 13px;
+}
+#finder .blob-head {
+  flex-wrap: wrap;
+  padding-block: 6px;
+}
+.blob-tools,
+.blob-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.blob-tools {
+  flex: none;
+  padding: 0 16px 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.blob-tools label {
+  margin: 0 0 0 8px;
+  font-size: inherit;
+}
+.blob-search {
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
+  border-radius: 6px;
+  padding: 1px 4px 1px 9px;
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+.blob-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-wash);
+}
+.blob-search .glyph {
+  flex: none;
+}
+.blob-tools .icon-button {
+  width: 28px;
+  height: 28px;
+}
+#blobFind {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 4px;
+  background: transparent;
+  color: var(--text);
+  outline: none;
+  border: 0;
+  font-size: 12px;
+}
+#blobMatches {
+  margin-right: 4px;
+  font-size: 11px;
+}
+#blobLine {
+  padding: 6px 8px;
+  width: 76px;
+  height: 34px;
+  color: var(--text);
+  text-align: right;
+  font: 12px var(--mono);
+}
+#blobLine[aria-invalid='true'] {
+  border-color: var(--red);
+}
+#finder .blob-view {
+  align-items: flex-start;
+  gap: 0;
+}
+#finder .blob-view pre {
+  line-height: 21px;
+  background-image: linear-gradient(var(--accent-wash), var(--accent-wash));
+  background-position: left var(--line-offset);
+  background-size: 100% 21px;
+  background-repeat: no-repeat;
+}
+#finder .blob-view pre:last-child {
+  padding-left: 16px;
+  flex: 1 0 max-content;
+  min-height: 100%;
+}
+#finder .blob-view pre:first-child,
+#finder .line-authors {
+  flex: none;
+  z-index: 1;
+}
+#finder #copyOrigin {
+  min-height: 26px;
+  padding: 3px 6px;
+  color: var(--accent);
+}
+#copyOrigin code {
+  color: inherit;
+}
+.origin-summary {
+  flex: 1;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--ink);
+}
+#finder .line-authors button[tabindex='0'] {
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+#finder .line-authors button[tabindex='0'] :is(bdi, code) {
+  visibility: visible;
+}
+#finder .line-authors button {
+  grid-template-columns: 59px min(120px, 13vw) 43px;
+}
+#finder ::highlight(finder-match) {
+  color: var(--action-ink);
+  background-color: var(--action);
+}
+@media (max-width: 860px) {
+  #finder .finder-head [data-mode] {
+    padding-inline: 8px;
+  }
+  #finder .finder-footer {
+    gap: 6px;
+  }
+}

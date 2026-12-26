@@ -307,9 +307,11 @@ function install(data, shell) {
         await text('Open a Git repository')
         await click('.welcome-tools ' + button('goTo'))
         await expect('document.activeElement.id === "jumpQuery"')
-        assert.equal(
-          await js('document.querySelectorAll("#finder [data-mode]").length'),
-          1,
+        assert.deepEqual(
+          await js(
+            '[...document.querySelectorAll("#finder [data-mode]")].map(el=>el.dataset.mode)',
+          ),
+          ['jump', 'actions'],
         )
         await fill('#jumpQuery', 'abcdef0123')
         assert.equal(

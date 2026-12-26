@@ -969,57 +969,9 @@ function settingsSection(section) {
       model.dismissed = model.update.available.version
   })
 }
-// Search results may navigate but can never run a write or approve a plan.
-function destinations() {
-  const pages = [
-    ['pick', 'Open repository', 'folder-open'],
-    ...(model.repo
-      ? [
-          ['workspace', 'Overview', 'panels-top-left'],
-          ['history', 'History', 'git-branch'],
-          ['profile', 'Signing profile', 'key-round'],
-          ['backups', 'Backups', 'archive'],
-        ]
-      : []),
-    ['guide', 'History guide', 'book-open'],
-  ]
-  return [
-    ...model.recent.flatMap(({ dir, name }, i) =>
-      dir === model.repo?.dir
-        ? []
-        : [
-            {
-              label: name,
-              hint: dir,
-              kind: 'Recent repository',
-              graphic: 'folder-git-2',
-              open: () => actions.recent(i),
-            },
-          ],
-    ),
-    ...pages.map(([action, label, graphic]) => ({
-      label,
-      graphic,
-      kind: 'Workspace',
-      hint: commandNames[action],
-      open: actions[action],
-    })),
-    ...Object.entries(sections).map(([section, name]) => ({
-      label: section === 'shortcuts' ? 'Keyboard shortcuts' : name,
-      hint: {
-        general: 'Preferences and project overrides',
-        updates: 'Versions and release channels',
-        shortcuts: 'Key bindings',
-        support: 'Diagnostics, report a bug or suggest an improvement',
-      }[section],
-      kind: 'Settings',
-      graphic: 'sliders',
-      open: () => settingsSection(section),
-    })),
-  ]
-}
 const actions = {
   goTo: () => historyWorkspace.finder('jump'),
+  findActions: () => historyWorkspace.finder('actions'),
   resumeEditor,
   toggleGuide,
   copyPlan: () => {
@@ -1577,7 +1529,9 @@ document.addEventListener('keydown', (event) => {
       return
     }
   }
-  const action = bound || (combination === 'P' ? 'goTo' : null)
+  const action =
+    bound ||
+    (combination === 'K' ? 'findActions' : combination === 'P' ? 'goTo' : null)
   if (!action && !recording) return
   event.preventDefault()
   if (recording) assignShortcut(recording, combination)

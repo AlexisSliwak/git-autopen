@@ -81,6 +81,7 @@ async function afterPack({ appOutDir, packager }) {
     'desktop/renderer/guide.js',
     'desktop/renderer/editor.css',
     'desktop/renderer/diff.css',
+    'desktop/renderer/finder.css',
     'desktop/renderer/signing.css',
     'desktop/renderer/graph.js',
     'desktop/renderer/history.js',

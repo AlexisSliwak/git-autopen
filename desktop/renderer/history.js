@@ -1062,6 +1062,14 @@ const historyWorkspace = (() => {
   function inspector() {
     const el = document.querySelector('#inspector')
     if (!el || !s.data) return
+    diffViewer.remember()
+    const inactive = (key) => {
+      if (key === 'files' && !s.focus && !s.comparison)
+        return 'disabled data-block'
+      if (key === 'edit' && !s.editor && !s.focus && !s.selected.size)
+        return 'disabled data-block'
+      return ''
+    }
     const tabs = [
       ['details', 'Details'],
       ['files', 'Changes'],
@@ -1073,12 +1081,12 @@ const historyWorkspace = (() => {
         : s.tab === 'files'
           ? diffViewer.view(s)
           : historyEditor.view(s)
-    el.innerHTML = `<div class="inspector-nav">${tabs.map(([key, label]) => `<button type="button" data-h="${key}" aria-pressed="${key === s.tab}">${label}</button>`).join('')}<span class="grow"></span>
+    el.innerHTML = `<div class="inspector-nav">${tabs.map(([key, label]) => `<button type="button" data-h="${key}" ${inactive(key)} aria-pressed="${key === s.tab}">${label}</button>`).join('')}<span class="grow"></span>
       ${s.expanded ? histButton('expand', 'Show graph', 'contract', 'quiet') : histIcon('expand', 'Expand inspector', 'expand')}</div>
       ${s.issue ? `<div class="pane-error" role="alert">${escape(s.issue)}${histIcon('dismiss', 'Dismiss error', 'x')}</div>` : ''}
       ${s.result ? `<div class="edit-result">${icon('circle-check')}<span>Saved ${short(s.result.newTip)} with a backup.</span>${button('backups', 'Backups', null, 'mini quiet')}${histIcon('clearResult', 'Dismiss confirmation', 'x')}</div>` : ''}
       ${view}`
-    if (s.tab === 'files' && s.comparison?.search) diffViewer.find(s.comparison)
+    if (s.tab === 'files' && s.comparison) diffViewer.mount(s.comparison)
   }
   function refresh({ reveal = false, focus = false } = {}) {
     const split = document.querySelector('#historySplit')

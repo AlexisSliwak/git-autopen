@@ -782,6 +782,15 @@ function guideView() {
       : '')
   )
 }
+async function copyWorkspaceText(value, label, message = label + ' copied.') {
+  if (!value || model.busy) return
+  try {
+    await api.copy(value)
+    toast(message)
+  } catch (error) {
+    toast(error.message)
+  }
+}
 function draftNotice() {
   const offer = model.recoveryDraft
   if (!offer) return ''
@@ -809,6 +818,7 @@ function recoveryNotice() {
   return `<section class="notice recovery-notice">${icon('alert-circle')}<span>${escape(message)}</span>${button('acknowledge', 'Inspect outcome', 'scan-line', 'mini')}</section>`
 }
 function render() {
+  diffViewer.remember()
   sidebar()
   const welcome = model.page === 'workspace' && !model.repo
   document.body.classList.toggle('starting', welcome)

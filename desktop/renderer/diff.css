@@ -1,0 +1,229 @@
+/* The file filter and patch title stay put while each pane scrolls. */
+.diff-view {
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.diff-body {
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(194px, 24%) minmax(0, 1fr);
+  min-height: 195px;
+}
+.diff-file-bar {
+  grid-column: 1;
+  background: var(--inset);
+  border-right: 1px solid var(--edge);
+  border-bottom: 1px solid var(--faint);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 7px 10px 4px;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.diff-file-bar label,
+.diff-file-nav,
+.diff-hunks,
+.diff-search {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 5px;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.diff-file-bar label {
+  position: relative;
+  flex: 1 1 122px;
+}
+.diff-file-bar label .glyph {
+  position: absolute;
+  left: 8px;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+#diffFilter,
+#diffFile {
+  min-width: 0;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  height: 29px;
+  padding: 0 6px;
+  border-radius: 6px;
+}
+#diffFilter {
+  width: 100%;
+  padding-left: 27px;
+}
+#diffFilter::placeholder,
+#diffFind::placeholder {
+  color: var(--dim);
+}
+#diffFilter:hover,
+#diffFile:hover,
+#diffFind:hover {
+  border-color: var(--accent);
+}
+.diff-file-nav {
+  flex: 1 0 auto;
+  justify-content: space-between;
+  white-space: nowrap;
+}
+.diff-file-nav:has(button[hidden]) {
+  flex: none;
+}
+.diff-file-nav .glyph,
+.diff-hunks .glyph {
+  width: 14px;
+  height: 14px;
+}
+.patch-files {
+  position: relative;
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+}
+.patch-files .diff-page {
+  justify-content: center;
+  color: var(--accent);
+}
+.patch-files button:focus-visible,
+.patch:focus-visible {
+  outline-offset: -2px;
+}
+.patch-files button[aria-pressed='true'] {
+  box-shadow: inset 3px 0 var(--accent);
+}
+#patchView {
+  grid-row: 1 / -1;
+  grid-column: 2;
+}
+.patch-title {
+  gap: 6px;
+}
+.patch-title > span:first-child {
+  min-width: min(100%, 104px);
+}
+.diff-hunks {
+  gap: 2px;
+  padding-left: 9px;
+  margin-left: 3px;
+  border-left: 1px solid var(--edge);
+  white-space: nowrap;
+}
+.diff-hunks > span {
+  margin-right: 4px;
+}
+.diff-search {
+  flex: 1 1 150px;
+  flex-wrap: wrap;
+  max-width: 480px;
+}
+.diff-matches {
+  flex-wrap: wrap;
+}
+.diff-matches [data-h='diff-more-search'].button {
+  font-size: 11px;
+  padding-inline: 4px;
+  color: var(--accent);
+}
+.patch {
+  position: relative;
+}
+.patch .code-line.hunk {
+  border-left: 3px solid transparent;
+}
+.patch .code-line.hunk.active-hunk {
+  border-left-color: var(--accent);
+}
+.patch .code-line mark {
+  color: var(--text);
+  background: color-mix(in srgb, var(--green) 22%, transparent);
+  border-radius: 2px;
+}
+.patch .code-line.del mark {
+  background: color-mix(in srgb, var(--red) 22%, transparent);
+}
+.patch .code-line code strong {
+  color: var(--field);
+  background: var(--amber);
+  font-weight: inherit;
+  border-radius: 2px;
+}
+#patchView .no-commits {
+  min-height: 0;
+  flex: 1;
+  padding: 12px;
+  overflow: auto;
+}
+.diff-body:has(.diff-file-bar[hidden]) .patch-files {
+  display: none;
+}
+.diff-body:has(.diff-file-bar[hidden]) #patchView {
+  grid-area: 1 / 1 / -1 / -1;
+}
+@container panel (max-width: 685px) {
+  .diff-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .diff-file-bar {
+    padding: 6px 10px;
+    border-right: none;
+    gap: 6px;
+  }
+  .diff-file-bar label {
+    flex: 1 1 120px;
+  }
+  #diffFile {
+    flex: 2 1 145px;
+    max-width: none;
+  }
+  .diff-file-nav {
+    flex: none;
+    margin-left: auto;
+  }
+  #patchView {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .diff-tools,
+  .compare-bar,
+  .divergence,
+  .patch-title {
+    padding: 6px 10px;
+    gap: 5px;
+  }
+}
+@container panel (max-width: 455px) {
+  .diff-search {
+    flex-basis: 100%;
+  }
+  .diff-search #diffFind {
+    max-width: none;
+  }
+  .diff-file-nav {
+    order: 1;
+  }
+  #diffFile {
+    order: 2;
+    flex-basis: 100%;
+  }
+  .diff-hunks {
+    order: 1;
+    flex-basis: 100%;
+    padding: 0;
+    margin: 0;
+    border: none;
+  }
+  .diff-hunks > span {
+    margin-right: auto;
+  }
+  .diff-body {
+    min-height: 245px;
+  }
+}

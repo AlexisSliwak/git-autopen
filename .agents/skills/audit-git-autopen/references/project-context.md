@@ -71,8 +71,10 @@ desktop/main.cjs and desktop/controls.cjs. Use the settings and workspace Node
 tests, and the isolated settings-window.cjs fixture via `npm run test:ui`.
 Check that worktree overrides inherit changed defaults and reset never deletes
 profiles, recent folders or pending records. Race saves from both channels and
-check recovery after a writer exits. Reopen a moved, replaced or cleared
-repository. Check desktop/session.cjs against disconnected displays, collapsed
+check recovery after a writer exits. On Windows, overlap permission reads
+with a save. A temporary reader should allow replacement after closing. A
+lasting lock must leave the previous file intact and release the writer lock.
+Reopen a moved, replaced or cleared repository. Check desktop/session.cjs against disconnected displays, collapsed
 navigation, resized inspectors and diff layouts. Reopen a filtered, paged
 selection and pin with unchanged refs, then change a tag and repeat. Verify
 that only the matching snapshot restores the selection. Check Go to from the

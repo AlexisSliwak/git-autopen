@@ -9,10 +9,30 @@ const {
   mkdir,
 } = require('node:fs/promises')
 const path = require('node:path')
+const { setTimeout: delay } = require('node:timers/promises')
+
+// A Windows reader can block replacement even in this process. Queue only
+// access to the same destination, leaving temporary writes independent.
+const pending = new Map()
+async function withFileAccess(file, work) {
+  if (process.platform !== 'win32') return work()
+  const previous = pending.get(file)
+  const current = previous ? previous.then(work, work) : work()
+  pending.set(file, current)
+  try {
+    return await current
+  } finally {
+    if (pending.get(file) === current) pending.delete(file)
+  }
+}
+
+function readJSON(file, limit = 256 * 1024) {
+  return withFileAccess(file, () => readFileJSON(file, limit))
+}
 
 // Imports and app state are small, regular UTF-8 files. Limit reads even if a
 // selected file grows after the picker closes.
-async function readJSON(file, limit = 256 * 1024) {
+async function readFileJSON(file, limit) {
   // Reject devices, links and pipes before opening. On Unix also guard
   // against a replacement between the type check and the open.
   if (!(await lstat(file)).isFile()) throw new Error('Invalid file.')
@@ -64,6 +84,25 @@ async function cleanInterruptedWrites(directory) {
   if (failure) throw failure
 }
 
+// Windows can deny atomic replacement while another channel reads the file.
+// Retry the rename briefly. Never unlink the user's original to make room.
+async function replaceFile(temp, file) {
+  for (let wait = 10; ; wait *= 2) {
+    try {
+      await rename(temp, file)
+      return
+    } catch (error) {
+      if (
+        process.platform !== 'win32' ||
+        !['EPERM', 'EBUSY'].includes(error.code) ||
+        wait > 160
+      )
+        throw error
+      await delay(wait)
+    }
+  }
+}
+
 async function writeJSON(file, data, limit = 256 * 1024) {
   const body = JSON.stringify(data, null, 2) + '\n'
   if (Buffer.byteLength(body) > limit)
@@ -79,7 +118,7 @@ async function writeJSON(file, data, limit = 256 * 1024) {
     } finally {
       await output.close()
     }
-    await rename(temp, file)
+    await withFileAccess(file, () => replaceFile(temp, file))
   } catch (error) {
     await unlink(temp).catch(() => {})
     throw error

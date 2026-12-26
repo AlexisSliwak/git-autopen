@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
+const { setTimeout: delay } = require('node:timers/promises')
 const {
   Preferences,
   defaults,
@@ -242,6 +243,57 @@ test('stale preferences cannot silently replace a choice made by the other app',
   await other.change('global', 'notify', false)
   assert.equal((await reopen(file)).data.global.channel, 'nightly')
 })
+
+test('a preference save survives overlapping permission reads', async (t) => {
+  const file = await storage(t)
+  const store = await reopen(file)
+  await store.change('global', 'notify', false)
+  let done = false
+  const readers = Array.from({ length: 4 }, async () => {
+    do {
+      const reader = await reopen(file)
+      assert.equal(reader.warning, '')
+      assert.equal(reader.needsConsent, false)
+      assert.equal(reader.data.global.notify, false)
+    } while (!done)
+  })
+  try {
+    await store.change('global', 'channel', 'nightly')
+  } finally {
+    done = true
+    await Promise.all(readers)
+  }
+  assert.equal((await reopen(file)).data.global.channel, 'nightly')
+})
+
+test(
+  'Windows readers can release a settings file during a save and a lasting lock preserves the old copy',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const file = await storage(t)
+    const store = await reopen(file)
+    await store.change('global', 'notify', false)
+    const reader = await fs.open(file, 'r')
+    try {
+      await assert.rejects(
+        store.change('global', 'channel', 'nightly'),
+        /Could not save preferences/,
+      )
+      assert.equal(store.data.global.channel, 'stable')
+      assert.equal((await readJSON(file)).global.channel, 'stable')
+      assert.deepEqual(await fs.readdir(path.dirname(file)), [
+        path.basename(file),
+      ])
+      await Promise.all([
+        store.change('global', 'channel', 'nightly'),
+        delay(50).then(() => reader.close()),
+      ])
+    } finally {
+      await reader.close()
+    }
+    assert.equal((await reopen(file)).data.global.channel, 'nightly')
+  },
+)
 
 test('simultaneous writers cannot report success for a lost preference change', async (t) => {
   const file = await storage(t)

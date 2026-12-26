@@ -937,9 +937,19 @@ function install(data, shell) {
       ),
       false,
     )
+    // A background window can change activeElement without firing focusout.
+    // Verify that the real shortcut button receives focus before moving it.
+    if (!(await js('document.hasFocus()'))) win.show()
+    await expect('document.hasFocus()')
     await click('[data-binding=pick]')
+    await expect(
+      'document.activeElement.matches("[data-binding=pick][aria-pressed=true]")',
+    )
     await js('document.querySelector("[data-binding=profile]").focus()')
     await expect('!document.querySelector("[data-binding][aria-pressed=true]")')
+    assert.ok(
+      await js('document.activeElement.matches("[data-binding=profile]")'),
+    )
     await click('[data-binding=pick]')
     await key('k')
     await shortcut('K')

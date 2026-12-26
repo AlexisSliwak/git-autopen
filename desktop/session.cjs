@@ -1,4 +1,5 @@
 const { readJSON, writeJSON } = require('./storage.cjs')
+const { graphQuery, id, requireText } = require('./history.cjs')
 
 const pages = [
   'workspace',
@@ -10,7 +11,81 @@ const pages = [
 ]
 const sections = ['general', 'updates', 'shortcuts', 'support']
 
-function layout({ page, section, collapsed, inspectorWidth = null } = {}) {
+// Keep at most ten pages of positions. Never persist commit contents, trust
+// decisions or engine commands alongside the window layout.
+function historyView(value) {
+  if (!value) return null
+  try {
+    const { count, pin, folded, position } = value
+    const { focus, anchor, scroll, laneStart, selected, searchMode, type } =
+      position
+    const request = graphQuery(value.request)
+    if (
+      !Number.isSafeInteger(count) ||
+      count < 1 ||
+      count > 2400 ||
+      !Array.isArray(selected) ||
+      selected.length > count ||
+      new Set(selected).size !== selected.length ||
+      !Number.isFinite(scroll) ||
+      scroll < 0 ||
+      scroll > 2400 * 128 ||
+      !Number.isSafeInteger(laneStart) ||
+      laneStart < 0 ||
+      !Array.isArray(folded) ||
+      folded.length > 5 ||
+      !folded.every((name) =>
+        ['Branches', 'Tags', 'Remotes', 'Stash', 'Backups'].includes(name),
+      ) ||
+      ![
+        'all',
+        'mine',
+        'merges',
+        'signed',
+        'unsigned',
+        'refs',
+        'roots',
+        'empty',
+      ].includes(type) ||
+      !!request.filter !== !!request.query ||
+      /[\r\n]/.test(request.query) ||
+      searchMode !== (request.filter || 'loaded')
+    )
+      return null
+    const view = {
+      snapshot: id(value.snapshot),
+      request,
+      count,
+      pin: pin === '' ? '' : id(pin),
+      folded: [...new Set(folded)],
+      position: {
+        sourceName: requireText(position.sourceName),
+        focus: focus === '' ? '' : id(focus),
+        anchor: anchor === '' ? '' : id(anchor),
+        selected: selected.map(id),
+        search: request.query || requireText(position.search),
+        searchMode,
+        type,
+        scroll,
+        laneStart,
+      },
+    }
+    return Buffer.byteLength(JSON.stringify(view, null, 2)) <= 216 * 1024
+      ? view
+      : null
+  } catch {
+    // Invalid history must not prevent restoring a usable window.
+    return null
+  }
+}
+
+function layout({
+  page,
+  section,
+  collapsed,
+  inspectorWidth = null,
+  diffSplit,
+} = {}) {
   if (
     !pages.includes(page) ||
     !sections.includes(section) ||
@@ -21,6 +96,7 @@ function layout({ page, section, collapsed, inspectorWidth = null } = {}) {
     page,
     section,
     collapsed,
+    diffSplit: diffSplit === true,
     inspectorWidth:
       Number.isSafeInteger(inspectorWidth) &&
       inspectorWidth >= 290 &&
@@ -86,6 +162,7 @@ class Session {
     this.file = file
     this.layout = { page: 'workspace', section: 'general', collapsed: false }
     this.repository = null
+    this.history = null
     this.maximized = false
     this.warning = ''
     this.writing = Promise.resolve()
@@ -97,14 +174,19 @@ class Session {
       this.bounds = data.bounds
       this.maximized = data.maximized === true
       this.repository = data.repository
+      if (this.repository) this.rememberHistory(data.history)
     } catch (error) {
       if (error.code !== 'ENOENT')
         this.warning =
           'The previous session could not be read. Open a repository to start a new session.'
     }
   }
+  rememberHistory(value) {
+    this.history = historyView(value)
+  }
   save(win, repository) {
     this.repository = repository
+    if (!repository) this.history = null
     this.bounds = win.getNormalBounds()
     if (!win.isMinimized()) this.maximized = win.isMaximized()
     const data = {
@@ -112,6 +194,7 @@ class Session {
       maximized: this.maximized,
       layout: this.layout,
       repository,
+      history: this.history,
     }
     this.writing = this.writing
       .then(() => writeJSON(this.file, data))

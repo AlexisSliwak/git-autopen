@@ -1,6 +1,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
+const { execFileSync } = require('node:child_process')
 
 async function exercise({
   stage,
@@ -14,6 +15,8 @@ async function exercise({
   button,
   expect,
   screenshot,
+  denyDraftSave,
+  dialogs,
 }) {
   const message = 'Revisit the release notes\n\nKeep these details <local> ✨'
   const name = 'Not yet saved'
@@ -56,6 +59,110 @@ async function exercise({
     await waitFor(async () => !(await draftFile()))
     await assert.rejects(fs.stat(interrupted), { code: 'ENOENT' })
     assert.equal(await fs.readFile(unrelated, 'utf8'), 'keep')
+    await click('.graph-footer [data-h=edit]')
+    await text('Commit message')
+    await fill('#edit-message', 'Previous autosave')
+    await waitFor(async () => !!(await draftFile()))
+    denyDraftSave()
+    await fill('#edit-message', 'Retry this draft')
+    win.close()
+    await waitFor(() => dialogs.at(-1)?.title === 'Could not keep draft')
+    await expect('!document.body.inert')
+    assert.equal(
+      await js('document.querySelector("#edit-message").value'),
+      'Retry this draft',
+    )
+    // Close immediately, before the normal autosave delay.
+    await fill('#edit-message', message)
+    return
+  }
+  if (stage === 'draft-resume') {
+    await text('Recover draft')
+    await click(button('restoreWork'))
+    await text('Commit message')
+    assert.equal(
+      await js('document.querySelector("#edit-message").value'),
+      message,
+    )
+    await click('[data-page=profile]')
+    await text('Save signing profile')
+    await fill('#identityName', name)
+    await waitFor(async () => {
+      const file = await draftFile()
+      return (
+        file &&
+        JSON.parse(await fs.readFile(path.join(data, file))).profile?.name ===
+          name
+      )
+    })
+    await click('.repo-switch')
+    await click('#repositories ' + button('closeRepository'))
+    await expect(
+      'document.querySelector("#identityName")?.value === "Not yet saved"',
+    )
+    const folder = process.env.AUTOPEN_TEST_REPO
+    try {
+      // Even if Discard is selected, a failed destination must not unload work.
+      process.env.AUTOPEN_TEST_REPO = data
+      await click('.repo-switch')
+      await click('#repositories ' + button('pick'))
+      await expect('!!document.querySelector("main [role=alert]")')
+      assert.equal(
+        await js('document.querySelector("#identityName").value'),
+        name,
+      )
+      assert.equal(
+        JSON.parse(await fs.readFile(path.join(data, await draftFile())))
+          .history.common.message,
+        message,
+      )
+    } finally {
+      process.env.AUTOPEN_TEST_REPO = folder
+    }
+    await click('.repo-switch')
+    await click('#repositories ' + button('closeRepository'))
+    await text('Open a Git repository')
+    await assert.rejects(js('window.autopen.preview()'))
+    await click('.welcome-recent ' + button('recent'))
+    await text('Recover draft')
+    const saved = await js('window.autopen.readDraft()')
+    assert.equal(saved.history.common.message, message)
+    assert.equal(saved.profile.name, name)
+    await click(button('discardRecovery'))
+    await waitFor(async () => !(await draftFile()))
+    await click('[data-page=profile]')
+    await text('Save signing profile')
+    await fill('#identityName', name)
+    const config = (...args) =>
+      execFileSync('git', ['config', '--local', 'autopen.profile', ...args], {
+        cwd: process.env.AUTOPEN_TEST_REPO,
+        encoding: 'utf8',
+      }).trim()
+    const previous = config()
+    try {
+      config(previous.replace(':author:', ':either:'))
+      await click('#profileForm [type=submit]')
+      await text('changed outside Git Autopen')
+      await text('Keep my edits')
+      assert.equal(
+        await js('document.querySelector("#identityName").value'),
+        name,
+      )
+      await screenshot('profile-conflict')
+      await click(button('keepProfileEdits'))
+      await text('Choose a trusted local executable')
+      assert.equal(
+        await js('document.querySelector("#identityName").value'),
+        name,
+      )
+      config(previous.replace(':author:', ':committer:'))
+      await click('#discardProfile')
+      await expect(
+        'document.querySelector("#matchField").value === "committer"',
+      )
+    } finally {
+      config(previous)
+    }
     return
   }
   if (stage === 'draft-crash') {

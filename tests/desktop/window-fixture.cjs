@@ -13,6 +13,29 @@ clipboard.writeText = async (value) => {
 }
 const stage = process.env.AUTOPEN_TEST_SESSION
 const testData = process.env.AUTOPEN_TEST_DATA
+const holdReceipt = process.env.AUTOPEN_TEST_HOLD_RECEIPT === '1'
+if (holdReceipt) {
+  const unlink = fs.unlink
+  let attempts = 0
+  fs.unlink = async (file) => {
+    if (
+      path.dirname(file) === testData &&
+      path.basename(file).startsWith('pending-') &&
+      ++attempts <= 2
+    )
+      throw Object.assign(new Error('Locked record'), { code: 'EPERM' })
+    return unlink(file)
+  }
+}
+let denyDraftSave = false
+if (stage === 'draft-kept') {
+  const rename = fs.rename
+  fs.rename = async (from, to) => {
+    if (denyDraftSave && path.basename(to).startsWith('draft-'))
+      throw Object.assign(new Error('Full device'), { code: 'ENOSPC' })
+    return rename(from, to)
+  }
+}
 if (stage === 'draft-relocated') {
   const unlink = fs.unlink
   fs.unlink = async (file) => {
@@ -61,12 +84,14 @@ dialog.showOpenDialog = async (_win, options) => ({
 })
 const dialogs = []
 let permissionPrompts = 0
+let crashes = 0
 dialog.showMessageBox = async (win, options) => {
   if (!options && win.title === 'Git Autopen') {
     assert.equal(stage, 'draft-crash')
     assert.match(win.message, /stopped unexpectedly/)
     assert.equal(win.buttons[win.defaultId], 'Reopen workspace')
-    return { response: win.defaultId }
+    assert.equal(win.buttons[1], 'Quit')
+    return { response: ++crashes === 1 ? win.defaultId : 1 }
   }
   if (!options && win.title === 'Git Autopen updates') {
     permissionPrompts++
@@ -109,6 +134,20 @@ dialog.showMessageBox = async (win, options) => {
     return { response: 1 }
   }
   if (stage) {
+    if (
+      ['Automatic update checks', 'Automatic downloads'].includes(options.title)
+    ) {
+      assert.equal(stage, 'import-consent')
+      assert.equal(options.defaultId, 0)
+      assert.match(options.detail, /GitHub/)
+      const attempts = dialogs.filter((item) => item.title === options.title)
+      return {
+        response:
+          attempts.length === (options.title === 'Automatic downloads' ? 3 : 2)
+            ? 1
+            : 0,
+      }
+    }
     if (options.title === 'Recover signing profile only') {
       assert.match(options.detail, /history/i)
       return { response: stage === 'draft-profile' ? 1 : 0 }
@@ -118,20 +157,51 @@ dialog.showMessageBox = async (win, options) => {
       return { response: attempts.length === 1 ? 0 : 1 }
     }
     if (options.title === 'Close Git Autopen') {
+      if (stage === 'draft-kept') {
+        assert.deepEqual(options.buttons, [
+          'Cancel',
+          'Keep draft',
+          'Discard edits',
+        ])
+        return { response: 1 }
+      }
       if (stage === 'draft-crash') {
         await new Promise((resolve) => setTimeout(resolve, 550))
         return { response: 0 }
       }
-      if (stage === 'draft-relocated') return { response: 1 }
+      if (stage === 'draft-relocated') {
+        assert.equal(options.buttons[2], 'Discard edits')
+        return { response: 2 }
+      }
       if (options.detail.includes('Unsaved signing profile'))
         return { response: 0 }
       assert.match(options.detail, /download will be canceled/)
       return { response: 1 }
     }
+    if (options.title === 'Could not keep draft') {
+      assert.equal(stage, 'draft-kept')
+      assert.match(options.detail, /try again|retry/i)
+      denyDraftSave = false
+      return { response: 0 }
+    }
+    if (options.title === 'Close repository') {
+      assert.equal(stage, 'draft-resume')
+      assert.equal(options.buttons[1], 'Keep draft')
+      const attempt = dialogs.filter(
+        (item) => item.title === options.title,
+      ).length
+      return { response: [0, 2, 1][attempt - 1] }
+    }
+    if (options.title === 'Remove recent repository') {
+      assert.match(options.detail, /No repository files/)
+      const attempts = dialogs.filter((item) => item.title === options.title)
+      return { response: attempts.length === 1 ? 0 : 1 }
+    }
     assert.ok(
       [
         'Import preferences',
         'Restore defaults',
+        'Restore shortcut defaults',
         'Update signing profile',
         'Clear recent repositories',
         'Unsaved signing profile',
@@ -142,7 +212,7 @@ dialog.showMessageBox = async (win, options) => {
     )
     return { response: 1 }
   }
-  if (options.title === 'Inspect signing outcome') return { response: 1 }
+  if (options.title === 'Inspect rewrite outcome') return { response: 1 }
   const progressVisible = await win.webContents.executeJavaScript(`(() => {
     const line = document.querySelector('.busy-line')
     const box = line.getBoundingClientRect()
@@ -165,7 +235,7 @@ app.once('browser-window-created', (_event, win) => {
     exercise(win).then(
       () => {
         console.log('Desktop workflow passed')
-        if (stage === 'draft-crash') app.exit(0)
+        if (stage === 'draft-crash') win.webContents.forcefullyCrashRenderer()
         else if (stage) win.close()
         else app.exit(0)
       },
@@ -178,6 +248,7 @@ app.once('browser-window-created', (_event, win) => {
 })
 if (stage)
   app.on('window-all-closed', () => {
+    if (stage === 'draft-crash') assert.equal(crashes, 2)
     if (stage === 'draft-relocated')
       assert.equal(dialogs.at(-1).title, 'Recovery copy kept')
     app.quit()
@@ -263,6 +334,9 @@ async function exercise(win) {
       stage,
       permissionPrompts,
       dialogs,
+      denyDraftSave: () => {
+        denyDraftSave = true
+      },
     })
   await text('Open a Git repository')
   assert.equal(await js('typeof require'), 'undefined')
@@ -362,6 +436,22 @@ async function exercise(win) {
   await text('History signed')
   assert.equal(await js('document.activeElement.id'), 'plan')
   assert.match(dialogs[0].detail, /Primary key [0-9A-F]{40}/)
+  if (holdReceipt) {
+    await text('Git confirmed the rewrite')
+    assert.ok(await js('!!document.querySelector(".recovery-notice")'))
+    const read = () => js('window.autopen.state()')
+    assert.equal((await read()).reversal, null)
+    await click('[data-action=acknowledge]')
+    await text('Could not dismiss')
+    assert.ok((await read()).pending)
+    await click('[data-action=acknowledge]')
+    await waitFor(() => js('!document.querySelector(".recovery-notice")'))
+    assert.match(dialogs.at(-1).message, /Both refs match/)
+    assert.ok((await read()).reversal)
+    await click('[data-page=backups]')
+    await text('Undo rewrite')
+    return
+  }
   process.env.GIT_AUTOPEN_GIT = path.join(
     process.env.AUTOPEN_TEST_DATA,
     'missing',

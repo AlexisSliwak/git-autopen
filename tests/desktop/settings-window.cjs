@@ -122,6 +122,7 @@ function install(data, shell) {
     stage,
     permissionPrompts,
     dialogs,
+    denyDraftSave,
   }) {
     global.setInterval = setInterval
     assert.equal(typeof periodicCheck, 'function')
@@ -167,10 +168,138 @@ function install(data, shell) {
         'draft-crash',
         'switch-stable',
         'withdraw',
+        'graph-save',
+        'import-consent',
       ].includes(stage)
         ? 1
         : 0,
     )
+    if (stage.startsWith('graph-')) {
+      const graphAction = (action) => '[data-h="' + action + '"]'
+      const search = async (value) => {
+        await key('p')
+        await expect('document.activeElement.id === "jumpQuery"')
+        await fill('#jumpQuery', value)
+        await expect('!!document.querySelector("#jump-0 [data-pick]")')
+        await js(
+          'document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true}))',
+        )
+        await expect('!document.querySelector("#finder").open')
+      }
+      if (stage === 'graph-save') {
+        await text('Open a Git repository')
+        await click('.hero ' + button('pick'))
+        await text('240+ commits')
+        await click(graphAction('pin'))
+        await click('.source[data-id=all]')
+        await text('Browsing other refs')
+        await click('[data-group=Tags], [data-group=Branches]')
+        await click(graphAction('more'))
+        await text('247 commits')
+        await click('[data-check]')
+        await fill('#historyQuery', 'Start the archive')
+        await text('1 hidden')
+        await click('[data-page=settings]')
+        await text('Reopen last workspace')
+      } else if (stage === 'graph-resume') {
+        await text('Reopen last workspace')
+        await click('[data-page=history]')
+        await text('1 hidden')
+        await text('Start the archive')
+        await text('Compare to')
+        assert.equal(
+          await js('document.querySelector("#historyQuery").value'),
+          'Start the archive',
+        )
+        assert.equal(
+          await js('document.querySelector("#historyScope").value'),
+          'all',
+        )
+        assert.ok(await js('!document.querySelector("[data-h=more]")'))
+        assert.ok(
+          await js(
+            '!!document.querySelector(".source-group[aria-expanded=false]")',
+          ),
+        )
+        await screenshot('history-resumed')
+        const changes = await js(`new Promise(resolve => {
+          let count = 0
+          const observer = new MutationObserver(records => count += records.length)
+          observer.observe(document.querySelector('#historySplit'), {
+            subtree: true, attributes: true, childList: true, characterData: true
+          })
+          setTimeout(() => { observer.disconnect(); resolve(count) }, 500)
+        })`)
+        assert.equal(changes, 0, 'Idle graph should not repaint itself')
+      } else {
+        await text('Reviewed archive')
+        await text('240+ commits')
+        assert.equal(
+          await js('document.querySelector("#historyQuery").value'),
+          '',
+        )
+        assert.ok(
+          await js(
+            '!document.querySelector("[aria-selected=true],#comparePin button")',
+          ),
+        )
+        await search('Keyboard shortcuts')
+        await text('Keyboard shortcuts')
+        await click('[data-binding=pick]')
+        await key('p')
+        await shortcut('P')
+        await text('assigned to Open repository')
+        await click(button('resetShortcuts'))
+        await shortcut('O')
+        await click(button('goTo'))
+        await expect('document.querySelector("#finder").open')
+        await fill('#jumpQuery', 'Reviewed archive')
+        await click('#jump-0 [data-pick]')
+        await text('240+ commits')
+        await expect(
+          'document.querySelector("#commitSubject").innerText.includes("Reviewed archive")',
+        )
+        await click('.repo-switch')
+        await click('#repositories ' + button('closeRepository'))
+        await text('Open a Git repository')
+        await click('.welcome-tools ' + button('goTo'))
+        await expect('document.activeElement.id === "jumpQuery"')
+        assert.equal(
+          await js('document.querySelectorAll("#finder [data-mode]").length'),
+          1,
+        )
+        await fill('#jumpQuery', 'abcdef0123')
+        assert.equal(
+          await js('document.querySelectorAll("#finder [data-pick]").length'),
+          0,
+        )
+        await fill('#jumpQuery', '')
+        await screenshot('global-search')
+        await click('#finderClose')
+        const [{ dir }] = (await js('window.autopen.state()')).recent
+        await search(dir)
+        await text('240+ commits')
+        await click('.repo-switch')
+        await click('#repositories ' + button('forgetRecent'))
+        await expect('!document.querySelector("#repositories").open')
+        assert.equal((await js('window.autopen.state()')).recent.length, 1)
+        await click('.repo-switch')
+        await click('#repositories ' + button('forgetRecent'))
+        await expect('!document.querySelector("#repositories").open')
+        await text('240+ commits')
+        assert.deepEqual((await js('window.autopen.state()')).recent, [])
+        const session = JSON.parse(
+          await fs.readFile(path.join(data, 'session.json')),
+        )
+        assert.equal(session.repository, null)
+        assert.equal(session.history, null)
+      }
+      const state = await js('window.autopen.state()')
+      assert.equal(state.reversal, null)
+      assert.equal(state.recoveryDraft, null)
+      assert.deepEqual(requests, [])
+      return
+    }
     if (stage.startsWith('switch-')) {
       const onNightly = stage === 'switch-nightly'
       const running = onNightly ? nightly : version
@@ -236,6 +365,83 @@ function install(data, shell) {
         requests.filter((url) => url.includes('/download/')).length,
         1,
       )
+      return
+    }
+    if (stage === 'import-consent') {
+      await text('Open a Git repository')
+      await click('.welcome-tools ' + button('settings'))
+      await text('Manage preferences')
+      const { Preferences } = require('../../desktop/preferences.cjs')
+      const preferences = Preferences.inDirectory(data)
+      await preferences.load()
+      const backup = preferences.data
+      Object.assign(backup.global, {
+        autoCheck: true,
+        autoDownload: true,
+        density: 'compact',
+      })
+      await fs.writeFile(
+        path.join(data, 'git-autopen-preferences.json'),
+        JSON.stringify(backup),
+      )
+      const imported = async () => {
+        await click(button('importPreferences'))
+        await expect('document.body.classList.contains("compact")')
+        await preferences.load()
+        return preferences.data.global
+      }
+      const first = await imported()
+      assert.equal(first.autoCheck, false)
+      assert.equal(first.autoDownload, false)
+      assert.deepEqual(requests, [])
+      assert.deepEqual(
+        dialogs.map((d) => d.title),
+        [
+          'Import preferences',
+          'Automatic update checks',
+          'Automatic downloads',
+        ],
+      )
+      latest = nightly.split('-')[0]
+      const second = await imported()
+      assert.equal(second.autoCheck, true)
+      assert.equal(second.autoDownload, false)
+      await expect('!document.querySelector("#updateNotice").hidden')
+      assert.equal(requests.length, 1)
+      const third = await imported()
+      assert.equal(third.autoCheck, true)
+      assert.equal(third.autoDownload, true)
+      assert.equal(
+        dialogs.filter((d) => d.title === 'Automatic update checks').length,
+        2,
+      )
+      assert.equal(
+        dialogs.filter((d) => d.title === 'Automatic downloads').length,
+        3,
+      )
+      await periodicCheck()
+      await click(tab('updates'))
+      await text('is verified')
+      assert.equal(
+        requests.filter((url) => url.includes('/download/')).length,
+        1,
+      )
+      await click(button('later'))
+      await text('Saved for later.')
+      return
+    }
+    if (stage === 'import-restart') {
+      await text('Running v' + version)
+      await text('up to date on Stable')
+      assert.ok(await js('document.body.classList.contains("compact")'))
+      assert.equal(requests.length, 1)
+      for (const key of ['autoCheck', 'autoDownload'])
+        assert.equal(
+          await js(
+            'document.querySelector("[data-switch=' + key + ']").ariaChecked',
+          ),
+          'true',
+        )
       return
     }
     if (stage === 'withdraw') {
@@ -309,6 +515,8 @@ function install(data, shell) {
         button,
         expect,
         screenshot,
+        denyDraftSave,
+        dialogs,
       })
     if (stage === 'decline' || stage === 'declined') {
       await text('Open a Git repository')

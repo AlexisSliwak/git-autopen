@@ -49,7 +49,9 @@ const historyFinder = (() => {
   function shell() {
     dialog.classList.toggle('file-preview', !!file)
     const labels = {
-      jump: 'Jump to a commit, branch or full or short ID…',
+      jump: context.data
+        ? 'Search commits, refs, recent folders and settings…'
+        : 'Search recent folders, pages and settings…',
       refs: 'Filter branches, tags, remotes and backups…',
       events: 'Search recent HEAD movements…',
       stashes: 'Search saved stashes…',
@@ -61,7 +63,8 @@ const historyFinder = (() => {
           `<button data-level="${i}" title="${escape(entry.name)}"><bdi>${escape(entry.name)}</bdi></button>`,
       )
       .join('<span>/</span>')
-    dialog.innerHTML = `<div class="finder-head">${tabs.map(([id, label, graphic]) => `<button data-mode="${id}" aria-pressed="${mode === id}" ${id === 'tree' && !context.row?.tree ? 'disabled' : ''}>${glyph(graphic)}${label}</button>`).join('')}
+    const modes = context.data ? tabs : tabs.slice(0, 1)
+    dialog.innerHTML = `<div class="finder-head">${modes.map(([id, label, graphic]) => `<button data-mode="${id}" aria-pressed="${mode === id}" ${id === 'tree' && !context.row?.tree ? 'disabled' : ''}>${glyph(graphic)}${label}</button>`).join('')}
       <div class="grow"></div><button class="icon-button" id="finderClose" title="Close" aria-label="Close">${icon('x')}</button></div>
       ${mode === 'tree' ? `<div class="path-crumbs">${glyph('commit')}${crumbs}${file ? `<span>/</span><bdi>${escape(file.name)}</bdi>` : ''}</div>` : ''}
       ${file ? '' : `<label class="finder-search">${glyph('search')}<input type="search" spellcheck="false" id="jumpQuery" aria-label="${labels[mode]}" placeholder="${labels[mode]}" value="${escape(term)}" autocomplete="off" maxlength="4096" aria-controls="jumpResults"></label>`}
@@ -119,9 +122,9 @@ const historyFinder = (() => {
     shell()
     const { row, data } = context
     if (mode === 'jump') {
-      items = [
-        ...refs(),
-        ...data.rows.map((commit) => ({
+      const local = [
+        ...(data ? refs() : []),
+        ...(data?.rows || []).map((commit) => ({
           id: commit.id,
           label: commit.message.split('\n')[0] || '(no subject)',
           kind: 'commit',
@@ -129,6 +132,10 @@ const historyFinder = (() => {
           graphic: commit.parents.length > 1 ? 'merge' : 'commit',
         })),
       ]
+      items =
+        model.page === 'history'
+          ? [...local, ...destinations()]
+          : [...destinations(), ...local]
     } else if (mode === 'refs') items = refs()
     else if (mode === 'tree') {
       if (!stack.length) return directory({ id: row.tree, name: short(row.id) })
@@ -280,12 +287,12 @@ const historyFinder = (() => {
     const q = term.trim().toLocaleLowerCase()
     hits = q
       ? items.filter((item) =>
-          [item.id, item.label, item.hint, item.kind].some((value) =>
+          [item.id || '', item.label, item.hint, item.kind].some((value) =>
             value.toLocaleLowerCase().includes(q),
           ),
         )
       : [...items]
-    if (mode === 'jump' && /^[a-f0-9]{7,64}$/.test(q))
+    if (mode === 'jump' && context.data && /^[a-f0-9]{7,64}$/.test(q))
       hits.unshift({
         label: 'Open local commit ' + q,
         hint: 'Search all objects',
@@ -294,7 +301,9 @@ const historyFinder = (() => {
         graphic: 'search',
       })
     const blurb = {
-      jump: 'Search loaded commits and refs, or paste a commit ID.',
+      jump: context.data
+        ? 'No results. Try a different name or paste a commit ID.'
+        : 'No results. Try a folder name or a setting.',
       refs: 'No matching references.',
       events: 'No matching HEAD movements.',
       stashes: 'No matching stashes.',
@@ -316,7 +325,7 @@ const historyFinder = (() => {
           return `<div class="jump-item ${i === index ? 'chosen' : ''}" id="jump-${i}">
         <button data-pick="${i}" title="${escape(item.hint)}" tabindex="${i === index ? 0 : -1}">
           ${glyph(item.graphic)}<bdi>${escape(item.label)}</bdi>
-          ${mode === 'events' || mode === 'stashes' ? `<em>${escape(item.hint)}</em>` : ''}
+          ${mode === 'events' || mode === 'stashes' || item.kind === 'Recent repository' ? `<em>${escape(item.hint)}</em>` : ''}
           <small>${escape(kind)}</small>
           ${item.id ? `<code>${short(item.id)}</code>` : ''}</button>
         ${compare ? `<button data-compare="${i}" title="Compare with HEAD" aria-label="Compare ${short(item.id)} with HEAD" tabindex="${i === index ? 0 : -1}">${glyph('diff')}</button>` : '<span></span>'}
@@ -328,7 +337,7 @@ const historyFinder = (() => {
           : '') || `<div class="finder-empty">${blurb[mode]}</div>`
     dialog.querySelector('.finder-footer').innerHTML =
       `<span>${count.toLocaleString()} ${count === 1 ? 'result' : 'results'}${mode === 'events' ? ' · Last 300 local HEAD movements' : mode === 'stashes' ? ' · Up to 300 stashes' : mode === 'tree' && current()?.clipped ? ' · Directory truncated' : ''}</span>
-      <div class="grow"></div><kbd>↑ ↓</kbd> Navigate <kbd>Enter</kbd> Open ${mode === 'tree' ? '' : '<kbd>Shift ↵</kbd> Compare'}`
+      <div class="grow"></div><kbd>↑ ↓</kbd> Navigate <kbd>Enter</kbd> Open ${mode === 'tree' || !context.data?.head ? '' : '<kbd>Shift ↵</kbd> Compare'}`
     if (index === 0) results.scrollTop = 0
   }
   function move(to) {
@@ -355,6 +364,10 @@ const historyFinder = (() => {
   function pick(i, compare = false) {
     const item = hits[i]
     if (!item || busy) return
+    if (typeof item.open === 'function') {
+      dialog.close()
+      return item.open()
+    }
     if (mode === 'tree')
       return item.kind === 'tree' ? directory(item) : preview(item)
     return task(async (live) => {

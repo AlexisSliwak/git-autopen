@@ -33,6 +33,11 @@ const shortcutLabel = (value) =>
   value
     ? (mac ? '⌘ ' : 'Ctrl ') + value.replace('Shift+', mac ? '⇧ ' : 'Shift ')
     : 'Unassigned'
+function shortcutOwner(key) {
+  return Object.keys(commandNames).find(
+    (name) => model.preferences?.global.shortcuts[name] === key,
+  )
+}
 
 function settingRow(label, hint, control) {
   return `<div class="setting-row"><div><h3>${escape(label)}</h3>${hint ? '<p>' + escape(hint) + '</p>' : ''}</div>${control}</div>`
@@ -73,7 +78,7 @@ function generalSettings() {
     : `<div class="list-empty"><span class="tile">${icon('folder-git-2')}</span><h3>No repository open</h3><p>Open a workspace to override its display and signing defaults.</p>${button('pick', 'Open repository', 'folder-open', 'mini')}</div>`
   return `<div class="preference-grid">
     <section class="panel">${panelHead('Workspace', 'panels-top-left')}
-      ${switchRow('restore', 'Reopen last workspace', 'Resume the last trusted repository and view. Signing always needs a new preview.')}
+      ${switchRow('restore', 'Reopen last workspace', 'Save this window’s repository, history filters and selection locally. Restore them only if the folder and history still match.')}
       ${selectRow('density', 'Adjust spacing in the workspace.')}
       ${selectRow('dates', 'Time zone for commits and backups.')}
       ${selectRow('match', 'Used for new signing profiles only.')}
@@ -247,7 +252,16 @@ function shortcutSettings() {
       `<button class="shortcut-edit" aria-label="Change shortcut for ${escape(name)}" aria-pressed="${active}" data-binding="${action}"><kbd>${escape(label)}</kbd></button>`,
     )
   })
-  return `<section class="panel">${panelHead('Keyboard shortcuts', 'keyboard')}<p class="settings-note" id="recordHint">Select a shortcut, then press ${mac ? '⌘' : 'Ctrl'} with a letter, number or comma. Add Shift if you like. Backspace removes the shortcut. Escape cancels.</p>${items.join('')}</section>`
+  const hints = [
+    ['P', 'Go to'],
+    ['F', 'Find in History'],
+  ].map(([key, name]) => {
+    const owner = shortcutOwner(key)
+    return owner
+      ? `${shortcutLabel(key)} is assigned to ${commandNames[owner]}. Clear it to restore ${name}.`
+      : `${shortcutLabel(key)} opens ${name}.`
+  })
+  return `<section class="panel">${panelHead('Keyboard shortcuts', 'keyboard', button('resetShortcuts', 'Restore shortcuts', 'refresh-cw', 'mini quiet'))}<p class="settings-note" id="recordHint">Select a shortcut, then press ${mac ? '⌘' : 'Ctrl'} with a letter, number or comma. Add Shift if you like. Backspace removes the shortcut. Escape cancels.</p><p class="settings-note">${hints.join(' ')}</p>${items.join('')}</section>`
 }
 function supportSettings() {
   return `<section class="panel">${panelHead('Help and feedback', 'book-open')}

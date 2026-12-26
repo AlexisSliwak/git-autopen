@@ -297,6 +297,15 @@ fn graph_handles_unborn_detached_disconnected_octopus_and_annotated_tag_refs() {
     assert_eq!(objects, c.all_objects());
     fields(engine(&c, &["branch", &first, "from/history"]));
     assert_eq!(c.rev_parse("from/history"), first);
+    assert_eq!(
+        fields(engine(&c, &["branch-tip", "from/history"])),
+        [first.as_str()]
+    );
+    c.git_ok(["tag", "history", &third]);
+    assert_refused(&engine(&c, &["branch-tip", "history"]), "Could not confirm");
+    for invalid in ["-D", "HEAD", "../main", "main~1", "@{-1}"] {
+        assert_refused(&engine(&c, &["branch-tip", invalid]), "branch name");
+    }
     assert_eq!(c.rev_parse("HEAD"), third);
     assert_refused(
         &engine(&c, &["branch", &third, "from/history"]),

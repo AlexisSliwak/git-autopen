@@ -82,6 +82,8 @@ const commitGraph = (() => {
     const present = new Set(data.rows.map((row) => row.id))
     return (
       data.rows.length === saved.count &&
+      (!saved.position.focus || present.has(saved.position.focus)) &&
+      (!saved.position.anchor || present.has(saved.position.anchor)) &&
       [...saved.position.selected].every((id) => present.has(id))
     )
   }

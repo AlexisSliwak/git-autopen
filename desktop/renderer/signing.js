@@ -228,9 +228,9 @@ function keyInformation() {
         `<button class="link" type="button" data-action="useDiscovered">Use the matching ${agent ? 'local key pair' : 'SSH agent key'} instead</button>`,
       )
   }
-  if (ssh && d.mode === 'ssh-select' && d.fingerprint && !key)
+  if (ssh && model.keys && d.mode === 'ssh-select' && d.fingerprint && !key)
     notices.push(
-      '<p class="key-warning">The imported key was not found. Unlock your SSH agent or choose the matching .pub file.</p>',
+      '<p class="key-warning">The matching key was not found. Unlock your SSH agent or choose the matching .pub file.</p>',
     )
   if (key && !ssh && d.email && uid && !signingKeys.byEmail(key, d.email))
     notices.push(
@@ -293,9 +293,9 @@ function signingFields() {
     <div class="key-bar"><div class="method-switch">${choice('gpg', 'OpenPGP')}${choice('ssh', 'SSH')}</div>
       <button type="button" class="link find-key" data-action="keys">${icon('refresh-cw')}Find local keys</button></div>
     <label for="localKey">Available signing keys</label>
-    <div class="keyline"><select id="localKey"><option value="">${available.length ? 'Select a signing key…' : 'No usable keys found'}</option>${keys.map((k) => `<option value="${escape(k.fingerprint)}" ${k.issue ? 'disabled' : ''} ${d.fingerprint === k.fingerprint ? 'selected' : ''}>${escape([k.preferred ? 'Git default' : '', k.label.split('\n')[0] || k.algorithm, k.source === 'ssh-agent' ? 'SSH agent' : '', k.fingerprint.slice(-12), k.issue].filter(Boolean).join(' · '))}</option>`).join('')}</select>${ssh ? button('publicKey', 'Choose .pub…', null) : ''}</div>
+    <div class="keyline"><select id="localKey"><option value="">${!data ? 'Find local keys to choose a key…' : available.length ? 'Select a signing key…' : 'No usable keys found'}</option>${keys.map((k) => `<option value="${escape(k.fingerprint)}" ${k.issue ? 'disabled' : ''} ${d.fingerprint === k.fingerprint ? 'selected' : ''}>${escape([k.preferred ? 'Git default' : '', k.label.split('\n')[0] || k.algorithm, k.source === 'ssh-agent' ? 'SSH agent' : '', k.fingerprint.slice(-12), k.issue].filter(Boolean).join(' · '))}</option>`).join('')}</select>${ssh ? button('publicKey', 'Choose .pub…', null) : ''}</div>
     ${key ? `<p class="key-caption">${escape([source, key.algorithm, key.preferred ? 'Git default' : '', key.issue].filter(Boolean).join(' · '))}</p>` : ''}
-    ${!available.length ? `<p class="key-warning">${escape(issue || (ssh ? 'Unlock an SSH agent, or choose a .pub file beside its matching private key.' : 'No usable signing keys in this keyring. Check the selected GnuPG installation, expiration and signing subkeys.'))}</p>` : ''}
+    ${data && !available.length ? `<p class="key-warning">${escape(issue || (ssh ? 'Unlock an SSH agent, or choose a .pub file beside its matching private key.' : 'No usable signing keys in this keyring. Check the selected GnuPG installation, expiration and signing subkeys.'))}</p>` : ''}
     ${ssh && data?.sshProgram ? `<details class="agent-hint"><summary>OpenSSH and agent status</summary><p class="hint trusted-program">${escape(data.sshProgram)}</p>${issue && available.length ? `<p class="hint">${escape(issue)}</p>` : ''}</details>` : ''}
     <div class="key-meta">
       <div><label for="fingerprint">${ssh ? 'SSH fingerprint' : 'Primary key fingerprint'}</label>

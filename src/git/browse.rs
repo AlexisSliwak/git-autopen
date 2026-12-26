@@ -382,13 +382,26 @@ impl Git {
         parse_diff(&bytes, clipped)
     }
 
-    pub fn branch_from(&self, oid: &str, name: &str) -> Result<(), String> {
-        validate_oid(oid)?;
+    fn local_branch_ref(&self, name: &str) -> Result<String, String> {
         if name.is_empty() || name.starts_with('-') || name == "HEAD" || name.len() > 1024 {
             return Err("Enter a valid new branch name.".into());
         }
-        let valid = self.capture(&["check-ref-format", &format!("refs/heads/{name}")])?;
+        let reference = format!("refs/heads/{name}");
+        let valid = self.capture(&["check-ref-format", &reference])?;
         check_status(&valid, "Invalid branch name")?;
+        Ok(reference)
+    }
+
+    pub fn branch_tip(&self, name: &str) -> Result<String, String> {
+        let reference = self.local_branch_ref(name)?;
+        let result = self.capture(&["show-ref", "--verify", "--hash", &reference])?;
+        check_status(&result, "Could not confirm the local branch")?;
+        parse_oid_output(result.stdout)
+    }
+
+    pub fn branch_from(&self, oid: &str, name: &str) -> Result<(), String> {
+        validate_oid(oid)?;
+        self.local_branch_ref(name)?;
         self.cat_file_batch()?.read_prefix(oid, 0)?;
         self.check_repository()?;
         let result = self.capture(&["branch", "--no-track", "--", name, oid])?;

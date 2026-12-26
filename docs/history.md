@@ -4,6 +4,8 @@ Open a trusted repository. **History** shows the checked-out branch, with HEAD m
 
 ## Find a change
 
+Use **Go to** from any page to search recent folders by name or path, jump to Settings or open a workspace page. With a repository open, the same search includes commits and refs. Press Ctrl+P (⌘P on macOS) unless you assigned that shortcut to another command.
+
 Use **Browse refs** in the sidebar for quick access to local branches, remotes, tags, the stash and backups. Collapse a group by selecting its heading. The sidebar shows a short list from each group. The source menu above the graph has the full list, including in narrow windows. **Go to → Refs** lets you search by name.
 
 Choose **All branches and tags** to see local branches, remote-tracking refs, tags that resolve to commits and the latest stash. Pick a specific backup or stash to follow that snapshot. Annotated tags point to the commit they ultimately name. Tags on trees or blobs have no commit to display.
@@ -24,11 +26,13 @@ The graph reads 240 commits per page. **Load more** keeps the selection. If a re
 
 **Back** and **Forward** revisit up to 12 views as you switch sources, change the ordering or search Git history. The app rereads the loaded pages and restores your selection only if the snapshot still matches. A new branch, tag or change to HEAD can clear the old selection. Navigation keeps no approval to rewrite commits.
 
+With **Settings → General → Reopen last workspace** on, the app saves your current graph view locally when you leave the page or close the window. It can restore up to ten pages (2,400 commits), the source, ordering, search, selection, position, collapsed ref groups and comparison pin. It reloads commits from Git and drops the old selection if the snapshot changed. Larger views, signature verification results and active edits stay out of the saved view. To forget the folder, remove it from the recent list using the button next to its path.
+
 ## Inspect files and signatures
 
 Drag the divider between the graph and the inspector to give either pane more room. Double-click the divider to reset it. **Expand inspector** hides the graph and its filters. **Show graph** brings them back without closing the inspector.
 
-Select **Changes** to see the diff against a parent, or the empty tree for a root. For a merge, choose the parent explicitly. Switch between **Unified** and **Split view**, adjust context, ignore whitespace and search displayed patch lines. The file list identifies renames and binary changes. **File history** searches the literal path back from the target commit. Choose **Follow renames** to include earlier names that Git detects.
+Select **Changes** to see the diff against a parent, or the empty tree for a root. For a merge, choose the parent explicitly. Switch between **Unified** and **Split view**, adjust context or ignore whitespace. **Find in file** searches the displayed patch lines. Press Enter or Shift+Enter to move between matching lines. An unchanged line counts once in split view. Changing the layout or context keeps the search text. The file list identifies renames and binary changes. **File history** searches the literal path back from the target commit. Choose **Follow renames** to include earlier names that Git detects.
 
 Select two commits and choose **Compare** to see the file changes and how many commits are unique to each side. Reverse the comparison or start from a merge base. Criss-cross merges can have several equally good bases. Unrelated histories can still be compared tree to tree.
 
@@ -62,17 +66,19 @@ Structural edits operate on one consecutive unsigned line of up to 128 commits. 
 
 **Review changes** is read-only. Inspect the proposed values under **Affected commits**. **Branch impact** identifies the reviewed branch and tip, counts additional descendants and new commits, and shows any signing or removal actions. A replacement can invalidate another key’s valid signature. **Back to edit** returns to the draft without writing anything. **Apply edits…** asks for confirmation of the exact selection, then recomputes the plan. Stale plans must be reviewed again. The engine refuses edits that would turn two distinct surviving commits into one identical Git object.
 
-After a rewrite, check **Backups**. Open the old history or create a recovery branch. If the app closed during publication, follow [the recovery steps](../README.md#scope-and-recovery) before retrying. Coordinate with collaborators before changing shared history. Pushing is a separate operation.
+After a rewrite, check **Backups**. Open the old history or create a recovery branch. If a branch already points to the requested commit, the app reports it without moving the branch. If the app closed during publication or could not clear the local record, follow [the recovery steps](../README.md#scope-and-recovery) before retrying. Coordinate with collaborators before changing shared history. Pushing is a separate operation.
 
 ## Recover unfinished edits
 
 While you edit, Git Autopen saves a private recovery copy for this worktree in the current app channel. You can cancel a slow read or preview without losing the draft, including reads in the history finder. Let an apply, undo or redo finish. Canceling the refresh afterward leaves the completed change in place. Refresh again to see the updated history or backups. If the app stops during a rewrite, inspect the outcome before you try again.
 
-Reopen the same folder and choose **Recover draft**. Recent keystrokes may be missing. Git Autopen reloads the selected commits and checks the branch and tip. New remote refs can move a selection onto another page. Recovery searches up to 100,000 graph rows in **All branches and tags**. If the branch or tip changed, choose **Export** to keep the text or return to the original branch and tip before recovering. Recovery leaves the saved profile and Git history unchanged. Check the identity, select a trusted local signer if needed and review a fresh preview. **Discard…** permanently removes the recovery copy after confirmation.
+When closing the window, switching folders or choosing **Close repository**, select **Keep draft** to save your latest edits. A failed save leaves the editor open so you can try again or export a copy. **Cancel** keeps working in this folder. **Discard edits** removes the draft when you leave. A failed folder switch preserves your edits.
+
+Reopen the same folder in the same channel and choose **Recover draft**. After a crash, keystrokes since the last autosave may be missing. Git Autopen reloads the selected commits and checks the branch and tip. New remote refs can move a selection onto another page. Recovery searches up to 100,000 graph rows in **All branches and tags**. If the branch or tip changed, choose **Export** to keep the text or return to the original branch and tip before recovering. Recovery leaves the saved profile and Git history unchanged. Check the identity, select a trusted local signer if needed and review a fresh preview. **Discard…** permanently removes the recovery copy after confirmation.
 
 If a draft contains both profile and history edits and the branch moved, you can recover just the signing profile. Save a private copy of the complete draft when prompted. An imported draft already has a file you can reuse. Return to the original branch and tip to import the history edits later.
 
-Canceling a close keeps autosave active. If the app cannot remove a discarded copy during close, it warns you and may offer that copy next time. Check folder permissions before discarding it again.
+If the app cannot remove a discarded copy during close, it warns you and may offer that copy next time. Check folder permissions before discarding it again.
 
 To transfer unfinished work, use **History guide → Unfinished work → Export draft**. The JSON can contain private names, emails, commit messages and paths. Keep it private. Open the destination repository with no active edit and choose **Import draft…**. History edits need the same branch, tip and commits. Program paths, key access, signing proofs and rewrite approvals never transfer. Drafts can be up to 16 MiB. If saving fails, keep the window open, check free space and folder access, then retry. The last complete copy remains available.
 
@@ -98,10 +104,10 @@ Finish or discard any open edit first. A new commit, branch change, modified bac
 | Shift+↑ / Shift+↓ | Extend the selection |
 | Ctrl+A | Select all visible rows when the graph has focus |
 | E / D | Edit or show changes |
-| Enter / Shift+Enter | In Go to, open an entry or compare it with HEAD |
+| Enter / Shift+Enter | In Go to, open an entry or compare a commit with HEAD. In Find in file, visit the next or previous matching line |
 | Escape | Leave a file, close the finder, return to the graph or clear the selection |
 
-Use ⌘ in place of Ctrl on macOS. Custom shortcuts take precedence. **Settings → Shortcuts** shows the configured commands.
+Use ⌘ in place of Ctrl on macOS. Custom shortcuts take precedence. **Settings → Shortcuts** shows the configured commands. **Restore shortcuts** leaves other preferences and worktree overrides alone.
 
 ## Display and edit limits
 

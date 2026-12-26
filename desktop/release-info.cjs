@@ -9,9 +9,10 @@ const highlights = {
     'Sign with SSH keys and agents as well as OpenPGP.',
   ],
   nightly: [
-    'Browse refs and compare a pinned commit across branches. Review proposed changes beside their impact on the branch.',
-    'Recover unfinished history edits and signing profiles after an interruption. Review recovered work before saving.',
-    'Choose whether to check for releases or download installers in the background. Review changes here before installing.',
+    'Keep unfinished edits when closing or switching repositories. Compare conflicting signing profiles before saving.',
+    'Resume a matching history view with your search, selection and comparison pin. Use Go to from any page.',
+    'Step through matching lines in a diff. Git Autopen remembers your split or unified layout.',
+    'Import preferences with separate choices for automatic update checks and installer downloads.',
   ],
 }
 

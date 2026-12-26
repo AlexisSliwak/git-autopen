@@ -86,7 +86,22 @@ const historyWorkspace = (() => {
     clearTimeout(loader)
     counter++
     s = initial()
+    model.historyView = null
     changedDraft()
+  }
+  function session() {
+    if (
+      !model.preferences?.global.restore ||
+      model.pending ||
+      model.recoveryDraft ||
+      s.editor
+    )
+      return null
+    if (!s.data) return model.historyView
+    if (s.data.rows.length > 2400) return null
+    const view = commitGraph.bookmark(s)
+    view.position.selected = [...view.position.selected]
+    return { ...view, pin: s.pin?.id || '', folded: [...s.folded] }
   }
   function changedDraft() {
     api.draftChanged(!!model.draft?.dirty, !!s.editor)
@@ -149,6 +164,7 @@ const historyWorkspace = (() => {
     }
     clearTimeout(loader)
     counter++
+    model.historyView = null
     s = {
       ...initial(),
       ...request,
@@ -165,7 +181,7 @@ const historyWorkspace = (() => {
     index()
   }
   async function discard() {
-    return !s.editor || (await api.discardHistory())
+    return !s.editor?.dirty || (await api.discardHistory())
   }
   function savedProfileChanged() {
     s.review = null
@@ -228,6 +244,13 @@ const historyWorkspace = (() => {
       if (s.tab === 'files') s.tab = 'details'
     }
   }
+  function restorePages(saved, data) {
+    return commitGraph.restorePages(saved, data, (request) => {
+      document.querySelector('.busy-line span').textContent =
+        `Restoring history · ${request.offset.toLocaleString()} of ${saved.count.toLocaleString()}`
+      return api.graph(request)
+    })
+  }
   async function load(
     append = false,
     patch = {},
@@ -248,13 +271,7 @@ const historyWorkspace = (() => {
     }
     const saved = direction && s[direction].at(-1)
     const data = await api.graph(options)
-    const restore =
-      saved &&
-      (await commitGraph.restorePages(saved, data, (request) => {
-        document.querySelector('.busy-line span').textContent =
-          `Restoring history · ${request.offset.toLocaleString()} of ${saved.count.toLocaleString()}`
-        return api.graph(request)
-      }))
+    const restore = saved && (await restorePages(saved, data))
     if (append) data.rows = [...s.data.rows, ...data.rows]
     const same = s.data?.head === data.head && s.data?.branch === data.branch
     if (!append) {
@@ -318,7 +335,48 @@ const historyWorkspace = (() => {
     if (s.focus && !s.details.has(s.focus)) retain(await api.detail(s.focus))
   }
   async function open() {
-    if (!s.data && model.repo) await load()
+    if (s.data || !model.repo) return
+    const saved = session()
+    model.historyView = null
+    if (!saved) return load()
+    try {
+      const data = await api.graph({
+        ...saved.request,
+        offset: 0,
+        snapshot: '',
+      })
+      if (await restorePages(saved, data)) {
+        const pinned =
+          saved.pin &&
+          (data.rows.find((row) => row.id === saved.pin) ||
+            (await api.detail(saved.pin)))
+        s = {
+          ...initial(),
+          ...saved.request,
+          ...saved.position,
+          selected: new Set(saved.position.selected),
+          folded: new Set(saved.folded),
+          pin: pinned ? comparisonPin(pinned) : null,
+          data,
+        }
+        index()
+        if (s.focus) retain(await api.detail(s.focus))
+        return
+      }
+    } catch (error) {
+      if (error.message === 'Read canceled.') throw error
+      // A previously reachable tip or comparison pin can disappear.
+      s = initial()
+    }
+    await load()
+    s.issue =
+      'The previous view no longer matches this history. Showing the current branch with the selection cleared.'
+  }
+  function comparisonPin(row) {
+    return {
+      id: row.id,
+      subject: row.message.split('\n', 1)[0] || '(no subject)',
+    }
   }
   function invalidate() {
     if (s.editor) {
@@ -456,7 +514,7 @@ const historyWorkspace = (() => {
     </div>`
         : ''
     return `<div class="history-name"><h1 tabindex="-1">History</h1>${navigation}</div><span class="grow"></span>
-      <div class="hero history-commands">${s.data ? histButton('finder', 'Go to', 'search', 'quiet') + histIcon('reflog', 'Recent HEAD movements · Reflog', 'history') : ''}${histIcon('help', 'Keyboard shortcuts', 'keyboard')}${histIcon('reload', 'Refresh history', 'refresh-cw')}
+      <div class="hero history-commands">${s.data ? histButton('finder', 'Go to', 'search', 'quiet') + histIcon('reflog', 'Recent HEAD movements · Reflog', 'history') : goToButton()}${histIcon('help', 'Keyboard shortcuts', 'keyboard')}${histIcon('reload', 'Refresh history', 'refresh-cw')}
       ${model.repo.profile ? button('preview', 'Preview history signing', 'fingerprint', 'mini') : button('profile', 'Set up signing profile', 'key-round', 'mini')}</div>`
   }
   function searchView() {
@@ -546,7 +604,7 @@ const historyWorkspace = (() => {
     return `<div class="history-workspace">${searchView()}
       ${hint ? `<div class="history-hint">${icon('alert-circle')}${escape(hint)}</div>` : ''}
       ${s.checked ? `<div class="history-hint">${icon('shield-check')}<span>${escape(s.checked)}</span>${histIcon('hideChecks', 'Dismiss verification summary', 'x')}</div>` : ''}
-      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>${mac ? '⌘' : 'Ctrl'} F</kbd> Search</span> <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
+      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> ${shortcutOwner('F') ? '' : `<span><kbd>${shortcutLabel('F')}</kbd> Search</span>`}${shortcutOwner('P') ? '' : `<span><kbd>${shortcutLabel('P')}</kbd> Go to</span>`} <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
       ${s.query ? `<div class="history-hint">${glyph('search')}<span>Filtered history · ${escape({ follow: 'with renames', code: 'code changes', grep: 'messages' }[s.filter] || s.filter)} · ${escape(s.query)}</span>${['path', 'follow'].includes(s.filter) ? histButton('follow', s.filter === 'path' ? 'Follow renames' : 'Exact path', 'history', 'quiet') : ''}${histButton('resetSearch', 'Clear', 'x', 'quiet')}</div>` : ''}
       <div id="comparePin"></div>
       <div id="historySplit" class="history-split ${s.expanded ? 'expanded' : ''} ${s.editor ? 'editing' : ''}">
@@ -860,6 +918,8 @@ const historyWorkspace = (() => {
     let origin
     handle.addEventListener('pointerdown', (event) => {
       if (event.isPrimary && event.button === 0) {
+        // Layout may have changed before the next window resize event.
+        sizeInspector()
         origin = event.clientX + Number(handle.getAttribute('aria-valuenow'))
         handle.setPointerCapture(event.pointerId)
       }
@@ -868,7 +928,8 @@ const historyWorkspace = (() => {
       if (handle.hasPointerCapture(event.pointerId))
         sizeInspector(origin - event.clientX)
     })
-    const remember = () => api.inspectorWidth(model.inspectorWidth)
+    const remember = () =>
+      api.inspectorLayout(model.inspectorWidth, model.diffSplit)
     handle.addEventListener('lostpointercapture', remember)
     handle.addEventListener('dblclick', () => {
       sizeInspector(null)
@@ -876,6 +937,7 @@ const historyWorkspace = (() => {
     })
     handle.addEventListener('keydown', (event) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return
+      sizeInspector()
       const width = Number(handle.getAttribute('aria-valuenow'))
       const sizes = {
         ArrowLeft: width + 24,
@@ -1016,6 +1078,7 @@ const historyWorkspace = (() => {
       ${s.issue ? `<div class="pane-error" role="alert">${escape(s.issue)}${histIcon('dismiss', 'Dismiss error', 'x')}</div>` : ''}
       ${s.result ? `<div class="edit-result">${icon('circle-check')}<span>Saved ${short(s.result.newTip)} with a backup.</span>${button('backups', 'Backups', null, 'mini quiet')}${histIcon('clearResult', 'Dismiss confirmation', 'x')}</div>` : ''}
       ${view}`
+    if (s.tab === 'files' && s.comparison?.search) diffViewer.find(s.comparison)
   }
   function refresh({ reveal = false, focus = false } = {}) {
     const split = document.querySelector('#historySplit')
@@ -1053,31 +1116,50 @@ const historyWorkspace = (() => {
     const id = s.focus,
       epoch = ++counter
     if (!id || s.details.has(id)) return
+    let issue
+    const update = () => {
+      if (
+        epoch !== counter ||
+        id !== s.focus ||
+        model.busy ||
+        model.page !== 'history' ||
+        s.tab !== 'details' ||
+        s.showBranch
+      )
+        return
+      const pane = document.querySelector('#inspector')
+      if (!pane) return
+      // Leave selected text in place until the user finishes copying it.
+      const selection = getSelection()
+      if (!selection.isCollapsed && selection.containsNode(pane, true)) {
+        document.addEventListener('selectionchange', update, { once: true })
+        return
+      }
+      const active = document.activeElement
+      const top = pane.querySelector('.detail-scroll')?.scrollTop
+      const focus = pane.contains(active) && active.dataset
+      if (issue) s.issue = issue
+      inspector()
+      if (top) pane.querySelector('.detail-scroll').scrollTop = top
+      if (focus) {
+        const target = [...pane.querySelectorAll('button')].find(
+          ({ dataset }) =>
+            dataset.h === focus.h &&
+            dataset.id === focus.id &&
+            dataset.action === focus.action,
+        )
+        target?.focus({ preventScroll: true })
+      }
+    }
     loader = setTimeout(async () => {
       try {
         const full = await api.detail(id)
         if (epoch !== counter || id !== s.focus) return
         retain(full)
-        if (
-          model.page === 'history' &&
-          !model.busy &&
-          s.tab === 'details' &&
-          !s.showBranch
-        )
-          inspector()
       } catch (error) {
-        if (
-          epoch === counter &&
-          id === s.focus &&
-          !model.busy &&
-          model.page === 'history' &&
-          s.tab === 'details' &&
-          !s.showBranch
-        ) {
-          s.issue = error.message
-          inspector()
-        }
+        issue = error.message
       }
+      update()
     }, 85)
   }
   function focusRow(id, select = false, range = false) {
@@ -1142,17 +1224,26 @@ const historyWorkspace = (() => {
     }
     return reload({ scope: id, order: 'topo', filter: 'path', query: path })
   }
-  function finder(tab) {
+  async function finder(tab) {
+    if (model.repo && !s.data) await run('Reading local history…', open)
     const row = current()
+    const inHistory = (callback) => async (value) => {
+      if (model.page !== 'history') {
+        await actions.history()
+        if (model.error) return
+      }
+      if (s.data && model.page === 'history') callback(value)
+    }
     historyFinder.open(tab, {
       data: s.data,
       row,
       refName,
       date,
-      jump,
-      compare: (id) =>
+      jump: inHistory(jump),
+      compare: inHistory((id) =>
         openFiles(false, { target: s.data.head, base: id, comparing: true }),
-      trace: (path) => trace(row.id, path),
+      ),
+      trace: inHistory((path) => trace(row.id, path)),
     })
   }
   function menuFor(id, point) {
@@ -1312,13 +1403,7 @@ const historyWorkspace = (() => {
         return openFiles(true)
       case 'pin':
         if (!row) return
-        s.pin =
-          s.pin?.id === row.id
-            ? null
-            : {
-                id: row.id,
-                subject: row.message.split('\n', 1)[0] || '(no subject)',
-              }
+        s.pin = s.pin?.id === row.id ? null : comparisonPin(row)
         announce(
           s.pin
             ? 'Pinned ' + short(row.id) + ' for comparison.'
@@ -1385,7 +1470,7 @@ const historyWorkspace = (() => {
         })
       case 'discardEdit':
         return run('Closing editor…', async () => {
-          if (s.editor?.dirty && !(await discard())) return
+          if (!(await discard())) return
           s.editor = null
           s.review = null
           s.tab = 'details'
@@ -1471,7 +1556,11 @@ const historyWorkspace = (() => {
       historyEditor.input(s, el)
       if (s.editor?.dirty) scheduleDraft()
     }
-    if (el.id === 'diffFind') diffViewer.find(el.value)
+    if (el.id === 'diffFind') {
+      s.comparison.search = el.value
+      s.comparison.match = 0
+      diffViewer.find(s.comparison)
+    }
   }
   function change(el) {
     switch (el.id) {
@@ -1527,10 +1616,11 @@ const historyWorkspace = (() => {
     if (form.id === 'newBranch')
       return run('Creating branch…', async () => {
         const name = s.branchName
-        if (await api.branch(s.focus, name)) {
+        const status = await api.branch(s.focus, name)
+        if (status) {
           s.showBranch = false
           s.branchName = ''
-          const outcome = 'Created ' + name + '. Your checkout is unchanged.'
+          const outcome = branchOutcome(status, name)
           if (s.editor) toast(outcome)
           else await refreshAfterWrite(outcome, () => load())
         }
@@ -1539,6 +1629,16 @@ const historyWorkspace = (() => {
   }
   function key(event) {
     if (!s.data || event.isComposing) return false
+    if (
+      event.target.id === 'diffFind' &&
+      event.key === 'Enter' &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      diffViewer.moveMatch(s.comparison, event.shiftKey ? -1 : 1)
+      return true
+    }
     if (event.altKey) {
       if (
         event.ctrlKey ||
@@ -1557,15 +1657,10 @@ const historyWorkspace = (() => {
     if (
       mod &&
       !event.shiftKey &&
-      Object.values(model.preferences.global.shortcuts).includes(
-        event.key.toUpperCase(),
-      )
+      (shortcutOwner(event.key.toUpperCase()) ||
+        event.key.toLowerCase() === 'p')
     )
       return false
-    if (mod && !event.shiftKey && event.key.toLowerCase() === 'p') {
-      finder('jump')
-      return true
-    }
     if (mod && !event.shiftKey && event.key.toLowerCase() === 'f') {
       if (s.expanded && s.tab !== 'files') command('expand')
       const input = document.querySelector(
@@ -1642,6 +1737,7 @@ const historyWorkspace = (() => {
   return {
     reset,
     open,
+    finder,
     render: renderWorkspace,
     header,
     sources,
@@ -1654,6 +1750,7 @@ const historyWorkspace = (() => {
     discard,
     changedDraft,
     snapshot: () => historyEditor.snapshot(s),
+    session,
     restoreDraft,
     savedProfileChanged,
     identities: (match) => signingKeys.identities(s.data?.rows || [], match),

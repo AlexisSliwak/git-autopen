@@ -87,7 +87,7 @@ const diffViewer = (() => {
     const swapped = current?.base === target && current.target === base
     const selectedPath = (swapped && previous?.from) || previous?.path
     const index = result.files.findIndex((file) => file.path === selectedPath)
-    const split = current?.split ?? false
+    const split = current?.split ?? model.diffSplit
     const comparing = !!options.comparing || !!selected || !!current?.comparing
     let relation = null
     if (comparing) {
@@ -112,6 +112,8 @@ const diffViewer = (() => {
       ignore,
       context,
       split,
+      search: current?.search || '',
+      match: 0,
       index: Math.max(0, index),
       limit: 800,
       parts: sections(result.patch),
@@ -195,7 +197,8 @@ const diffViewer = (() => {
           d.files.map((file, i) => [String(i), fileName(file)]),
           String(d.index),
         )}</select>
-        <input type="search" id="diffFind" placeholder="Find in file" aria-label="Find in displayed patch">
+        <input type="search" id="diffFind" maxlength="4096" placeholder="Find in file" aria-label="Find in displayed patch" title="Enter for next match, Shift+Enter for previous" value="${escape(d.search)}">
+        <div class="diff-matches" hidden><span role="status" id="diffMatches" hidden></span>${histIcon('diff-previous', 'Previous matching line (Shift+Enter)', 'up')}${histIcon('diff-next', 'Next matching line (Enter)', 'down')}</div>
         <select id="diffContext" aria-label="Lines of context">${htmlOptions(
           [0, 3, 10, 30].map((n) => [String(n), n + ' lines']),
           String(d.context),
@@ -208,47 +211,84 @@ const diffViewer = (() => {
       <section id="patchView">${body(d)}</section></div>
     </section>`
   }
-  function find(text) {
-    let first = null
-    const term = text.trim().toLowerCase()
+  function find(d) {
+    const term = d.search.trim().toLowerCase()
     document.querySelectorAll('.patch .code-line').forEach((line) => {
       const hit =
         !!term &&
         line.querySelector('code')?.textContent.toLowerCase().includes(term)
       line.classList.toggle('hit', !!hit)
-      if (hit && !first) first = line
     })
-    first?.scrollIntoView({ block: 'nearest' })
+    moveMatch(d, 0)
+  }
+  function moveMatch(d, step) {
+    // A context line appears on both sides of a split patch. Count it once.
+    const lines = document.querySelectorAll(
+      '.patch .hit:not(.code-pair > .context + .context)',
+    )
+    const status = document.querySelector('#diffMatches')
+    status.hidden = status.parentElement.hidden = !d.search.trim()
+    for (const button of status.parentElement.querySelectorAll('button'))
+      button.hidden = lines.length < 2
+    document
+      .querySelector('.patch .current-hit')
+      ?.classList.remove('current-hit')
+    if (!lines.length) {
+      status.textContent = 'No matches'
+      return
+    }
+    d.match = (d.match + step + lines.length) % lines.length
+    const current = lines[d.match]
+    current.classList.add('current-hit')
+    status.textContent = `${d.match + 1} of ${lines.length}`
+    current.scrollIntoView({ block: 'nearest' })
   }
   function choose(d, index) {
     if (!d?.files[index]) return
     d.index = index
     d.limit = 800
+    d.match = 0
     document.querySelector('#diffFile').value = String(index)
     document
       .querySelectorAll('.patch-files button')
       .forEach((el, i) => el.setAttribute('aria-pressed', String(i === index)))
     document.querySelector('#patchView').innerHTML = body(d)
-    find(document.querySelector('#diffFind').value)
+    find(d)
   }
   function command(s, action, button, refresh) {
     const d = s.comparison
     if (action === 'diff-layout') {
-      d.split = !d.split
+      model.diffSplit = d.split = !d.split
+      api.inspectorLayout(model.inspectorWidth, model.diffSplit)
       refresh()
+      document
+        .querySelector('[data-h=diff-layout]')
+        ?.focus({ preventScroll: true })
+    } else if (action === 'diff-previous' || action === 'diff-next') {
+      moveMatch(d, action === 'diff-next' ? 1 : -1)
     } else if (action === 'diff-file') choose(d, Number(button.dataset.index))
     else if (action === 'diff-more') {
       d.limit += 800
       const top = document.querySelector('.patch').scrollTop
       document.querySelector('#patchView').innerHTML = body(d)
       document.querySelector('.patch').scrollTop = top
-      find(document.querySelector('#diffFind').value)
+      find(d)
     } else if (action === 'diff-copy')
       return run('Copying file patch…', async () => {
         await api.copy(d.parts[d.index])
         toast('File patch copied.')
       })
   }
-  return { view, load, lines, pairs, sections, find, command, choose }
+  return {
+    view,
+    load,
+    lines,
+    pairs,
+    sections,
+    find,
+    moveMatch,
+    command,
+    choose,
+  }
 })()
 if (typeof module !== 'undefined') module.exports = diffViewer

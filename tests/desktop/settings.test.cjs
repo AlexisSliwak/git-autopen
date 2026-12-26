@@ -184,6 +184,19 @@ test('remapped and unassigned shortcuts persist while reserved, duplicate and un
   assert.equal(next.data.global.shortcuts.profile, '2')
 })
 
+test('restoring shortcuts alone preserves channel, consent, and worktree preferences', async (t) => {
+  const file = await storage(t)
+  const store = await reopen(file)
+  await store.change('global', 'channel', 'nightly')
+  await store.change('global', 'autoCheck', true)
+  await store.change('project', 'density', 'compact', 'f'.repeat(64))
+  const original = structuredClone(store.data)
+  await store.change('shortcut', 'pick', 'P')
+  await store.change('shortcut', 'history', '')
+  await store.resetShortcuts()
+  assert.deepEqual((await reopen(file)).data, original)
+})
+
 test('a preferences archive round-trips global and project settings and reset leaves adjacent user data intact', async (t) => {
   const file = await storage(t)
   const store = await reopen(file)
@@ -496,6 +509,7 @@ test('session stores the last safe view, sidebar state and normal bounds, exclud
     section: 'updates',
     collapsed: true,
     inspectorWidth: 455,
+    diffSplit: true,
     review: 'forged approval',
   })
   await session.save(win, repository)
@@ -505,6 +519,8 @@ test('session stores the last safe view, sidebar state and normal bounds, exclud
   assert.equal(next.maximized, true)
   assert.equal(next.layout.collapsed, true)
   assert.equal(next.layout.inspectorWidth, 455)
+  assert.equal(next.layout.diffSplit, true)
+  assert.equal(layout({ ...next.layout, diffSplit: 'false' }).diffSplit, false)
   for (const bad of [0, -1, 1e8, '455', 450.1])
     assert.equal(
       layout({ ...next.layout, inspectorWidth: bad }).inspectorWidth,
@@ -520,4 +536,74 @@ test('session stores the last safe view, sidebar state and normal bounds, exclud
   await corrupt.load()
   assert.match(corrupt.warning, /previous session/)
   assert.equal(corrupt.layout.page, 'workspace')
+})
+
+test('session restores bounded history positions only for a remembered repository and strips authority', async (t) => {
+  const file = await storage(t)
+  const session = new Session(file)
+  const repository = {
+    dir: '/work',
+    binding: 'worktree',
+    folderId: 'dev:inode',
+  }
+  const win = {
+    getNormalBounds: () => ({ x: 0, y: 0, width: 1000, height: 760 }),
+    isMinimized: () => false,
+    isMaximized: () => false,
+  }
+  const id = '1'.repeat(40)
+  const history = {
+    snapshot: 'a'.repeat(40),
+    request: { scope: 'all', order: 'first', filter: '', query: '' },
+    count: 241,
+    position: {
+      sourceName: '',
+      focus: id,
+      anchor: id,
+      selected: [id],
+      search: 'Feature',
+      searchMode: 'loaded',
+      type: 'merges',
+      scroll: 240,
+      laneStart: 0,
+    },
+    pin: id,
+    folded: ['Tags'],
+  }
+  session.rememberHistory({
+    ...history,
+    review: 'forged',
+    editor: 'forged',
+    position: { ...history.position, checks: ['forged'], data: 'forged' },
+  })
+  await session.save(win, repository)
+  const saved = await readJSON(file)
+  assert.deepEqual(saved.history, history)
+  const next = new Session(file)
+  await next.load()
+  assert.deepEqual(next.history, history)
+  for (const bad of [
+    { snapshot: 'HEAD' },
+    { count: 2401 },
+    { pin: '--all' },
+    { folded: ['bad'] },
+    { request: { ...history.request, scope: 'main' } },
+    { request: { ...history.request, query: 'bad\npath' } },
+    ...[
+      { selected: ['HEAD'] },
+      { selected: [id, id] },
+      { focus: 'HEAD' },
+      { type: 'verified' },
+      { scroll: -20 },
+    ].map((patch) => ({ position: { ...history.position, ...patch } })),
+  ]) {
+    await writeJSON(file, { ...saved, history: { ...history, ...bad } })
+    const invalid = new Session(file)
+    await invalid.load()
+    assert.equal(invalid.history, null)
+    assert.deepEqual(invalid.repository, repository)
+  }
+  await next.save(win, null)
+  assert.equal((await readJSON(file)).history, null)
+  assert.equal(next.history, null)
 })

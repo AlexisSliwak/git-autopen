@@ -149,6 +149,10 @@ class Drafts {
   }
   async open(key) {
     await this.writing
+    if (key === null) {
+      this.key = this.file = this.saved = this.offer = null
+      return
+    }
     if (!/^[0-9a-f]{64}$/.test(key)) throw new Error(invalid)
     this.key = key
     this.file = path.join(this.directory, 'draft-' + key + '.json')

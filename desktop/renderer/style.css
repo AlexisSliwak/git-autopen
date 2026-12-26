@@ -533,8 +533,16 @@ main {
 #repositories {
   width: min(540px, 90vw);
 }
-#repositories .open-folder {
-  margin-top: 20px;
+.recent-entry {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.recent-entry .icon-button {
+  flex: none;
+}
+.recent-entry .icon-button:hover {
+  color: var(--red);
 }
 #repositories .recent-btn,
 .welcome-recent .recent-btn {
@@ -638,6 +646,7 @@ body.rail-hidden {
 }
 .welcome-tools {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 12px;
   margin-right: -10px;
@@ -818,6 +827,11 @@ body.rail-hidden {
 .notice span {
   min-width: 0;
 }
+.profile-conflict {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.profile-conflict .actions,
 .draft-notice .actions {
   flex: none;
   margin: 0;

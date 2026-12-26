@@ -8,6 +8,10 @@ Open a trusted repository and choose **Signing profile**. The app prepares a dra
 4. Choose **Save signing profile**. A saved profile is shared across worktrees of this repository. A new signing profile does not enable automatic signing of future commits.
 5. Select commits in [History](history.md) or run a branch-wide preview. **Verify** in Details checks a signature against your saved key. A signature badge by itself only indicates that the commit contains a signature header.
 
+If the profile changed in another worktree or channel, compare the saved identity and key with your edits. **Keep my edits** leaves the draft open for review. Select a trusted local signer again if the previous selection belonged to the old profile. **Reload profile** asks before discarding your changes and reads the current values from Git.
+
+If a save was interrupted, Git Autopen checks the repository configuration. If the app cannot confirm the result, export your draft from **History guide → Unfinished work** and review the saved profile and key before retrying.
+
 ## OpenPGP
 
 Git Autopen checks user-level Git program preferences, executables on the desktop process’s PATH and known installation directories. If the first keyring has no usable key, automatic discovery tries other installations. **Browse** selects one GnuPG executable explicitly. The desktop picker supports Unicode paths.

@@ -176,6 +176,7 @@ fn run(output: &mut impl Write) -> Result<(), String> {
             git.branch_from(text(oid)?, text(name)?)?;
             vec![text(name)?.into()]
         }
+        ("branch-tip", [name]) => vec![git.branch_tip(text(name)?)?],
         ("edit-preview", []) | ("edit-apply", [_, _]) => {
             let review = match args {
                 [token, path] if Path::new(path).is_absolute() => Some(history::Review {

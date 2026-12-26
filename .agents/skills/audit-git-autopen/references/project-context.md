@@ -73,16 +73,24 @@ Check that worktree overrides inherit changed defaults and reset never deletes
 profiles, recent folders or pending records. Race saves from both channels and
 check recovery after a writer exits. Reopen a moved, replaced or cleared
 repository. Check desktop/session.cjs against disconnected displays, collapsed
-navigation and resized inspectors. Confirm desktop/workspace.cjs verifies the
-original binding without restoring approval. Trace draft snapshots from the
+navigation, resized inspectors and diff layouts. Reopen a filtered, paged
+selection and pin with unchanged refs, then change a tag and repeat. Verify
+that only the matching snapshot restores the selection. Check Go to from the
+opening screen and with a custom binding. Confirm desktop/workspace.cjs
+verifies the original binding without restoring approval. Trace draft snapshots from the
 history editor through desktop/drafts.cjs and desktop/storage.cjs. In the
 drafts-window.cjs fixture, interrupt a preview and crash the renderer. Compare
 the recovered input, saved profile and refs. Move the tip before reopening,
 try malformed exports and verify an unresolved copy survives a failed restore.
 Check recovery after a fetch moves the selection past its old page. Reword a
 restored batch override with a multiline body. Confirm profile-only recovery
-keeps the entire draft in a separate file. Cancel close during autosave, deny
-deletion, and check startup cleanup against unrelated temporary files.
+keeps the entire draft in a separate file. Close immediately after typing.
+Test Keep draft, Cancel and Discard edits during a switch, including a failed
+open. Deny a draft save and deletion. Check startup cleanup against unrelated
+temporary files. Change the saved profile while typing. Test both conflict
+choices. Lose a profile or branch write reply and verify Git before retrying.
+Deny receipt cleanup after a confirmed rewrite and verify the backup and Undo
+after inspection.
 Check that an imported executable hint cannot select a process. Inspect the
 serialized diagnostic log for raw input, paths and tool output.
 
@@ -92,8 +100,10 @@ installer named by scripts/release.cjs. Count requests before consent, after
 both launch choices, during v1 preference migration and after a second window
 withdraws permission during a request. Check that v0.4.0 can still read its
 preferences.json after a new build creates preferences-v2.json. Reset each
-format independently. Check manual requests, muted notices, separate download
-consent and focus during transfers. Test a lower Stable version when returning
+format independently. Import preferences requesting both permissions and
+exercise each choice independently. Check manual requests, muted notices,
+postponement after canceling a recheck, and focus and text selection during
+transfers and delayed commit reads. Test a lower Stable version when returning
 from Nightly, stale responses, the desktop/release-info.cjs compatibility marker,
 and a postponed installer changed on disk. A receipt never authorizes opening.
 Check both the running and pending channel and both release summaries. Use fixture responses,

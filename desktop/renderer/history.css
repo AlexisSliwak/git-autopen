@@ -1723,6 +1723,17 @@
 .diff-tools .button {
   margin-left: auto;
 }
+.diff-matches {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+.diff-matches .icon-button {
+  width: 26px;
+  height: 26px;
+}
 .diff-body {
   flex: 1;
   display: grid;
@@ -1870,6 +1881,11 @@
 .patch .code-line.hit {
   box-shadow: inset 0 0 0 1px var(--amber);
   background: var(--amber-wash);
+}
+.patch .code-line.current-hit,
+.patch .code-pair .current-hit.context + .context {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  background: var(--accent-wash);
 }
 .code-pair {
   display: grid;
@@ -2109,6 +2125,13 @@
 }
 .jump-item small {
   text-transform: capitalize;
+}
+.jump-item em {
+  max-width: 48%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
 }
 #jumpMore {
   display: block;

@@ -44,19 +44,22 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   the Electron main process. Expose narrow operations through the sandboxed
   preload. Keep the public workflow in the desktop app. The historical command
   driver under `tests/support/driver/` exists for regression tests only.
-- Restore a session only after checking the recent folder and its worktree
-  binding. Keep recovery drafts separate from saved work and pending Git
-  transactions. Recheck the branch, tip and selection before recovering edits.
-  Never restore approval of a rewrite. Imported profiles are drafts.
-  A path in a file cannot authorize running a program.
+- Check the recent folder and worktree binding before restoring a session.
+  Restore graph selections only from a matching Git snapshot. Keep drafts
+  separate from saved work and pending Git transactions. Capture live edits
+  before closing or switching folders. Preserve them on cancellation or failure.
+  Recheck the branch, tip and selection before recovering edits. Never restore
+  approval of a rewrite. Imported profiles are drafts. A path in a file cannot
+  authorize running a program.
 - Keep global preferences separate from repository profiles and recovery data.
   Resetting preferences must preserve both. Record only known action and outcome
   codes with timestamps in diagnostics. Never log IPC values or tool output.
 - Ask before automatic GitHub checks. Require separate consent for background
-  downloads and honor withdrawal in both channels. Bind downloads to the chosen
-  channel, published asset and native target. Check data compatibility and
-  verify the digest before offering a package and before opening it. Require
-  user action for installation. Keep repository and key data out of requests.
+  downloads. Apply both rules when importing preferences and honor withdrawal
+  in both channels. Bind downloads to the chosen channel, published asset and
+  native target. Check data compatibility and verify the digest before offering
+  a package and before opening it. Require user action for installation. Keep
+  repository and key data out of requests.
 - Background work must preserve focus, selection and input. Allow cancellation
   only at safe boundaries. Keep user data on uninstall by default. Confirm
   deletion separately and restrict it to records owned by that channel.
@@ -87,7 +90,9 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   commit has not been requested. Failures before that request leave refs unchanged;
   a lost commit acknowledgement must report an uncertain outcome and identify
   branch, backup, and tips for inspection. Preserve the desktop recovery record
-  until the result is confirmed or explicitly dismissed. Unreachable objects are acceptable.
+  until the result is confirmed or explicitly dismissed. Distinguish a confirmed
+  rewrite with a cleanup failure from an uncertain outcome. Check Git after a
+  lost write response before retrying. Unreachable objects are acceptable.
 - Undo and redo reuse exact objects from the last confirmed publication in the
   open workspace. Keep reversal authority in memory in the main process. Recheck
   safety, branch, both tips and tree equality. Lock the source backup with the

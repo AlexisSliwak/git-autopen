@@ -77,6 +77,22 @@ async function checkDivider(win, js, expect, fits) {
     "document.querySelector('#paneDivider').dispatchEvent(new MouseEvent('dblclick'))",
   )
   await expect(`${width} === ${original}`)
+
+  // Layout can change before the renderer receives its resize notification.
+  const [before, after, announced] = await js(`(() => {
+    const divider = document.querySelector('#paneDivider')
+    const split = divider.parentElement
+    split.style.width = '820px'
+    const before = ${width}
+    divider.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowLeft', bubbles:true}))
+    const result = [before, ${width}, Number(divider.getAttribute('aria-valuenow'))]
+    split.style.removeProperty('width')
+    return result
+  })()`)
+  assert.ok(before < original)
+  assert.equal(after, before + 24)
+  assert.equal(announced, after)
+  assert.equal((await key('Enter'))[0], original)
 }
 
 async function exercise({
@@ -268,6 +284,25 @@ async function exercise({
   )
   await fits()
   await shot('history')
+  // Move focus and select text before the full message read completes.
+  await js(`(() => {
+    document.querySelectorAll('.commit-row')[2].click()
+    document.querySelector('[data-h=copyId]').focus()
+    const subject = document.querySelector('#commitSubject').firstChild
+    getSelection().setBaseAndExtent(subject, 0, subject, 5)
+  })()`)
+  await expect(
+    'document.querySelector("#commitSubject").innerText.startsWith("Merge")',
+  )
+  await js('new Promise(resolve => setTimeout(resolve, 350))')
+  assert.equal(await js('getSelection().toString()'), 'Merge')
+  await js('getSelection().removeAllRanges()')
+  await text('Include contrast fixes.')
+  assert.ok(await js('document.activeElement.matches("[data-h=copyId]")'))
+  await click('.commit-row')
+  await expect(
+    'document.querySelector(".commit-message")?.innerText.includes("Refs: #148")',
+  )
   await checkAppearance(js, expect, shot)
   win.setSize(820, 640)
   await expect('innerWidth < 850')
@@ -508,15 +543,51 @@ async function exercise({
   await click('.patch-files button[title="timeline.ts"]')
   await text('const first')
   await shot('diff')
+  await fill('#diffFind', 'no such on-screen line')
+  await expect('document.querySelectorAll(".code-line.hit").length===0')
+  await fill('#diffFind', 'VaLuEs')
+  assert.ok(await js('document.querySelectorAll(".code-line.hit").length>=2'))
   await click(button('diff-layout'))
   await text('Unified')
   assert.ok(await js('document.querySelectorAll(".code-pair").length>2'))
+  assert.equal(await js('document.querySelector("#diffFind").value'), 'VaLuEs')
+  const findStep = (back = false) =>
+    js(`(()=>{
+    const input = document.querySelector('#diffFind')
+    input.focus()
+    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',shiftKey:${back},bubbles:true,cancelable:true}))
+    return document.querySelector('#diffMatches').innerText
+  })()`)
+  assert.match(await findStep(), /^2 of /)
+  assert.match(await findStep(true), /^1 of /)
+  assert.equal(await js('document.activeElement.id'), 'diffFind')
+  assert.ok(await js('window.autopen.state().then(s=>s.layout.diffSplit)'))
+  await fits()
   await shot('diff-split')
   await changed('#diffContext', '10')
   await expect(
     'document.querySelector("#diffContext").value==="10" && !document.querySelector("#diffContext").disabled',
   )
   await text('const first')
+  assert.equal(await js('document.querySelector("#diffFind").value'), 'VaLuEs')
+  await fill('#diffFind', 'no such on-screen line')
+  await text('No matches')
+  assert.ok(
+    await js('!document.querySelector("[data-h=diff-next]").offsetWidth'),
+  )
+  await fill('#diffFind', 'return values')
+  await text('1 of 2')
+  await fill('#diffFind', 'values.push(n)')
+  await text('1 of 1')
+  assert.ok(
+    await js('!document.querySelector("[data-h=diff-previous]").offsetWidth'),
+  )
+  await expect(`(() => {
+    const pair = document.querySelector('.code-pair .current-hit.context')
+    return pair && getComputedStyle(pair).backgroundColor === getComputedStyle(pair.nextElementSibling).backgroundColor
+  })()`)
+  await fill('#diffFind', '')
+  await expect('document.querySelector("#diffMatches").hidden')
   assert.equal(
     await js('document.querySelector(".patch-title bdi").textContent'),
     'timeline.ts',
@@ -543,6 +614,12 @@ async function exercise({
   await click('#newBranch button[type=submit]')
   await expect(
     'document.querySelector("#toast").textContent.includes("Created review/starting-point")',
+  )
+  await click(button('branch'))
+  await fill('#newBranchName', 'review/starting-point')
+  await click('#newBranch button[type=submit]')
+  await expect(
+    'document.querySelector("#toast").textContent.includes("already points to the requested commit")',
   )
   await click(button('back'))
   await text('old selection cleared')

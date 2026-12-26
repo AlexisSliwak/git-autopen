@@ -199,6 +199,18 @@ fn electron_pages_history_and_reverses_only_the_confirmed_rewrite() {
     assert_eq!(backups.len(), 3);
     assert_eq!(backups.iter().filter(|item| item.1 == tip).count(), 2);
     assert_eq!(backups.iter().filter(|item| item.1 == edited).count(), 1);
+    for stage in ["graph-save", "graph-resume", "graph-changed"] {
+        if stage == "graph-changed" {
+            c.git_ok(["tag", "changed-after-close", "HEAD"]);
+        }
+        window(&c)
+            .env("AUTOPEN_TEST_SESSION", stage)
+            .env("AUTOPEN_TEST_DATA", c.root.join("graph-session"))
+            .env_remove("AUTOPEN_TEST_SCREENSHOT")
+            .checked("restore a history view across restarts");
+        assert_eq!(c.rev_parse("HEAD"), edited);
+        assert_eq!(c.backup_refs(), backups);
+    }
 }
 
 #[cfg(feature = "desktop-smoke")]
@@ -257,7 +269,12 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
     let i = build(&[&g], "Jules Kim", 9, "Cache waveform peaks between frames");
     let j = build(&[&g], "Anika Patel", 10, "Adjust contrast for muted tracks");
     let k = build(&[&i, &j], "Jules Kim", 11, "Merge waveform color tokens");
-    let m = build(&[&h, &k], "Mira Chen", 12, "Merge the waveform renderer");
+    let m = build(
+        &[&h, &k],
+        "Mira Chen",
+        12,
+        "Merge the waveform renderer\n\nInclude contrast fixes.",
+    );
     let n = build(&[&m], "Nadia Iqbal", 13, "Preserve loop points on export");
     c.git_ok(["update-ref", "refs/heads/main", &n]);
     for (reference, oid) in [
@@ -363,6 +380,7 @@ fn electron_recovers_drafts_without_restoring_a_review_or_changing_git() {
     context.git_ok(["update-ref", "refs/remotes/origin/topic", &fetched]);
     exercise("draft-relocated");
     exercise("draft-kept");
+    exercise("draft-resume");
     assert_eq!(context.rev_parse("HEAD"), original);
 }
 
@@ -372,6 +390,7 @@ fn electron_remembers_update_permission_and_verifies_postponed_downloads() {
     let context = TestContext::configured("author");
     let original = context.commit("Keep working during downloads", MATCHING, MATCHING);
     for (folder, stages) in [
+        ("permissions", &["import-consent", "import-restart"][..]),
         ("manual", &["decline", "declined"][..]),
         ("automatic", &["allow", "allowed", "postponed"][..]),
         (
@@ -427,6 +446,19 @@ fn electron_signs_and_recovers_through_the_window() {
     context.assert_signed("HEAD");
     context.assert_single_backup(&original);
     assert_eq!(context.rev_parse("recovered-history"), original);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_checks_the_confirmed_publication_when_recovery_cleanup_fails() {
+    let context = TestContext::new();
+    let original = context.commit("Desktop smoke test", MATCHING, MATCHING);
+    let output = window(&context)
+        .env("AUTOPEN_TEST_HOLD_RECEIPT", "1")
+        .checked("inspect the signed history after a locked recovery record");
+    assert!(stdout_text(&output).contains("Desktop workflow passed"));
+    context.assert_signed("HEAD");
+    context.assert_single_backup(&original);
 }
 
 #[cfg(feature = "desktop-smoke")]

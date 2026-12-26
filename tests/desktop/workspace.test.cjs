@@ -455,6 +455,34 @@ test('moving a checkout during confirmation invalidates the plan before apply', 
   )
 })
 
+test('branch creation and backup recovery check interrupted responses against the exact local tip without a second write', async (t) => {
+  for (const source of [undefined, backup]) {
+    const command = source ? 'recover' : 'branch'
+    const graph = { [command]: ['review/topic'], 'branch-tip': [tip] }
+    const { instance, root, calls } = await workspace(t, graph)
+    await instance.open(root)
+    const create = () => instance.createBranch(tip, 'review/topic', source)
+    assert.equal(await create(), 'created')
+    assert.equal(calls.at(-1).action, command)
+    for (const reply of [new Error('The response was lost.'), [], ['other']]) {
+      graph[command] = reply
+      const before = calls.length
+      assert.equal(await create(), 'present')
+      assert.deepEqual(
+        calls.slice(before).map((c) => c.action),
+        [command, 'branch-tip'],
+      )
+      assert.deepEqual(calls.at(-1).args, [binding, 'review/topic'])
+    }
+    graph[command] = new Error('Could not create the branch.')
+    graph['branch-tip'] = [newTip]
+    await assert.rejects(create, /different commit/)
+    graph['branch-tip'] = new Error('Missing branch.')
+    await assert.rejects(create, /Could not create.*before retrying/)
+    assert.equal(instance.directory(), root)
+  }
+})
+
 test('recent repositories survive restart, deduplicate and clear without changing checkout', async (t) => {
   const { instance, root } = await workspace(t)
   await instance.open(root)
@@ -463,9 +491,33 @@ test('recent repositories survive restart, deduplicate and clear without changin
   const reopened = new Workspace(null, instance.storage)
   await reopened.load()
   assert.deepEqual(reopened.recent, [root, path.join(root, 'b')])
+  await instance.forget(root)
+  await reopened.load()
+  assert.deepEqual(reopened.recent, [path.join(root, 'b')])
+  assert.equal(instance.session(), null)
+  await assert.rejects(instance.forget(root), /recent/i)
   await instance.remember([])
   await reopened.load()
   assert.deepEqual(reopened.recent, [])
+  assert.equal(instance.directory(), root)
+})
+
+test('a broken recent list does not prevent a trusted repository from opening or silently forget an entry', async (t) => {
+  const { instance, root } = await workspace(t)
+  await fs.mkdir(instance.storage)
+  await instance.load()
+  assert.match(instance.state().recentWarning, /recent/i)
+  const state = await instance.open(root)
+  assert.equal(state.repo.dir, root)
+  assert.match(state.recentWarning, /recent/i)
+  assert.equal(instance.session(), null)
+  await fs.rmdir(instance.storage)
+  await instance.open(root)
+  assert.equal(instance.state().recentWarning, '')
+  await fs.unlink(instance.storage)
+  await fs.mkdir(instance.storage)
+  await assert.rejects(instance.forget(root), /recent/i)
+  assert.deepEqual(instance.recent, [root])
   assert.equal(instance.directory(), root)
 })
 
@@ -538,7 +590,89 @@ test('an external profile edit blocks a stale save before any configuration writ
     calls.some((c) => c.action === 'configure'),
     false,
   )
+  assert.equal(instance.state().repo.profile.program, '/updated/gpg')
   assert.equal((await instance.preview()).repo.profile.program, '/updated/gpg')
+})
+
+test('a profile write with a lost reply is checked against the saved identity before another write', async (t) => {
+  const { instance, root } = await workspace(t)
+  await instance.open(root)
+  const proposed = { ...instance.repo.profile, name: 'New user', mode: 'keep' }
+  const engine = instance.engine
+  let writes = 0
+  instance.engine = async (dir, action, ...args) => {
+    if (action === 'configure') {
+      writes++
+      throw new Error('Lost response.')
+    }
+    const fields = await engine(dir, action, ...args)
+    if (writes && action === 'inspect') fields[4] = proposed.name
+    return fields
+  }
+  const result = await instance.save(proposed)
+  assert.equal(result.repo.profile.name, proposed.name)
+  assert.match(result.saveNotice, /verified|confirmed/i)
+  assert.equal(writes, 1)
+})
+
+test('an uncertain profile write never treats a different signing program as a successful save', async (t) => {
+  const { instance, root } = await workspace(t)
+  await instance.open(root)
+  const proposed = { ...instance.repo.profile, name: 'New user', mode: 'keep' }
+  const engine = instance.engine
+  let changed = false
+  instance.engine = async (dir, action, ...args) => {
+    if (action === 'configure') {
+      changed = true
+      throw new Error('Lost response.')
+    }
+    const fields = await engine(dir, action, ...args)
+    if (changed && action === 'inspect') {
+      fields[4] = proposed.name
+      fields[8] = '/different/gpg'
+    }
+    return fields
+  }
+  await assert.rejects(instance.save(proposed), /changed|inspect|confirm/i)
+  assert.equal(instance.repo.profile.program, '/different/gpg')
+})
+
+test('a failed refresh after saving a profile retains an actionable outcome and blocks a blind retry', async (t) => {
+  const { instance, root } = await workspace(t)
+  await instance.open(root)
+  const proposed = { ...instance.repo.profile, name: 'New user', mode: 'keep' }
+  const engine = instance.engine
+  let writes = 0
+  instance.engine = async (dir, action, ...args) => {
+    if (action === 'configure') {
+      writes++
+      return []
+    }
+    if (writes && action === 'inspect') throw new Error('Folder unavailable.')
+    return engine(dir, action, ...args)
+  }
+  await assert.rejects(instance.save(proposed), /reload|inspect.*before/i)
+  await assert.rejects(instance.save(proposed))
+  assert.equal(writes, 1)
+})
+
+test('closing a repository leaves recent entries and interrupted outcomes on disk and drops all approval', async (t) => {
+  const { instance, root } = await workspace(t)
+  await instance.open(root)
+  await instance.preview()
+  await fs.writeFile(instance.receipt, receipt)
+  const state = instance.close()
+  assert.deepEqual(
+    state.recent.map((row) => row.dir),
+    [root],
+  )
+  assert.equal(instance.session(), null)
+  assert.equal(instance.projectKey(), null)
+  assert.equal(state.pending, null)
+  assert.equal(state.reversal, null)
+  await assert.rejects(instance.apply(assert.fail), /fresh preview/)
+  await assert.rejects(instance.preview(), /Open a repository/)
+  assert.equal((await instance.open(root)).pending.newTip, newTip)
 })
 
 test('uncertain publication survives restart, folder changes and cancelled inspection', async (t) => {

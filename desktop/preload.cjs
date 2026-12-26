@@ -5,7 +5,10 @@ for (const name of [
   'state',
   'pick',
   'recent',
+  'closeRepository',
+  'reloadProfile',
   'clearRecent',
+  'forgetRecent',
   'program',
   'keys',
   'discover',
@@ -39,6 +42,7 @@ for (const name of [
   'settings',
   'preferences',
   'reset',
+  'resetShortcuts',
   'exportPreferences',
   'importPreferences',
   'exportProfile',
@@ -70,9 +74,15 @@ methods.onUpdate = (receive) => {
 methods.onReading = (receive) => {
   ipcRenderer.on('autopen:reading', (_event, id) => receive(id))
 }
+methods.onCloseState = (snapshot, resume) => {
+  ipcRenderer.on('autopen:closeState', (_event, id) => {
+    if (id === null) resume()
+    else ipcRenderer.send('autopen:closeState', id, snapshot())
+  })
+}
 methods.cancelRead = (id) => ipcRenderer.send('autopen:cancelRead', id)
-methods.inspectorWidth = (width) =>
-  ipcRenderer.send('autopen:inspectorWidth', width)
+methods.inspectorLayout = (width, split) =>
+  ipcRenderer.send('autopen:inspectorLayout', width, split)
 methods.draftChanged = (edited, editingHistory) => {
   ipcRenderer.send(
     'autopen:draftChanged',

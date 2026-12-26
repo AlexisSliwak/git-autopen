@@ -1,18 +1,11 @@
 const { execFile, spawn } = require('node:child_process')
 const { promisify, isDeepStrictEqual } = require('node:util')
 const { createHash } = require('node:crypto')
-const {
-  access,
-  readFile,
-  writeFile,
-  rename,
-  mkdir,
-  unlink,
-  stat,
-} = require('node:fs/promises')
+const { access, readFile, unlink, stat } = require('node:fs/promises')
 const { constants } = require('node:fs')
 const path = require('node:path')
 const history = require('./history.cjs')
+const { readJSON, writeJSON } = require('./storage.cjs')
 const exec = promisify(execFile)
 
 async function engineEnvironment() {
@@ -255,34 +248,58 @@ class Workspace {
     this.engine = engine
     this.storage = storage
     this.recent = []
+    this.recentWarning = ''
+    this.close()
+  }
+  close() {
     this.repo = null
+    this.binding = null
+    this.folderId = null
+    this.receipt = null
     this.review = null
     this.pending = null
+    this.cleanupPending = false
     this.reversal = null
+    return this.state()
   }
   async load() {
+    this.recent = []
+    this.recentWarning = ''
     try {
-      const data = JSON.parse(await readFile(this.storage, 'utf8'))
-      if (Array.isArray(data))
-        this.recent = [
-          ...new Set(
-            data.filter(
-              (dir) => typeof dir === 'string' && path.isAbsolute(dir),
-            ),
+      const data = await readJSON(this.storage)
+      if (!Array.isArray(data)) throw new Error('Invalid recent list.')
+      this.recent = [
+        ...new Set(
+          data.filter(
+            (dir) =>
+              typeof dir === 'string' &&
+              dir.isWellFormed() &&
+              !dir.includes('\0') &&
+              path.isAbsolute(dir),
           ),
-        ].slice(0, 8)
+        ),
+      ].slice(0, 8)
     } catch (error) {
-      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError))
-        throw error
+      if (error.code !== 'ENOENT')
+        this.recentWarning =
+          'The recent list could not be read. Choose a trusted folder with Open repository.'
     }
   }
   async remember(recent) {
-    await mkdir(path.dirname(this.storage), { recursive: true })
-    await writeFile(this.storage + '.tmp', JSON.stringify(recent), {
-      mode: 0o600,
-    })
-    await rename(this.storage + '.tmp', this.storage)
+    try {
+      await writeJSON(this.storage, recent)
+    } catch {
+      throw new Error(
+        'The recent list could not be saved. Check disk space and access to the app data folder, then try again.',
+      )
+    }
     this.recent = recent
+    this.recentWarning = ''
+  }
+  async forget(dir) {
+    if (!this.recent.includes(dir))
+      throw new Error('Choose a recent repository.')
+    await this.remember(this.recent.filter((entry) => entry !== dir))
   }
   projectKey() {
     if (!this.repo) return null
@@ -332,17 +349,24 @@ class Workspace {
       throw new Error(
         'The last repository changed. Open it again from the folder picker.',
       )
-    await this.remember(
-      [repo.dir, ...this.recent.filter((entry) => entry !== repo.dir)].slice(
-        0,
-        8,
-      ),
-    )
+    if (this.recent[0] !== repo.dir) {
+      try {
+        await this.remember(
+          [
+            repo.dir,
+            ...this.recent.filter((entry) => entry !== repo.dir),
+          ].slice(0, 8),
+        )
+      } catch (error) {
+        this.recentWarning = error.message
+      }
+    }
     this.repo = repo
     this.binding = binding
     this.folderId = id
     this.receipt = receipt
     this.pending = pending
+    this.cleanupPending = false
     this.review = null
     this.reversal = null
     return this.state()
@@ -362,15 +386,46 @@ class Workspace {
       throw new Error('The repository changed. Open it again.')
     return repo
   }
+  async createBranch(tip, name, backup) {
+    history.id(tip)
+    try {
+      const result =
+        backup === undefined
+          ? await this.request('branch', tip, name)
+          : await this.request('recover', backup, tip, name)
+      if (!isDeepStrictEqual(result, [name]))
+        throw new Error('Git did not confirm branch creation.')
+      return 'created'
+    } catch (error) {
+      // Never repeat a write just because its reply was interrupted.
+      const result = await this.request('branch-tip', name).catch(() => null)
+      if (isDeepStrictEqual(result, [tip])) return 'present'
+      if (result?.length === 1 && result[0])
+        throw new Error(
+          'A branch with this name points to a different commit. Inspect it in History or choose a new name.',
+        )
+      throw new Error(
+        error.message + ' Check the local branches in History before retrying.',
+      )
+    }
+  }
+  async reloadProfile() {
+    this.review = null
+    this.repo = await this.inspect()
+    return this.state()
+  }
   state() {
     return {
+      recentWarning: this.recentWarning,
       recent: this.recent.map((dir) => ({
         name: path.basename(dir) || dir,
         dir,
       })),
       repo: this.repo,
-      pending: this.pending,
-      reversal: this.reversal,
+      pending: this.cleanupPending
+        ? { ...this.pending, confirmed: true }
+        : this.pending,
+      reversal: this.pending ? null : this.reversal,
     }
   }
   directory() {
@@ -383,21 +438,72 @@ class Workspace {
     if (
       !isDeepStrictEqual(current.profile, this.repo.profile) ||
       current.profileError !== this.repo.profileError
+    ) {
+      this.repo = current
+      throw new Error(
+        'The saved profile changed outside Git Autopen. Review the saved profile and your edits before continuing.',
+      )
+    }
+    let failure
+    try {
+      const result = await this.request(
+        'configure',
+        data.name,
+        data.email,
+        data.fingerprint,
+        data.match,
+        data.mode,
+        ['pick', 'ssh-pick'].includes(data.mode) ? program || '' : '',
+      )
+      if (!isDeepStrictEqual(result, ['saved']))
+        throw new Error('The signing engine did not confirm the save.')
+    } catch (error) {
+      failure = error
+    }
+    // Git may have written the profile even if the engine lost its reply.
+    // Never retry a write or infer a selected executable from display text.
+    try {
+      this.repo = await this.inspect()
+    } catch (error) {
+      throw new Error(
+        'The profile may have been saved. Check the folder and reload the saved profile before retrying. ' +
+          error.message,
+      )
+    }
+    const saved = this.repo.profile
+    if (
+      failure &&
+      isDeepStrictEqual(saved, current.profile) &&
+      this.repo.profileError === current.profileError
+    )
+      throw failure
+    const keep = ['keep', 'ssh-keep'].includes(data.mode)
+    const fingerprint = data.mode.startsWith('ssh-')
+      ? data.fingerprint
+      : data.fingerprint
+          .replace(/[\t\n\f\r ]/g, '')
+          .replace(/^0x/i, '')
+          .toUpperCase()
+    if (
+      !saved ||
+      saved.name !== data.name ||
+      saved.email !== data.email ||
+      saved.match !== data.match ||
+      saved.fingerprint !== fingerprint ||
+      (keep &&
+        (saved.encodedProgram !== current.profile?.encodedProgram ||
+          saved.program !== current.profile?.program)) ||
+      (failure && !keep)
     )
       throw new Error(
-        'The saved profile changed outside Git Autopen. Reopen the repository before editing it.',
+        'Could not confirm the saved profile. Review the current identity and signing source before retrying.',
       )
-    await this.request(
-      'configure',
-      data.name,
-      data.email,
-      data.fingerprint,
-      data.match,
-      data.mode,
-      ['pick', 'ssh-pick'].includes(data.mode) ? program || '' : '',
-    )
-    this.repo = await this.inspect()
-    return this.state()
+    return {
+      ...this.state(),
+      saveNotice: failure
+        ? 'The reply was interrupted. The saved profile was verified in Git.'
+        : '',
+    }
   }
   async preview() {
     this.review = null
@@ -420,14 +526,23 @@ class Workspace {
     this.review = { summary, token: fields.join('\n') }
     return { summary, ...this.state() }
   }
+  // Called only after the engine reply, reviewed request and on-disk
+  // publication record agree. Failed cleanup cannot undo that Git write.
+  async finishPublication(redo = false) {
+    this.reversal = { ...this.pending, redo }
+    try {
+      await unlink(this.receipt)
+      this.pending = null
+    } catch {
+      this.cleanupPending = true
+    }
+  }
   async apply(confirm) {
     const review = this.review
     if (!review || review.input || !review.summary.toSign)
       throw new Error('Run a fresh preview before signing.')
     if (this.pending || (this.pending = await readRecovery(this.receipt)))
-      throw new Error(
-        'Inspect the previous signing outcome before signing again.',
-      )
+      throw new Error('Inspect the previous outcome before signing again.')
     if (!(await confirm(review.summary))) return null
     this.review = null
     let fields
@@ -447,9 +562,7 @@ class Workspace {
       throw new Error(
         'The engine did not confirm publication. Inspect the branch and backups before retrying.',
       )
-    await unlink(this.receipt)
-    this.pending = null
-    this.reversal = { branch, tip, newTip, backup, redo: false }
+    await this.finishPublication()
     return summary
   }
   async previewEdits(change) {
@@ -503,9 +616,7 @@ class Workspace {
       throw new Error(
         'The engine did not confirm the edit. Inspect the branch and backups before retrying.',
       )
-    await unlink(this.receipt)
-    this.pending = null
-    this.reversal = { branch, tip, newTip, backup, redo: false }
+    await this.finishPublication()
     return { branch, tip, newTip, backup, affected: review.summary.affected }
   }
   // Only the last completely confirmed operation in this open folder is
@@ -544,24 +655,34 @@ class Workspace {
       throw new Error(
         'The engine did not confirm restoration. Inspect the branch and backups before retrying.',
       )
-    await unlink(this.receipt)
-    this.pending = null
-    this.reversal = { branch, tip, newTip, backup, redo: !redo }
+    await this.finishPublication(!redo)
     return this.state()
   }
   async acknowledge(confirm) {
     const pending = this.pending
-    if (!pending) throw new Error('No pending signing outcome.')
+    if (!pending) throw new Error('No pending rewrite outcome.')
     const tips = pending.incomplete
       ? []
       : await this.request('outcome', pending.branch, pending.backup)
     if (!(await confirm(pending, ...tips))) return null
     if (!isDeepStrictEqual(await readRecovery(this.receipt), pending))
       throw new Error('The recovery record changed. Reopen the repository.')
-    await unlink(this.receipt)
+    try {
+      await unlink(this.receipt)
+    } catch {
+      throw new Error(
+        'Could not dismiss the recovery record. Check access to the app data folder and choose Inspect outcome again. Do not repeat the rewrite.',
+      )
+    }
+    if (
+      !this.cleanupPending ||
+      tips[0] !== pending.newTip ||
+      tips[1] !== pending.tip
+    )
+      this.reversal = null
+    this.cleanupPending = false
     this.pending = null
     this.review = null
-    this.reversal = null
     return this.state()
   }
 }

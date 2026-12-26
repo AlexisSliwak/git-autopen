@@ -118,12 +118,19 @@ function nativePath(value) {
     )
   return value
 }
-async function open(dir, options) {
-  const state = await workspace.open(nativePath(dir), options)
-  chosenProgram = null
-  chosenPublic = null
+async function switchRepository(dir, draft, options) {
+  const choice = await controls.confirmLeave(draft)
+  if (!choice) return null
+  // A canceled picker or a failed open must leave the previous workspace
+  // and its only recovery copy intact.
+  const state =
+    dir === null
+      ? workspace.close()
+      : await workspace.open(nativePath(dir), options)
+  forgetWindow()
+  controls.session.history = null
   controls.session.warning = ''
-  if (!controls.drafts.offer) {
+  if (choice !== 'keep' && !controls.drafts.offer) {
     try {
       await controls.drafts.discard()
     } catch (error) {
@@ -133,6 +140,36 @@ async function open(dir, options) {
   await controls.drafts.open(workspace.projectKey())
   await controls.saveSession()
   return { ...state, ...controls.view() }
+}
+
+// A close may arrive before the autosave timer fires. Collect the live
+// fields from this window only and keep the window open if it cannot reply.
+function stateForClose() {
+  if (!workspace.repo) return null
+  const id = ++sequence
+  const contents = win.webContents
+  return new Promise((resolve, reject) => {
+    const finish = (data) => {
+      clearTimeout(timer)
+      ipcMain.off('autopen:closeState', receive)
+      contents.off('render-process-gone', failed)
+      if (
+        !data ||
+        data.key !== workspace.projectKey() ||
+        (dirty && !data.draft?.profile)
+      )
+        reject(new Error('Could not read the current draft.'))
+      else resolve(data)
+    }
+    const receive = (event, request, data) => {
+      if (trusted(event) && request === id) finish(data)
+    }
+    const failed = () => finish(undefined)
+    const timer = setTimeout(failed, 5000)
+    contents.once('render-process-gone', failed)
+    ipcMain.on('autopen:closeState', receive)
+    contents.send('autopen:closeState', id)
+  })
 }
 
 function selectionPath(data) {
@@ -198,20 +235,47 @@ function register() {
   handle('state', () => ({
     ...workspace.state(),
     ...controls.view(),
+    historyView: workspace.session() ? controls.session.history : null,
     version: app.getVersion(),
   }))
-  handle('pick', async () => {
+  handle('pick', async (draft) => {
     const { filePaths, canceled } = await dialog.showOpenDialog(win, {
       title: 'Open a trusted Git repository',
       properties: ['openDirectory'],
       buttonLabel: 'Open repository',
     })
-    return canceled ? null : open(filePaths[0])
+    return canceled ? null : switchRepository(filePaths[0], draft)
   })
-  handle('recent', (dir) => {
+  handle('recent', (dir, draft) => {
     if (!workspace.recent.includes(dir))
       throw new Error('Choose a repository from the folder picker.')
-    return open(dir, { recent: true })
+    return switchRepository(dir, draft, { recent: true })
+  })
+  handle('closeRepository', (draft) => switchRepository(null, draft))
+  handle('reloadProfile', () => workspace.reloadProfile())
+  handle('forgetRecent', async (dir) => {
+    if (!workspace.recent.includes(dir))
+      throw new Error('Choose a recent repository.')
+    if (
+      !(await confirm(
+        win,
+        'Remove recent repository',
+        'Remove this folder from the recent list?',
+        [
+          dir,
+          dir === workspace.repo?.dir &&
+            'The current folder will stay open. It will not reopen next time unless you choose it again.',
+          'No repository files, profiles or recovery records will be removed.',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        'Remove from list',
+      ))
+    )
+      return null
+    await workspace.forget(dir)
+    await controls.saveSession()
+    return workspace.state()
   })
   handle('clearRecent', async () => {
     if (
@@ -360,8 +424,7 @@ function register() {
       ))
     )
       return null
-    await workspace.request('branch', id, name)
-    return true
+    return workspace.createBranch(id, name)
   })
   handle('discardHistory', () =>
     confirm(
@@ -435,11 +498,11 @@ function register() {
     workspace.acknowledge(async (record, current, saved) => {
       const { response } = await dialog.showMessageBox(win, {
         type: 'warning',
-        title: 'Inspect signing outcome',
+        title: 'Inspect rewrite outcome',
         message: record.incomplete
-          ? 'The signing record is incomplete.'
+          ? 'The rewrite record is incomplete.'
           : current === record.newTip && saved === record.tip
-            ? 'Both refs match the signing plan.'
+            ? 'Both refs match the reviewed rewrite.'
             : current === record.tip && !saved
               ? 'The original tip is still in place and no matching backup was found.'
               : 'The refs differ from the expected result. Check your repository before retrying.',
@@ -509,7 +572,7 @@ function register() {
       )
     )
       throw new Error('Enter a valid recovery branch name.')
-    return workspace.request('recover', ref, tip, name)
+    return workspace.createBranch(tip, name, ref)
   })
   handle('copy', (value) => {
     if (typeof value !== 'string' || value.length > 2 * 1024 * 1024)
@@ -603,37 +666,48 @@ function createWindow() {
   }
   for (const event of ['move', 'resize', 'maximize', 'unmaximize'])
     win.on(event, rememberWindow)
-  const resizeInspector = (event, inspectorWidth) => {
+  const rememberInspector = (event, inspectorWidth, diffSplit) => {
     if (!trusted(event) || closing) return
     controls.session.layout = layout({
       ...controls.session.layout,
       inspectorWidth,
+      diffSplit,
     })
     rememberWindow()
   }
-  ipcMain.on('autopen:inspectorWidth', resizeInspector)
+  ipcMain.on('autopen:inspectorLayout', rememberInspector)
   win.on('close', async (event) => {
     event.preventDefault()
     if (busy || closing) return
     // Keep accepting autosaves while the user can still cancel the close.
     busy = true
     try {
-      const accepted = await controls.confirmClose(dirty, editingHistory)
+      // Quit from the crash dialog has no renderer to query. Keep the last
+      // autosave and finish teardown in the main process.
+      const crashed = win.webContents.isCrashed()
+      const state = crashed ? null : await stateForClose()
+      const choice = crashed
+        ? 'keep'
+        : await controls.confirmLeave(state?.draft, true)
       busy = false
-      if (!accepted || rendererLost) {
+      if (!choice || rendererLost) {
         quitting = false
         if (rendererLost) recoverWindow()
+        else win.webContents.send('autopen:closeState', null)
         return
       }
       closing = true
       clearTimeout(saveTimer)
-      await controls.prepareClose()
+      if (state) controls.session.rememberHistory(state.history)
+      await controls.prepareClose(choice)
       if (active()) win.destroy()
       if (quitting) app.quit()
     } catch {
       busy = false
       closing = false
       quitting = false
+      if (rendererLost) return recoverWindow()
+      if (active()) win.webContents.send('autopen:closeState', null)
       dialog.showErrorBox(
         'Could not close Git Autopen',
         'Save any profile edits, cancel active downloads and try closing the window again.',
@@ -641,7 +715,7 @@ function createWindow() {
     }
   })
   win.on('closed', () => {
-    ipcMain.removeListener('autopen:inspectorWidth', resizeInspector)
+    ipcMain.removeListener('autopen:inspectorLayout', rememberInspector)
     clearTimeout(saveTimer)
     win = null
     forgetWindow()

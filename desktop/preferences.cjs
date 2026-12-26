@@ -318,6 +318,12 @@ class Preferences {
     }
   }
 
+  async resetShortcuts() {
+    if (this.warning) throw new Error(this.warning)
+    const next = structuredClone(this.data)
+    next.global.shortcuts = defaults.shortcuts
+    await this.replace(next)
+  }
   async reset() {
     await this.replace(initial())
   }

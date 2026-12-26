@@ -11,6 +11,45 @@ const { Updater } = require('./updater.cjs')
 const { repo, linuxPackageType } = require('./releases.cjs')
 const { whatsNew } = require('./release-info.cjs')
 
+const checkDetails =
+  'Git Autopen can check GitHub for releases on your selected channel at launch and every six hours while open. Repository and key data stay on this device. Downloads need separate permission. You can check manually or change your choice in Settings → Updates.'
+
+async function importPermissions(win, current, requested) {
+  const choices = [
+    [
+      'autoCheck',
+      'Automatic update checks',
+      'Allow automatic update checks?',
+      checkDetails,
+      'Check automatically',
+    ],
+    [
+      'autoDownload',
+      'Automatic downloads',
+      'Allow automatic installer downloads?',
+      'When automatic checks are on, Git Autopen can download installers from GitHub in the background. They stay in Downloads until you remove them. You decide when to install. You can turn this off in Settings → Updates.',
+      'Download automatically',
+    ],
+  ]
+  const declined = []
+  for (const [key, title, message, detail, allow] of choices) {
+    if (!requested[key] || current[key]) continue
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'question',
+      title,
+      message,
+      detail,
+      buttons: ['Keep off', allow],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    requested[key] = response === 1
+    if (!requested[key]) declined.push(title.toLowerCase())
+  }
+  return declined
+}
+
 async function confirm(win, title, message, detail, action) {
   const { response } = await dialog.showMessageBox(win, {
     type: 'warning',
@@ -125,8 +164,7 @@ class Controls {
         type: 'question',
         title: 'Git Autopen updates',
         message: 'Check automatically for Git Autopen updates?',
-        detail:
-          'Git Autopen can check GitHub for releases on your selected channel at launch and every six hours while open. Repository and key data stay on this device. Downloads need separate permission. You can check manually or change your choice in Settings → Updates.',
+        detail: checkDetails,
         buttons: ['Manual checks only', 'Check automatically'],
         defaultId: 0,
         cancelId: 0,
@@ -148,9 +186,13 @@ class Controls {
         this.session.warning =
           'The last repository could not be reopened safely. Check that the folder is available and choose it again with Open repository.'
         this.session.layout.page = 'workspace'
+        this.session.history = null
         this.log.record('restore', 'failed')
       }
-    } else if (!restore) this.session.layout.page = 'workspace'
+    } else if (!restore) {
+      this.session.layout.page = 'workspace'
+      this.session.history = null
+    }
     this.updater.configure(this.preferences.data.global)
     this.watchPermissions()
     this.timer = setInterval(
@@ -192,29 +234,57 @@ class Controls {
       // Every automatic request also reloads the shared preferences.
     }
   }
-  async confirmClose(dirty, editingHistory) {
-    const downloading = this.updater.status.phase === 'downloading'
-    if (dirty || editingHistory || downloading) {
-      return confirm(
-        this.window(),
-        'Close Git Autopen',
-        'Close this workspace?',
-        [
-          dirty && 'Unsaved signing profile edits will be discarded.',
-          editingHistory && 'Unsaved history edits will be discarded.',
-          downloading &&
-            'The current download will be canceled. You can download it again in Settings.',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        'Close workspace',
-      )
+  async confirmLeave(draft, quitting = false) {
+    const downloading = quitting && this.updater.status.phase === 'downloading'
+    if (!draft && !downloading) return 'leave'
+    const { response } = await dialog.showMessageBox(this.window(), {
+      type: 'question',
+      title: quitting ? 'Close Git Autopen' : 'Close repository',
+      message: draft ? 'Keep your unfinished work?' : 'Close this workspace?',
+      detail: [
+        draft?.profile && 'Unsaved signing profile edits',
+        draft?.history && 'Unsaved history edits',
+        draft &&
+          'Keep a local draft to recover when you reopen this repository in this channel. Discard edits removes the draft. Neither choice changes Git.',
+        downloading &&
+          'The current download will be canceled. You can download it again in Settings.',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      buttons: draft
+        ? ['Cancel', 'Keep draft', 'Discard edits']
+        : ['Cancel', 'Close workspace'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    if (response === 1 && draft) {
+      try {
+        await this.drafts.save(this.workspace.projectKey(), draft)
+        return 'keep'
+      } catch (error) {
+        await dialog.showMessageBox(this.window(), {
+          type: 'error',
+          title: 'Could not keep draft',
+          message: 'Your edits are still open.',
+          detail:
+            error.message +
+            ' Check available space and try again, or export a copy from History guide.',
+          buttons: ['Return to edits'],
+          defaultId: 0,
+          cancelId: 0,
+        })
+        return null
+      }
     }
-    return true
+    return response === (draft ? 2 : 1) ? 'leave' : null
   }
-  async prepareClose() {
+  async prepareClose(choice) {
     this.updater.cancel()
-    if (!this.drafts.offer) {
+    if (choice === 'keep') {
+      // macOS can reopen a window in this process without another startup.
+      await this.drafts.open(this.drafts.key)
+    } else if (!this.drafts.offer) {
       try {
         await this.drafts.discard()
       } catch {
@@ -295,8 +365,9 @@ class Controls {
   }
   register(handle) {
     const win = this.window
-    handle('layout', async (data) => {
+    handle('layout', async (data, history) => {
       this.session.layout = layout(data)
+      this.session.rememberHistory(history)
       await this.saveSession()
       return this.session.warning
     })
@@ -373,6 +444,19 @@ class Controls {
         this.preferences.change(scope, key, value, this.workspace.projectKey()),
       ),
     )
+    handle('resetShortcuts', async () => {
+      if (
+        !(await confirm(
+          win(),
+          'Restore shortcut defaults',
+          'Restore the original keyboard shortcuts?',
+          'This replaces custom shortcuts in both channels. Other preferences and project overrides stay the same.',
+          'Restore shortcuts',
+        ))
+      )
+        return null
+      return this.edit(() => this.preferences.resetShortcuts())
+    })
     handle('reset', async () => {
       if (
         !(await confirm(
@@ -408,12 +492,18 @@ class Controls {
             (settings.autoDownload ? 'On' : 'Off') +
             '\nRestore last repository: ' +
             (settings.restore ? 'On' : 'Off') +
-            '\nThis also replaces shortcuts and appearance overrides. Signing profiles and recovery records stay intact.',
+            '\nThis also replaces shortcuts and appearance overrides. Signing profiles and recovery records stay intact. You’ll choose separately before enabling new automatic checks or downloads.',
           'Import preferences',
         ))
       )
         return null
-      return this.edit(() => this.preferences.replace(data))
+      const declined = await importPermissions(
+        win(),
+        this.preferences.data.global,
+        settings,
+      )
+      const view = await this.edit(() => this.preferences.replace(data))
+      return { ...view, declined }
     })
     handle('exportProfile', async () => {
       const { profile } = await this.workspace.inspect()

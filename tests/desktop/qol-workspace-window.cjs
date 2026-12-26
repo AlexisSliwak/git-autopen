@@ -40,6 +40,22 @@ async function exercise({
   await click('.graph-footer [data-h=edit]')
   await text('Commit message')
   await fill('#edit-message', 'Keep this private text')
+  await js(`(() => {
+    const message = document.querySelector('#edit-message')
+    message.focus()
+    message.setSelectionRange(5, 9, 'backward')
+  })()`)
+  await key('k')
+  await expect('document.activeElement.id === "jumpQuery"')
+  await fill('#jumpQuery', 'History')
+  await click('#finderClose')
+  await expect('document.activeElement.id === "edit-message"')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd, document.activeElement.selectionDirection]',
+    ),
+    ['Keep this private text', 5, 9, 'backward'],
+  )
   await click('[data-page=workspace]')
   await text('Saved locally')
   await shot('draft-overview')
@@ -151,6 +167,18 @@ async function exercise({
   )
   await fill('#guideQuery', 'recover original tip')
   await shot('guide-filter')
+  await js('document.querySelector("#guideQuery").setSelectionRange(6,6)')
+  await key('p')
+  await expect('document.activeElement.id === "jumpQuery"')
+  for (const type of ['keyDown', 'keyUp'])
+    win.webContents.sendInputEvent({ type, keyCode: 'Escape' })
+  await expect('document.activeElement.id === "guideQuery"')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]',
+    ),
+    ['recover original tip', 6, 6],
+  )
   await js('document.querySelector("#guideQuery").setSelectionRange(2,5)')
   for (const expected of [true, false]) {
     await key('b')

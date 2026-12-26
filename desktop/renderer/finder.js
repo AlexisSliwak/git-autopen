@@ -172,6 +172,30 @@ const historyFinder = (() => {
     dialog.close()
     call(item)
   }
+  // Chromium refocuses the opener with the caret at zero. Restore the
+  // range synchronously so a selected action sees the original selection.
+  function rememberSelection() {
+    const field = document.activeElement
+    if (field?.selectionStart == null) return
+    const { value, selectionStart, selectionEnd, selectionDirection } = field
+    function restore() {
+      if (dialog.open) return
+      field.removeEventListener('focus', restore)
+      dialog.removeEventListener('close', restore)
+      if (
+        document.activeElement === field &&
+        field.value === value &&
+        field.selectionStart !== null
+      )
+        field.setSelectionRange(
+          selectionStart,
+          selectionEnd,
+          selectionDirection,
+        )
+    }
+    field.addEventListener('focus', restore)
+    dialog.addEventListener('close', restore)
+  }
   function open(tab, state) {
     if (dialog.open) return
     context = state
@@ -185,6 +209,7 @@ const historyFinder = (() => {
       <div class="grow"></div><button class="icon-button" id="finderClose" title="Close" aria-label="Close">${icon('x')}</button></div>
       <div id="finderBody"></div><div class="sr-only" id="finderStatus" role="status"></div>`
     dialog.setAttribute('aria-busy', 'false')
+    rememberSelection()
     dialog.showModal()
     switchMode(tab)
   }

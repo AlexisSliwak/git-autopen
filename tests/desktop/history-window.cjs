@@ -1,6 +1,7 @@
 const { strict: assert } = require('node:assert')
 const path = require('node:path')
 const { nativeTheme } = require('electron')
+const editQoL = require('./qol-editor-window.cjs')
 
 async function checkAppearance(js, expect, shot) {
   const original = nativeTheme.themeSource
@@ -124,24 +125,47 @@ async function exercise({
   async function cancelRead(action, selector, inFinder = false) {
     const { Workspace } = require('../../desktop/workspace.cjs')
     const request = Workspace.prototype.request
-    let resume
+    let resume, entered, deadline
+    const reading = new Promise((resolve) => {
+      entered = resolve
+    })
     const gate = new Promise((resolve) => {
       resume = resolve
     })
     Workspace.prototype.request = async function (name, ...args) {
-      if (name === action) await gate
+      if (name === action) {
+        entered()
+        await gate
+      }
       return request.call(this, name, ...args)
     }
     try {
       await click(selector)
+      // The write may involve signing and a native confirmation. Start the
+      // visibility check only once main actually begins the cancelable read.
+      await Promise.race([
+        reading,
+        new Promise((_, reject) => {
+          deadline = setTimeout(
+            () => reject(new Error('Never entered the ' + action + ' read')),
+            30000,
+          )
+        }),
+      ])
       const visible = await js(`new Promise(resolve => {
         const start = performance.now()
         const check = () => {
           const el = document.querySelector('${inFinder ? '#finder ' : ''}#cancelRead')
           const r = el?.getBoundingClientRect()
           if (r?.width && !el.disabled && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el) {
-            el.click()
-            resolve(true)
+            if (${inFinder}) {
+              const event = new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true})
+              el.dispatchEvent(event)
+              resolve(event.defaultPrevented)
+            } else {
+              el.click()
+              resolve(true)
+            }
           } else if (performance.now() - start > 5000) resolve(false)
           else requestAnimationFrame(check)
         }
@@ -149,6 +173,7 @@ async function exercise({
       })`)
       assert.ok(visible, 'Cancel must be reachable while reading ' + action)
     } finally {
+      clearTimeout(deadline)
       Workspace.prototype.request = request
       resume()
     }
@@ -163,6 +188,50 @@ async function exercise({
         : 'document.querySelector("main [role=alert]").innerText',
     )
   }
+  if (process.env.AUTOPEN_TEST_HISTORY === 'relocate') {
+    await text('Open a Git repository')
+    await click('.hero [data-action=pick]')
+    await text('Saved profile')
+    await click('[data-page=profile]')
+    await text('SSH fingerprint')
+    const field = 'document.querySelector("#fingerprint").value'
+    const saved = await js(field)
+    assert.match(saved, /^SHA256:/)
+    await text('Saved source')
+    assert.ok(await js('document.querySelector("#discardProfile").hidden'))
+    assert.equal(await js('document.querySelector("#localKey").value'), '')
+    await click('[data-action=useDiscovered]')
+    await expect('!document.querySelector("#discardProfile").hidden')
+    assert.equal(await js(field), saved)
+    assert.equal(await js('document.querySelector("#localKey").value'), saved)
+    await click('[data-action=testSign]')
+    await text('Test signature verified locally')
+    await click('#profileForm [type=submit]')
+    await text('Preview history')
+    return
+  }
+  if (process.env.AUTOPEN_TEST_HISTORY === 'folders')
+    return require('./qol-workspace-window.cjs').folders({
+      win,
+      js,
+      click,
+      text,
+      fill,
+      expect,
+      shot,
+    })
+  if (process.env.AUTOPEN_TEST_HISTORY === 'workspace')
+    return require('./qol-workspace-window.cjs').exercise({
+      win,
+      js,
+      click,
+      text,
+      fill,
+      expect,
+      waitFor,
+      clipboardText,
+      shot,
+    })
   if (process.env.AUTOPEN_TEST_HISTORY === 'restore') {
     await text('Open a Git repository')
     await click('.hero [data-action=pick]')
@@ -199,6 +268,23 @@ async function exercise({
     )
     await click(button('clear'))
     await text('247 commits')
+    await require('./qol-finder-window.cjs').exerciseFinderPages({
+      js,
+      click,
+      expect,
+    })
+    await require('./qol-history-window.cjs').exercise({
+      win,
+      js,
+      text,
+      click,
+      fill,
+      changed,
+      expect,
+      button,
+      clipboardText,
+      shot,
+    })
     const key = (k) =>
       js(
         `document.querySelector('#graphViewport').dispatchEvent(new KeyboardEvent('keydown',{key:${JSON.stringify(k)},bubbles:true}))`,
@@ -245,6 +331,19 @@ async function exercise({
     await text('Undo rewrite')
     assert.equal(dialogs.at(-1).title, 'Redo history rewrite')
     assert.equal(await head(), edited)
+    await require('./qol-workspace-window.cjs').backups({
+      js,
+      text,
+      click,
+      fill,
+      expect,
+      waitFor,
+      clipboardText,
+      shot,
+      original,
+      edited,
+    })
+    assert.equal(await head(), edited)
     await click('[data-page=history]')
     await text('Reviewed archive')
     assert.equal(
@@ -283,6 +382,26 @@ async function exercise({
     true,
   )
   await fits()
+  if (process.env.AUTOPEN_TEST_HISTORY === 'write') {
+    win.setSize(1380, 880)
+    await expect('innerWidth > 1250')
+    return signAndEdit({
+      win,
+      js,
+      text,
+      click,
+      fill,
+      waitFor,
+      dialogs,
+      clipboardText,
+      shot,
+      expect,
+      changed,
+      button,
+      fits,
+      repo,
+    })
+  }
   await shot('history')
   // Move focus and select text before the full message read completes.
   await js(`(() => {
@@ -390,6 +509,16 @@ async function exercise({
   await click(button('finder'))
   await expect('document.querySelector("#finder").open')
   await shot('finder')
+  await require('./qol-finder-window.cjs').exerciseFinder({
+    win,
+    js,
+    expect,
+    click,
+    fill,
+    waitFor,
+    clipboardText,
+    shot,
+  })
   await click('[data-mode=stashes]')
   await expect(
     'document.querySelector("#finder").innerText.includes("No matching stashes")',
@@ -437,6 +566,50 @@ async function exercise({
   await text('Filtered history · code changes · Math.ceil(start / step)')
   await expect('document.querySelectorAll(".commit-row").length===1')
   await text(repo)
+  await click('.graph-footer ' + button('edit'))
+  await text('Commit message')
+  await fill('#edit-message', 'Keep this draft until navigation succeeds')
+  const { Workspace } = require('../../desktop/workspace.cjs')
+  const { dialog } = require('electron')
+  const request = Workspace.prototype.request
+  const confirm = dialog.showMessageBox
+  const draftView = () =>
+    js(`[
+    document.querySelector('#historySearchMode').value,
+    document.querySelector('#historyScope').value,
+    document.querySelector('#edit-message')?.value,
+    document.querySelector('.commit-row')?.dataset.oid
+  ]`)
+  const before = await draftView()
+  let canceled
+  try {
+    dialog.showMessageBox = async (_win, options) => {
+      assert.equal(options.title, 'Unsaved history edits')
+      return { response: options.cancelId }
+    }
+    await changed('#historySearchMode', 'loaded')
+    await expect('!document.querySelector("#historySearchMode").disabled')
+    canceled = await draftView()
+    dialog.showMessageBox = confirm
+    Workspace.prototype.request = async function (name, ...args) {
+      if (name === 'detail')
+        throw new Error('Commit detail unavailable for this read.')
+      return request.call(this, name, ...args)
+    }
+    await changed('#historyScope', 'head')
+    await text('Commit detail unavailable for this read.')
+    assert.deepEqual(await draftView(), before)
+    assert.deepEqual(canceled, before)
+    assert.equal(
+      await js('document.querySelector("#historyOrder").value'),
+      'topo',
+    )
+  } finally {
+    Workspace.prototype.request = request
+    dialog.showMessageBox = confirm
+  }
+  await click(button('discardEdit'))
+  await expect('!document.querySelector("#edit-message")')
   await changed('#historyScope', 'head')
   await text('15 commits')
 
@@ -458,6 +631,7 @@ async function exercise({
   await text('4 selected')
   await click('.graph-footer ' + button('edit'))
   await text('Edit 4 commits')
+  await editQoL.batch({ js, click, fill, changed, expect, fits })
   await changed('#edit-scope', hash)
   await text('Changing a field here creates an individual override.')
   await changed('#edit-scope', 'all')
@@ -466,6 +640,7 @@ async function exercise({
   await click('#previewEdits')
   await text('READ-ONLY PREVIEW')
   await text('batch: Snap timeline ticks')
+  await editQoL.review({ js, click, fill, changed, expect, fits })
   assert.equal(
     await js('document.querySelector(".edit-stats strong").innerText'),
     '4',
@@ -543,6 +718,15 @@ async function exercise({
   await click('.patch-files button[title="timeline.ts"]')
   await text('const first')
   await shot('diff')
+  await require('./qol-diff-window.cjs')({
+    win,
+    js,
+    click,
+    fill,
+    changed,
+    expect,
+    fits,
+  })
   await fill('#diffFind', 'no such on-screen line')
   await expect('document.querySelectorAll(".code-line.hit").length===0')
   await fill('#diffFind', 'VaLuEs')
@@ -604,6 +788,24 @@ async function exercise({
   await click(button('clear'))
   await click('.commit-row')
   await text('Refs: #148')
+}
+
+async function signAndEdit({
+  win,
+  js,
+  text,
+  click,
+  fill,
+  waitFor,
+  dialogs,
+  clipboardText,
+  shot,
+  expect,
+  changed,
+  button,
+  fits,
+  repo,
+}) {
   await click('[data-check]')
   await changed('#historyScope', 'all')
   await expect(
@@ -709,6 +911,7 @@ async function exercise({
   await text('Commit message')
   await changed('#edit-operation', 'split')
   await text('Files in first commit')
+  await editQoL.split({ js, click, fill, changed, expect, fits })
   await click('[data-path-index="0"]')
   await fill('#edit-groupMessage', 'Update the timeline')
   await click('#previewEdits')

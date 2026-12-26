@@ -171,7 +171,7 @@ pub(super) fn generate_ssh(context: &TestContext, name: &str) -> PathBuf {
     file
 }
 
-fn ssh_fields(context: &TestContext, kind: &str) -> Vec<String> {
+pub(super) fn ssh_fields(context: &TestContext, kind: &str) -> Vec<String> {
     let result = fields(engine(context, &["discover-keys", "auto", ""]));
     result[7..]
         .chunks_exact(6)

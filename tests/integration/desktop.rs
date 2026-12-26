@@ -229,6 +229,10 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
     c.git_ok(["config", "--local", "user.email", "mira@example.test"]);
     c.git_ok(["config", "--local", "user.signingkey", "~/.ssh/cadence.pub"]);
     c.git_ok(["config", "--local", "gpg.format", "ssh"]);
+    fs::create_dir_all(c.repository.join("docs/nested")).unwrap();
+    let lines = (1..=805).map(|n| format!("Line {n}\n")).collect::<String>();
+    fs::write(c.repository.join("docs/nested/lines.txt"), lines).unwrap();
+    c.git_ok(["add", "--", "docs/nested/lines.txt"]);
     let root=edits::commit_file(&c, "timeline.ts", b"export function ticks(start: number, end: number) {\n  const values = []\n  for (let n = start; n < end; n++) {\n    values.push(n)\n  }\n  return values\n}\n", "Initialize the desktop workspace");
     let tree = c.rev_parse("HEAD^{tree}");
     let build = |parents: &[&str], name: &str, day: u64, message: &str| {
@@ -287,11 +291,11 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
         c.git_ok(["update-ref", reference, oid]);
     }
     fs::write(c.repository.join("timeline.ts"), b"export function ticks(start: number, end: number, step = 1) {\n  const values = []\n  if (step <= 0) return values\n\n  const first = Math.ceil(start / step) * step\n  for (let n = first; n <= end; n += step) {\n    values.push(n)\n  }\n  return values\n}\n").unwrap();
-    fs::write(
-        c.repository.join("timeline.test.ts"),
-        b"expect(ticks(1, 8, 2)).toEqual([2, 4, 6, 8])\n",
-    )
-    .unwrap();
+    // Keep a second file large enough to exercise paged patch navigation.
+    let mut tests = String::from("expect(ticks(1, 8, 2)).toEqual([2, 4, 6, 8])\n");
+    tests.push_str(&"// Test case\n".repeat(820));
+    tests.push_str("// qol-tail-marker\n");
+    fs::write(c.repository.join("timeline.test.ts"), tests).unwrap();
     c.git_ok(["add", "."]);
     c.git(["commit","-m","Snap timeline ticks to the beat grid","-m","Keep markers aligned with the start of each bar, even when a selection begins between beats.\n\nRefs: #148"])
         .env("GIT_AUTHOR_DATE","1796304000 +0000").env("GIT_COMMITTER_DATE","1796304000 +0000")
@@ -299,7 +303,14 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
     let tip = c.rev_parse("HEAD");
     let final_tree = c.rev_parse("HEAD^{tree}");
     window(&c)
-        .env("AUTOPEN_TEST_HISTORY", "1")
+        .env("AUTOPEN_TEST_HISTORY", "browse")
+        .env("AUTOPEN_TEST_DATA", c.root.join("browse-session"))
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("browse snapshots, compare files and preview batch edits");
+    assert_eq!(c.rev_parse("HEAD"), tip);
+    assert!(c.backup_refs().is_empty());
+    window(&c)
+        .env("AUTOPEN_TEST_HISTORY", "write")
         .env("AUTOPEN_TEST_SSH_PUB", picked.with_extension("pub"))
         .env_remove("AUTOPEN_TEST_SCREENSHOT")
         .checked("run the history and SSH window workflow");
@@ -314,6 +325,58 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
         "verified"
     );
     assert_eq!(c.rev_parse("review/starting-point"), tip);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_rebinds_a_relocated_ssh_key_only_after_explicit_selection() {
+    let c = TestContext::new();
+    let original = c.commit("Saved profile", MATCHING, MATCHING);
+    let file = keys::generate_ssh(&c, "original");
+    let fingerprint = &keys::ssh_fields(&c, "ssh-file")[1];
+    fields(keys::choose(&c, "configure", fingerprint, "ssh-file"));
+    let moved = file.with_file_name("moved");
+    fs::rename(&file, &moved).unwrap();
+    fs::rename(file.with_extension("pub"), moved.with_extension("pub")).unwrap();
+    window(&c)
+        .env("AUTOPEN_TEST_HISTORY", "relocate")
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("select the rediscovered SSH key pair");
+    assert_eq!(
+        fields(keys::choose(&c, "test-sign", fingerprint, "ssh-keep")),
+        ["verified"]
+    );
+    c.assert_unpublished(&original);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_switches_between_matching_folder_names_without_reordering_recent_history() {
+    let first = TestContext::new();
+    let second = TestContext::new();
+    let original = first.commit("First workspace", MATCHING, MATCHING);
+    let other = second.commit("Second workspace", MATCHING, MATCHING);
+    window(&first)
+        .env("AUTOPEN_TEST_HISTORY", "folders")
+        .env("AUTOPEN_TEST_OTHER", &second.repository)
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("pin, filter and switch repositories with the same folder name");
+    first.assert_unpublished(&original);
+    second.assert_unpublished(&other);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_workspace_protects_drafts_and_review_state() {
+    let c = TestContext::configured("author");
+    let original = c.commit("Workspace draft source", MATCHING, MATCHING);
+    let objects = c.all_objects();
+    window(&c)
+        .env("AUTOPEN_TEST_HISTORY", "workspace")
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("navigate to guide topics and preserve draft and review state");
+    assert_eq!(c.all_objects(), objects);
+    c.assert_unpublished(&original);
 }
 
 #[cfg(feature = "desktop-smoke")]

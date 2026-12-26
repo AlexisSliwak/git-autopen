@@ -27,6 +27,22 @@ if (holdReceipt) {
     return unlink(file)
   }
 }
+if (historyTest === 'folders') {
+  const rename = fs.rename
+  let denied = false
+  fs.rename = async (from, to) => {
+    // Fail just the first pin save, even if a layout save happens first.
+    if (
+      !denied &&
+      to === path.join(testData, 'session.json') &&
+      JSON.parse(await fs.readFile(from, 'utf8')).pinnedRecent?.length
+    ) {
+      denied = true
+      throw Object.assign(new Error('Full device'), { code: 'ENOSPC' })
+    }
+    return rename(from, to)
+  }
+}
 let denyDraftSave = false
 if (stage === 'draft-kept') {
   const rename = fs.rename

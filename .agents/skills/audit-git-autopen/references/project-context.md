@@ -54,6 +54,8 @@ branch, backup and tips.
 
 Trace desktop/renderer/history.js, graph.js, commit-menu.js, finder.js, diff.js and editor.js through the sandboxed preload to desktop/main.cjs, desktop/history.cjs, desktop/workspace.cjs and src/engine.rs. Confirm only validated operations and IDs reach the bound repository. In src/git/browse.rs and src/git/navigate.rs, inspect query and snapshot binding, literal path handling, read limits and disabled external diff and text conversion tools. Exercise paged, shallow, detached, bare, orphaned, stashed and merged histories. Check tagged trees, byte-oriented names, binary files, symlinks, submodules, old reflog entries and ambiguous IDs. Render repository content as inert text. Detail reads may finish out of order. Check that menu commands distinguish single and group edits, comparison pins bind to IDs, and graph navigation rechecks snapshots before restoring selections.
 
+Exercise tests/desktop/qol-*.test.cjs and the matching window workflows. Check hidden selection counts, selection undo, stale snapshot results, both paths of renames and clipping in patch and blame views. Page and filter a large edit, override one commit and split by file. Verify that review filters never narrow the approved plan and oversized selections leave the recoverable draft intact.
+
 Trace the request and review digest through src/history/edit/request.rs and
 src/history/edit.rs. In src/git/walk.rs check the ancestry path from a single
 selection or the oldest structural member to the tip. For 2–128 selected commits
@@ -78,6 +80,8 @@ Use tests/desktop/history.test.cjs, tests/desktop/workspace.test.cjs, tests/desk
 **Authority:** README.md Configure a repository; AGENTS.md identity/native-path guarantees; src/profile.rs tests including legacy_profiles_retain_committer_matching.
 
 **Trace** the profile form through desktop/renderer/signing.js, the main-process picker, src/engine.rs and src/signing.rs Selection::save/test/public_key. Follow src/gpg.rs, src/gpg/key.rs and src/ssh.rs through Profile::ready, signing and verification. The historical driver uses src/lib.rs configure. History reloads via Git::load_profile and Profile::decode; it does not repeat setup discovery. Both setup discovery and the loaded-profile runtime boundary check Windows GnuPG path compatibility before execution: an extended drive/UNC path is normalized only when its canonical target equals the ordinary path target; unsupported device or unrepresentable verbatim paths fail closed because Git forwarding can select a different executable. Profile serialization itself remains pure and native-path preserving.
+
+Check identity counts for each match field. Change methods, move an SSH key pair and refresh discovery. A matching fingerprint at a different path requires an explicit choice. Compare the saved profile before and after cancelling.
 
 - In src/gpg/agent.rs, GnuPG makes the first signature. For a batch, check the signing subkey or primary against the keygrip and packet template before reusing the adjacent `gpg-connect-agent` helper. Unsupported setup or an inquiry can return signing to GnuPG. A signing refusal or lost active connection must fail. Check packet assembly in src/gpg/packet.rs against an independent verifier.
 - Follow SshSigningSession into src/ssh/agent.rs over a Unix socket or Windows named pipe. Check that a file key or unavailable direct connection uses `ssh-keygen -Y sign`. An agent refusal must not prompt a retry through another signer.
@@ -122,6 +126,7 @@ profiles, recent folders or pending records. Race saves from both channels and
 check recovery after a writer exits. On Windows, overlap permission reads
 with a save. A temporary reader should allow replacement after closing. A
 lasting lock must leave the previous file intact and release the writer lock.
+Check desktop/renderer/navigation.js, guide.js and backups.js against app.js. Search Actions with a custom shortcut, filter topics and compare a backup during an open review. Check the original plan and focus afterwards. Pin and remove recent folders. Verify the last-opened workspace follows actual opens, independent of pin order.
 Reopen a moved, replaced or cleared repository. Check desktop/session.cjs against disconnected displays, collapsed
 navigation, resized inspectors and diff layouts. Reopen a filtered, paged
 selection and pin with unchanged refs, then change a tag and repeat. Verify
@@ -132,6 +137,8 @@ history editor through desktop/drafts.cjs and desktop/storage.cjs. In the
 drafts-window.cjs fixture, interrupt a preview and crash the renderer. Compare
 the recovered input, saved profile and refs. Move the tip before reopening,
 try malformed exports and verify an unresolved copy survives a failed restore.
+Check that only the active worktree's unreadable regular file can be revealed.
+Restore access and recheck. Autosave stays blocked until explicit recovery or discard.
 Check recovery after a fetch moves the selection past its old page. Reword a
 restored batch override with a multiline body. Confirm profile-only recovery
 keeps the entire draft in a separate file. Close immediately after typing.
@@ -198,7 +205,7 @@ Use captured stdout/stderr, exit status, raw objects, and ref snapshots together
 
 **Anchors:** Cargo.toml (dependency-free, edition 2024, MSRV 1.85, unsafe forbidden, release settings), rust-toolchain.toml (currently 1.97.1), .github/workflows/ci.yml, .github/workflows/release.yml, tests/integration/ scenarios and tests/support/mod.rs TestContext/key/temp cleanup helpers.
 
-CI checks Rust on Windows and Ubuntu plus Ubuntu MSRV. Desktop CI packages on Windows, Linux and macOS and runs real window scenarios on Windows and Linux. Release reuses CI before packaging. Trace .github/workflows/release.yml through scripts/release.cjs and scripts/package.cjs. Check tag and lockfile agreement, scheduled deduplication, manual main-only nightlies, native engine bytes and ASAR channel metadata. Verify the seven installer links and filenames, SHA256SUMS, provenance and latest/prerelease flags against docs/releasing.md. Check that a failed installer helper makes `npm run dist` exit with an error even after builder cleanup. Check that Windows uses the native multi-size build/icon.ico without converting the PNG during packaging. Check OS signing separately. Use `npm run format:check`, `npm test`, `npm run test:ui` with a display and `npm run dist` on the platform under review. On Linux, run `bash scripts/verify-linux-installers.sh` to check runtime dependencies, conflicting RPM build ID links and the DEB and RPM update markers. Manual release dispatch publishes a real nightly and is outside audit scope.
+CI checks Rust on Windows and Ubuntu plus Ubuntu MSRV. Desktop CI packages on Windows, Linux and macOS and runs real window scenarios on Windows and Linux. Release reuses CI before packaging. Trace .github/workflows/release.yml through scripts/release.cjs and scripts/package.cjs. Check tag and lockfile agreement, scheduled deduplication, manual main-only nightlies, native engine bytes, renderer scripts and styles, and ASAR channel metadata. Verify the seven installer links and filenames, SHA256SUMS, provenance and latest/prerelease flags against docs/releasing.md. Check that a failed installer helper makes `npm run dist` exit with an error even after builder cleanup. Check that Windows uses the native multi-size build/icon.ico without converting the PNG during packaging. Check OS signing separately. Use `npm run format:check`, `npm test`, `npm run test:ui` with a display and `npm run dist` on the platform under review. On Linux, run `bash scripts/verify-linux-installers.sh` to check runtime dependencies, conflicting RPM build ID links and the DEB and RPM update markers. Manual release dispatch publishes a real nightly and is outside audit scope.
 
 Check the channel-specific Linux installation path for spaces that break the fallback sandbox. Check RPM directory ownership and build/rpm-after-remove.tpl against a same-path reinstall, downgrade to a different path and final removal. Verify launcher targets and preservation of unrelated files. Inspect build/installer.nsh against the pinned NSIS templates. Ensure setup waits for the running app, uninstallation removes the cached installer and shortcuts, and only confirmed channel records can be deleted. Include silent removal, upgrade, directory junctions and the other channel. Use disposable environments for authorized package tests.
 

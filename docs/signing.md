@@ -2,15 +2,15 @@
 
 Open a trusted repository and choose **Signing profile**. The app prepares a draft from Git’s identity, signing format and signing-key settings. It looks for a usable key, favors a matching configured key or an unambiguous email match, and leaves ambiguous choices to you. Compare the **full fingerprint** with a trusted copy before signing. A display name or SSH comment alone cannot identify a key.
 
-1. Use **Fill identity from…** to choose an exact name and email. The count reflects the loaded history. **Preview history signing** checks the complete current branch.
-2. Choose **OpenPGP** or **SSH**, then select a key. **Find local keys** refreshes the list after starting an agent, connecting a device or changing keyrings.
+1. Use **Fill identity from…** to choose an exact name and email. Search Git settings, history and available OpenPGP user IDs. Counts use the selected match rule and the loaded history. **Preview history signing** checks the complete current branch.
+2. Choose **OpenPGP** or **SSH**, then select a key. Search by fingerprint, user ID, SSH comment or source. Switching methods remembers each choice in this open draft. **Compare fingerprint** accepts spaced OpenPGP digits and checks SSH text case-sensitively. **Find local keys** refreshes the list after starting an agent, connecting a device or changing keyrings.
 3. Choose **Test signing**. This signs a fixed local test message, verifies it against the selected key and discards the proof. You can run it before entering a name or email. It creates no Git objects, refs or configuration entries.
 4. Choose **Save signing profile**. A saved profile is shared across worktrees of this repository. A new signing profile does not enable automatic signing of future commits.
 5. Select commits in [History](history.md) or run a branch-wide preview. **Verify** in Details checks a signature against your saved key. A signature badge by itself only indicates that the commit contains a signature header.
 
 If the profile changed in another worktree or channel, compare the saved identity and key with your edits. **Keep my edits** leaves the draft open for review. Select a trusted local signer again if the previous selection belonged to the old profile. **Reload profile** asks before discarding your changes and reads the current values from Git.
 
-If a save was interrupted, Git Autopen checks the repository configuration. If the app cannot confirm the result, export your draft from **History guide → Unfinished work** and review the saved profile and key before retrying.
+If a save was interrupted, Git Autopen checks the repository configuration. If the app cannot confirm the result, export your draft from **Overview → Export draft** and review the saved profile and key before retrying.
 
 ## OpenPGP
 
@@ -36,7 +36,9 @@ Use an OpenSSH client with [SSH signature support](https://man.openbsd.org/ssh-k
 - **Public key only**. If your agent holds the private key, **Choose .pub…** recognizes its public counterpart even outside `~/.ssh`. Otherwise load the matching private key into the agent with your SSH tools, then refresh. [OpenSSH’s ssh-add manual](https://man.openbsd.org/ssh-add) covers identity loading and listing. Hardware-backed keys may require a touch or PIN. Keep the app open during the prompt.
 - **Different environments**. A key, socket or executable available inside WSL may be unavailable to a Windows desktop process. Use the agent and public file accessible to the OS running Git Autopen. Verify the selected source and test it there.
 
-SSH signatures use the `git` namespace. The saved profile pins a public key and a case-sensitive SHA-256 fingerprint. Git Autopen verifies Ed25519 commit signatures in the engine unless Git has a `gpg.ssh.revocationFile` setting. With that setting, OpenSSH checks matching keys against the revocation list or KRL. A revoked key or unreadable revocation file prevents successful verification and publication of new signatures. OpenSSH also verifies other SSH key types using a temporary allowed-signers file for the selected key. **Test signing** checks that you can sign a message with the key. It does not check the repository’s revocation policy. Your Git trust files and global settings stay unchanged. If the selected public file has changed, reselect the key and verify the fingerprint. If a previously saved agent key is now available on disk or vice versa, review the new source before saving it.
+SSH signatures use the `git` namespace. The saved profile pins a public key and a case-sensitive SHA-256 fingerprint. Git Autopen verifies Ed25519 commit signatures in the engine unless Git has a `gpg.ssh.revocationFile` setting. With that setting, OpenSSH checks matching keys against the revocation list or KRL. A revoked key or unreadable revocation file prevents successful verification and publication of new signatures. OpenSSH also verifies other SSH key types using a temporary allowed-signers file for the selected key. **Test signing** checks that you can sign a message with the key. It does not check the repository’s revocation policy. Your Git trust files and global settings stay unchanged. If the selected public file has changed, reselect the key and verify the fingerprint.
+
+If you move a key pair, choose the matching key at its new location or select the new `.pub` file. Finding the same fingerprint does not change the saved path. Check the source, compare the fingerprint, test signing and save the profile again. Do the same when switching between an agent and a file.
 
 ## If discovery stalls
 

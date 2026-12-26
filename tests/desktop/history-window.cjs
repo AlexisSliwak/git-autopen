@@ -655,6 +655,16 @@ async function exercise({
     await js('document.querySelector("#fingerprint").value'),
     /^SHA256:/,
   )
+  await require('./qol-signing-window.cjs').exercise({
+    win,
+    js,
+    click,
+    fill,
+    changed,
+    expect,
+    fits,
+    shot,
+  })
   await click('[data-keytype=gpg]')
   await text('Primary key fingerprint')
   await text('missing from the key')

@@ -1307,6 +1307,7 @@ document.addEventListener('click', (event) => {
   const el = event.target.closest('button')
   if (!el || model.busy || el.getAttribute('aria-disabled') === 'true') return
   if (el.dataset.keytype) return selectKeyType(el.dataset.keytype)
+  if (el.dataset.signing) return signingControl(el)
   const { section, channel, binding } = el.dataset
   if (binding) {
     model.recording = model.recording === binding ? null : binding
@@ -1343,10 +1344,7 @@ document.addEventListener('input', (event) => {
   if (event.target.form?.id === 'profileForm' && event.target.name) {
     model.draft[event.target.name] = event.target.value
     markDraftEdited()
-    const keyInfo = content.querySelector('#keyInfo')
-    if (keyInfo) keyInfo.innerHTML = keyInformation()
-    const count = content.querySelector('#identityMatches')
-    if (count) count.innerHTML = identityMatches()
+    refreshSigningFields(event.target)
   }
 })
 document.addEventListener('change', (event) => {

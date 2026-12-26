@@ -1,0 +1,245 @@
+/* Keep identity and signer side by side through the minimum desktop size. */
+#profileForm .panel-head {
+  padding: 13px 18px;
+  min-height: 48px;
+}
+#profileForm .pad {
+  padding: 16px 18px;
+}
+#profileForm .form-grid {
+  gap: 14px;
+}
+.identity-choices,
+#profileForm .form-grid > * {
+  min-width: 0;
+}
+.identity-choices {
+  grid-column: 1 / -1;
+}
+.signing-label,
+.signing-search,
+.signing-count,
+.signing-pager,
+#signingResults [role='option'] > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.signing-label {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  min-height: 20px;
+  margin-bottom: 6px;
+}
+.signing-label label {
+  margin: 0;
+}
+.signing-label .link,
+#identityMatches .link {
+  text-align: left;
+  padding: 2px 0;
+}
+.signing-search .glyph {
+  width: 14px;
+  height: 14px;
+}
+#identityMatches {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+#identityMatches strong {
+  font-size: 13px;
+}
+#profileForm .key-bar {
+  margin-bottom: 12px;
+}
+#profileForm .key-meta {
+  margin-top: 12px;
+  gap: 13px;
+}
+#profileForm .trusted-program {
+  font-size: 12px;
+  margin-top: 5px;
+}
+#keyInfo {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}
+#keyInfo:empty {
+  display: none;
+}
+#keyInfo > * {
+  font-size: 12px;
+  margin: 0;
+  min-width: 0;
+  line-height: 1.5;
+}
+#keyInfo .key-caption {
+  color: var(--ink);
+  font-weight: 550;
+}
+#keyInfo .link {
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+#keyInfo .key-proof {
+  width: 100%;
+  padding: 8px 10px;
+}
+#profileForm .signing-actions {
+  padding: 13px 18px;
+}
+#discardProfile {
+  margin-right: auto;
+}
+@container profile (min-width: 640px) and (max-width: 735px) {
+  .profile-columns {
+    grid-template-columns: minmax(0, 38%) minmax(0, 1fr);
+  }
+  .profile-columns section + section {
+    border-top: 0;
+    border-left: 1px solid var(--edge);
+  }
+  #profileForm .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #profileForm .pad {
+    padding: 13px;
+  }
+  #profileForm .method-switch button {
+    padding-inline: 9px;
+    gap: 5px;
+  }
+  #fingerprint[readonly] {
+    font-size: 11.5px;
+    padding-inline: 8px;
+  }
+}
+
+/* The picker and comparison use the same focus and surface colors as Go to. */
+#signingDialog {
+  width: min(650px, 92vw);
+  max-height: 86vh;
+  padding: 0;
+  overflow: hidden;
+}
+#signingDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+#signingDialog .modal-head {
+  padding: 12px 18px 10px;
+  margin: 0;
+  flex: none;
+}
+#signingDialog h2 {
+  font-size: 17px;
+  letter-spacing: -0.4px;
+}
+.signing-filter {
+  padding: 0 18px 10px;
+  border-bottom: 1px solid var(--edge);
+}
+.signing-count,
+.signing-pager {
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.signing-count {
+  justify-content: space-between;
+  margin-top: 12px;
+}
+.signing-count [role='status'] {
+  font-weight: 550;
+  color: var(--ink);
+}
+#signingResults {
+  height: min(390px, 48vh);
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 7px;
+  scroll-padding: 7px;
+}
+#signingResults [role='option'] {
+  display: grid;
+  gap: 3px;
+  padding: 9px 11px;
+  line-height: 1.4;
+  font-size: 13px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+#signingResults [role='option']:hover {
+  background: var(--hover);
+}
+#signingResults [aria-selected='true'] {
+  border-color: var(--accent-line);
+  background: var(--accent-wash);
+}
+#signingResults [aria-disabled='true'] {
+  cursor: default;
+  color: var(--muted);
+}
+#signingResults strong {
+  font-weight: 580;
+  min-width: 0;
+}
+#signingResults small,
+#signingResults .signing-current {
+  font-size: 12px;
+  color: var(--muted);
+}
+#signingResults .signing-current {
+  margin-left: auto;
+  color: var(--accent);
+  font-weight: 560;
+  flex: none;
+}
+#signingResults p {
+  padding: 18px;
+  text-align: center;
+}
+.signing-pager {
+  padding: 11px 18px;
+  border-top: 1px solid var(--edge);
+  background: var(--inset);
+}
+.signing-pager kbd + kbd {
+  margin-left: 6px;
+}
+.signing-compare {
+  padding: 0 18px 17px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.signing-compare .compare-label {
+  margin: 0 0 8px;
+  color: var(--text);
+  font-weight: 550;
+}
+.signing-compare code {
+  display: block;
+  padding: 11px 12px;
+  background: var(--inset);
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  margin-bottom: 16px;
+  user-select: all;
+}
+.signing-compare p {
+  font-size: 12px;
+  margin: 9px 0 0;
+}
+#fingerprintResult:empty {
+  display: none;
+}

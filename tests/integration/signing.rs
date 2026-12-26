@@ -4,6 +4,156 @@ use std::process::Command;
 
 use crate::support::*;
 
+fn verify_batch(context: &TestContext, count: usize, git_fallback: bool) {
+    // Only the command-line signer writes this optional armor comment.
+    fs::write(
+        context.root.join("gnupg/gpg.conf"),
+        "comment cli-signature\n",
+    )
+    .unwrap();
+    for i in 0..count {
+        context.commit(&format!("batch {i}"), MATCHING, MATCHING);
+    }
+    let trace = context.root.join("batch.trace");
+    context
+        .apply()
+        .env("GIT_TRACE", &trace)
+        .checked("sign a batch");
+    let preview = context
+        .preview()
+        .env("GIT_TRACE", &trace)
+        .checked("verify batch again");
+    assert!(stdout_text(&preview).contains("No history changes are needed"));
+    let log = fs::read_to_string(trace).unwrap();
+    assert!(log.contains("cat-file"));
+    assert_eq!(log.contains("%G?"), git_fallback);
+    let ids = context.commits_oldest_first();
+    assert_eq!(ids.len(), count);
+    let mut program = OsString::from("gpg.openpgp.program=");
+    program.push(&context.gpg_program);
+    let helper = context
+        .gpg_program
+        .with_file_name(executable_name("gpg-connect-agent"));
+    let supported = Command::new(helper)
+        .env("GNUPGHOME", &context.gpg_home)
+        .arg("--dump-options")
+        .output()
+        .is_ok_and(|o| stdout_text(&o).lines().any(|s| s == "--unbuffered"));
+    for (index, id) in ids.iter().enumerate() {
+        context
+            .git(["-c", "gpg.format=openpgp", "-c"])
+            .arg(&program)
+            .args(["verify-commit", id])
+            .checked("verify batch signature");
+        context.assert_signed(id);
+        assert_eq!(
+            context.raw_commit(id).contains("Comment: cli-signature"),
+            index == 0 || !supported,
+            "commit {index}"
+        );
+    }
+}
+
+#[test]
+fn ed25519_batch_reuses_agent() {
+    verify_batch(&TestContext::configured("author"), 25, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_refusal_aborts_but_setup_failure_or_inquiry_falls_back_once() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for failure in ["refuse", "inquire", "setup", "missing"] {
+        let c = TestContext::new();
+        let gpg = c.root.join("gpg");
+        symlink(&c.gpg_program, &gpg).unwrap();
+        c.setup_command()
+            .args(["--match", "author", "--gpg-program"])
+            .arg(gpg)
+            .checked("configure isolated helper");
+        let helper = c.root.join("gpg-connect-agent");
+        let trace = c.root.join("commands");
+        if failure != "missing" {
+            fs::write(
+                &helper,
+                r#"#!/bin/sh
+while read -r command args; do
+    echo "$command" >> "$TRACE"
+    case "$MODE:$command" in
+        setup:SIGKEY) echo "ERR 1 unsupported"; exit ;;
+        refuse:PKSIGN) echo "ERR 2 Canceled"; exit ;;
+        inquire:PKSIGN) echo "INQUIRE PASSPHRASE"; exit ;;
+        *) echo OK ;;
+    esac
+done
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for i in 0..3 {
+            c.commit(&format!("commit {i}"), MATCHING, MATCHING);
+        }
+        let original = c.rev_parse("HEAD");
+        let result = c.apply().env("MODE", failure).env("TRACE", &trace).run();
+        if failure == "refuse" {
+            assert_refused(&result, "Canceled");
+            c.assert_unpublished(&original);
+        } else {
+            assert_success(&result, "fall back to GnuPG");
+            for id in c.commits_oldest_first() {
+                c.assert_signed(&id);
+            }
+        }
+        if failure != "missing" {
+            let commands = fs::read_to_string(trace).unwrap();
+            assert_eq!(commands.matches("SIGKEY").count(), 1);
+            assert_eq!(
+                commands.matches("PKSIGN").count(),
+                usize::from(failure != "setup")
+            );
+        }
+    }
+}
+
+pub(super) fn configured_with_algorithm(algorithm: &str) -> TestContext {
+    let mut c = TestContext::new();
+    let uid = "Batch Signer <batch@example.test>";
+    c.base_command(&c.gpg_program, &c.root)
+        .args([
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-gen-key",
+            uid,
+            algorithm,
+            "sign",
+            "1d",
+        ])
+        .checked("generate temporary batch key");
+    let listing = c
+        .base_command(&c.gpg_program, &c.root)
+        .args(["--batch", "--with-colons", "--list-secret-keys", uid])
+        .checked("inspect batch key");
+    c.fingerprint = stdout_text(&listing)
+        .lines()
+        .find_map(|line| line.strip_prefix("fpr:")?.split(':').nth(8))
+        .unwrap()
+        .to_owned();
+    c.setup("author");
+    c
+}
+
+#[test]
+fn rsa_and_ecdsa_batches_reuse_agent() {
+    for algorithm in ["rsa2048", "nistp256", "nistp521"] {
+        let c = configured_with_algorithm(algorithm);
+        verify_batch(&c, 5, true);
+    }
+}
+
 #[test]
 fn textmode_cannot_make_message_line_endings_interchangeable() {
     let context = TestContext::configured("author");
@@ -31,6 +181,7 @@ fn additional_gnupg_signers_fail_before_objects_are_written() {
     let options = context.root.join("gnupg").join("gpg.conf");
     fs::write(&options, format!("local-user {other}\n")).unwrap();
     context.setup("author");
+    context.commit("only one signer", MATCHING, MATCHING);
     context.commit("single signer required", MATCHING, MATCHING);
     let tip = context.rev_parse("HEAD");
     let objects = context.all_objects();
@@ -57,7 +208,7 @@ fn additional_gnupg_signers_fail_before_objects_are_written() {
 
 #[test]
 fn parallel_verification_failure_finishes_all_workers_before_returning() {
-    let context = TestContext::configured("author");
+    let context = configured_with_algorithm("rsa2048");
     for index in 0..32 {
         context.commit(&format!("matching commit {index}"), MATCHING, MATCHING);
     }
@@ -109,7 +260,7 @@ fn parallel_verification_failure_finishes_all_workers_before_returning() {
 
 #[test]
 fn later_batch_verification_failures_leave_refs_unchanged() {
-    let context = TestContext::configured("author");
+    let context = configured_with_algorithm("rsa2048");
     context.commit("root", MATCHING, MATCHING);
     let original = context.commit("child", MATCHING, MATCHING);
     let wrapper = context.compile_fixture(
@@ -482,8 +633,7 @@ fn offline_primary_signs_and_verifies_through_a_secret_subkey() {
         "primary secret must be absent in the signing keyring"
     );
     offline.setup("author");
-    offline.commit("subkey fixture", MATCHING, MATCHING);
-    offline.apply().checked("sign with offline primary");
+    verify_batch(&offline, 21, false);
     let tip = offline.rev_parse("HEAD");
     offline.assert_signed(&tip);
     offline.apply().checked("reuse subkey signature");
@@ -545,4 +695,163 @@ fn log_encoding_does_not_break_signature_verification() {
     context.assert_single_backup(&old_tip);
     context.git_ok(["config", "--unset", "i18n.logOutputEncoding"]);
     context.assert_signed(&new_tip);
+}
+
+#[test]
+fn text_and_unknown_critical_signatures_are_decided_by_gnupg() {
+    let c = TestContext::configured("author");
+    let base = c.signed_commit("ordinary binary signature", MATCHING, MATCHING);
+    let tip = c.commit("first line\nsecond line", MATCHING, MATCHING);
+    let raw = c.raw_commit(&tip);
+    let (headers, message) = raw.split_once("\n\n").unwrap();
+    for (mode, good) in [
+        ("--textmode", true),
+        ("--sig-notation=!test@example.test=yes", false),
+    ] {
+        let signature = c
+            .base_command(&c.gpg_program, &c.root)
+            .args([
+                "--batch",
+                "--armor",
+                mode,
+                "--detach-sign",
+                "--local-user",
+                &c.fingerprint,
+            ])
+            .checked_with_input(raw.as_bytes(), "create detached signature");
+        let folded = stdout_text(&signature)
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\n ");
+        let signed =
+            c.write_commit_object(format!("{headers}\ngpgsig {folded}\n\n{message}").as_bytes());
+        assert_eq!(
+            matches!(c.signature_details(&signed).0.as_str(), "G" | "U"),
+            good
+        );
+        c.git_ok(["update-ref", "refs/heads/main", &signed]);
+        let trace = c.root.join(format!("fallback-{good}.trace"));
+        let preview = c
+            .preview()
+            .env("GIT_TRACE", &trace)
+            .checked("inspect unusual signature");
+        let expected = if good { 2 } else { 1 };
+        assert!(
+            stdout_text(&preview)
+                .contains(&format!("Already signed with configured key: {expected}"))
+        );
+        assert!(fs::read_to_string(trace).unwrap().contains("%G?"));
+        assert_eq!(c.rev_parse("HEAD^"), base);
+        c.assert_unpublished(&signed);
+    }
+}
+
+#[test]
+fn revoked_or_expired_primary_no_longer_verifies_an_existing_signature() {
+    let c = TestContext::configured("author");
+    let id = c.signed_commit("valid at creation", MATCHING, MATCHING);
+    let check = |count| {
+        let result = c.preview().checked("preview signed history");
+        assert!(
+            stdout_text(&result).contains(&format!("Already signed with configured key: {count}"))
+        );
+        c.assert_unpublished(&id);
+    };
+    check(1);
+    let options = c.root.join("gnupg/gpg.conf");
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 2 * 86400;
+    fs::write(&options, format!("faked-system-time {future}\n")).unwrap();
+    check(0);
+    fs::remove_file(options).unwrap();
+    check(1);
+    let revocation = fs::read_to_string(
+        c.root
+            .join("gnupg/openpgp-revocs.d")
+            .join(format!("{}.rev", c.fingerprint)),
+    )
+    .unwrap();
+    let start = revocation
+        .find(":-----BEGIN PGP PUBLIC KEY BLOCK-----")
+        .unwrap()
+        + 1;
+    c.base_command(&c.gpg_program, &c.root)
+        .args(["--batch", "--import"])
+        .checked_with_input(
+            &revocation.as_bytes()[start..],
+            "revoke disposable certificate",
+        );
+    check(0);
+}
+
+#[cfg(unix)]
+fn count_gpg_calls(c: &TestContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = c.root.join("gpg-probe");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/gpg.log"
+case "$*" in
+    *--export*) if test -f "$HOME/fail-export"; then exit 1; fi ;;
+esac
+exec gpg "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    c.setup_command()
+        .args(["--match", "author", "--gpg-program"])
+        .arg(&wrapper)
+        .checked("install counting GnuPG wrapper");
+}
+
+#[cfg(unix)]
+#[test]
+fn rsa_verification_does_not_export_an_unusable_public_packet() {
+    let c = configured_with_algorithm("rsa2048");
+    count_gpg_calls(&c);
+    let original = c.signed_commit("rsa", MATCHING, MATCHING);
+    let log = c.root.join("gpg.log");
+    fs::write(&log, []).unwrap();
+    let result = c.preview().checked("verify RSA with Git and GnuPG");
+    assert!(stdout_text(&result).contains("Already signed with configured key: 1"));
+    let probes = fs::read_to_string(log).unwrap();
+    assert!(!probes.contains("--export"), "{probes}");
+    assert!(!probes.contains("--list-keys"), "{probes}");
+    assert!(probes.contains("--verify"), "{probes}");
+    c.assert_unpublished(&original);
+}
+
+#[cfg(unix)]
+#[test]
+fn public_key_cache_is_per_walk_and_unsupported_export_uses_git() {
+    let c = TestContext::new();
+    count_gpg_calls(&c);
+    c.signed_commit("first", MATCHING, MATCHING);
+    for i in 1..128 {
+        c.commit(&format!("unsigned {i}"), OTHER, OTHER);
+    }
+    let original = c.signed_commit("last", MATCHING, MATCHING);
+    for fallback in [false, true] {
+        if fallback {
+            fs::write(c.root.join("fail-export"), []).unwrap();
+        }
+        let log = c.root.join("gpg.log");
+        fs::write(&log, []).unwrap();
+        let trace = c.root.join(format!("verify-{fallback}.trace"));
+        let result = c
+            .preview()
+            .env("GIT_TRACE", &trace)
+            .checked("preview across walk chunks");
+        assert!(stdout_text(&result).contains("Already signed with configured key: 2"));
+        let probes = fs::read_to_string(log).unwrap();
+        assert_eq!(probes.matches("--list-keys").count(), 1);
+        assert_eq!(probes.matches("--export").count(), 1);
+        assert_eq!(fs::read_to_string(trace).unwrap().contains("%G?"), fallback);
+        c.assert_unpublished(&original);
+    }
 }

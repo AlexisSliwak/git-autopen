@@ -328,7 +328,7 @@ fn a_profile_swap_after_the_review_snapshot_cannot_choose_a_different_signer() {
 
 #[test]
 fn editing_an_unsigned_tip_leaves_signed_ancestors_out_of_verification() {
-    let c = TestContext::configured("author");
+    let c = crate::signing::configured_with_algorithm("rsa2048");
     let base = c.signed_commit("signed ancestor", MATCHING, MATCHING);
     let tip = c.commit("unsigned tip", MATCHING, MATCHING);
     let trace = c.root.join("preview.trace");
@@ -588,6 +588,91 @@ fn selected_ssh_signature_uses_same_profile_and_verification_as_bulk_signing() {
         ["verified", key]
     );
     c.assert_unsigned("HEAD");
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_verification_only_invokes_keygen_for_matching_external_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    for kind in ["ed25519", "rsa", "ecdsa"] {
+        let c = TestContext::new();
+        let dir = c.root.join(".ssh");
+        fs::create_dir(&dir).unwrap();
+        c.base_command("ssh-keygen", &c.root)
+            .args(["-q", "-t", kind, "-N", "", "-f"])
+            .arg(dir.join("key"))
+            .checked("generate disposable SSH key");
+        let discovery = fields(engine(&c, &["discover-keys", "auto", ""]));
+        let pin = &discovery[7..]
+            .chunks_exact(6)
+            .find(|row| row[0] == "ssh-file")
+            .unwrap()[1];
+        fields(keys::choose(&c, "configure", pin, "ssh-file"));
+        let pgp = c.signed_commit("different format", MATCHING, MATCHING);
+        for i in 0..4 {
+            c.commit(&format!("ssh {i}"), MATCHING, MATCHING);
+        }
+        c.apply().checked("sign SSH commits");
+        let ids = c.commits_oldest_first();
+        let raw = c.raw_commit(&ids[1]);
+        let changed = c.write_commit_object(raw.replace("ssh 0", "changed").as_bytes());
+        assert_ne!(changed, ids[1]);
+
+        let wrapper = c.root.join("ssh-keygen");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+echo "$*" >> "$HOME/keygen.log"
+if [ "$1" = "-?" ]; then sleep 0.1; fi
+exec "$REAL_KEYGEN" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(c.root.clone()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+        let trace = c.root.join("verify.trace");
+        let mut args: Vec<&str> = vec!["verify", &pgp, &changed];
+        args.extend(ids.iter().map(String::as_str));
+        args.push(&ids[0]);
+        let result = fields(
+            request(&c, &args)
+                .env("GIT_TRACE", &trace)
+                .env("REAL_KEYGEN", find_on_path("ssh-keygen".as_ref()).unwrap())
+                .env("PATH", path)
+                .run(),
+        );
+        assert_eq!(result.len(), 16);
+        for (i, row) in result.chunks_exact(2).enumerate() {
+            assert_eq!(row[0], if i < 2 { "unverified" } else { "verified" });
+            assert_eq!(&row[1], pin);
+        }
+        let log = fs::read_to_string(c.root.join("keygen.log")).unwrap_or_default();
+        assert!(!fs::read_to_string(trace).unwrap().contains("%G?"));
+        assert!(!log.contains("find-principals"));
+        if kind == "ed25519" {
+            assert!(log.is_empty(), "{log}");
+        } else {
+            assert_eq!(log.lines().filter(|line| *line == "-?").count(), 1, "{log}");
+            let calls: Vec<_> = log
+                .lines()
+                .filter(|line| line.starts_with("-Y verify "))
+                .collect();
+            assert_eq!(calls.len(), 6, "{log}");
+            let allowed = calls[0].split(" -I ").next().unwrap();
+            assert!(calls.iter().all(
+                |line| line.starts_with(allowed) && line.contains(" -I git-autopen -n git -s ")
+            ));
+        }
+        c.git(["config", "gpg.ssh.revocationFile"])
+            .arg(dir.join("key.pub"))
+            .checked("revoke the selected key");
+        let revoked = fields(engine(&c, &["verify", &ids[0], &ids[1]]));
+        assert_eq!((&*revoked[0], &*revoked[2]), ("unverified", "unverified"));
+    }
 }
 
 #[test]

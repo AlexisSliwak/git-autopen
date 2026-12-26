@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use crate::git::Git;
 use crate::process::check_status;
+mod agent;
 mod key;
+mod packet;
+pub(crate) use agent::SigningSession;
 use key::validate_listing;
 
 pub fn discover(git: &Git, explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -89,6 +92,69 @@ pub fn validate_secret_signing_key(program: &Path, fingerprint: &str) -> Result<
         format_args!("GnuPG could not inspect secret key {fingerprint}"),
     )?;
     validate_listing(&output.stdout, fingerprint)
+}
+
+#[derive(Default)]
+pub(crate) struct VerificationKeys(std::sync::OnceLock<Option<Vec<key::PublicKey>>>);
+
+impl VerificationKeys {
+    // The keyring is authoritative for validity and subkey binding. Exported
+    // packet bytes alone must never authorize a signer.
+    fn load(program: &Path, primary: &str) -> Option<Vec<key::PublicKey>> {
+        let listing = background_command(program)
+            .args([
+                "--batch",
+                "--no-tty",
+                "--with-colons",
+                "--with-fingerprint",
+                "--with-subkey-fingerprint",
+                "--list-keys",
+                "--",
+                primary,
+            ])
+            .output()
+            .ok()?;
+        if !listing.status.success() {
+            return None;
+        }
+        let mut keys = key::public_keys(&listing.stdout, primary)?;
+        if !keys.iter().any(|key| key.valid && key.signing) {
+            return None;
+        }
+        let export = background_command(program)
+            .args(["--batch", "--no-tty", "--export", "--", primary])
+            .output()
+            .ok()?;
+        if !export.status.success() {
+            return None;
+        }
+        packet::attach_public_keys(&mut keys, &export.stdout)?;
+        Some(keys)
+    }
+
+    pub fn verify(
+        &self,
+        program: &Path,
+        primary: &str,
+        armor: &[u8],
+        payload: &[u8],
+    ) -> Option<bool> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        // Parse first. RSA, ECDSA and unfamiliar packets use Git directly.
+        packet::verify(
+            || {
+                self.0
+                    .get_or_init(|| Self::load(program, primary))
+                    .as_deref()
+            },
+            armor,
+            payload,
+            now,
+        )
+    }
 }
 
 pub fn sign_payload(program: &Path, fingerprint: &str, payload: &[u8]) -> Result<Vec<u8>, String> {

@@ -277,6 +277,16 @@ impl Git {
         Ok((branch, head))
     }
 
+    pub fn reader<'a>(
+        &self,
+        slot: &'a mut Option<BatchCatFile>,
+    ) -> Result<&'a mut BatchCatFile, String> {
+        match slot {
+            Some(reader) => Ok(reader),
+            None => Ok(slot.insert(self.cat_file_batch()?)),
+        }
+    }
+
     pub fn cat_file_batch(&self) -> Result<BatchCatFile, String> {
         BatchCatFile::start(self)
     }
@@ -458,11 +468,11 @@ fn path_from_output(mut output: Vec<u8>) -> Result<PathBuf, String> {
 fn parse_null_config_value(mut output: Vec<u8>, key: &str) -> Result<OsString, String> {
     if output.pop() != Some(0) || output.contains(&0) {
         return Err(format!(
-            "global Git configuration {key} returned malformed null-delimited output"
+            "Git configuration {key} returned malformed null-delimited output"
         ));
     }
     os_string_from_bytes(output)
-        .map_err(|_| format!("global Git configuration {key} is not valid on this platform"))
+        .map_err(|_| format!("Git configuration {key} is not valid on this platform"))
 }
 
 fn parse_signature_verification(output: &[u8]) -> Result<Option<&[u8]>, String> {

@@ -162,6 +162,15 @@ sha2_compression!(
     [2, 13, 22],
     [6, 11, 25]
 );
+sha2_compression!(
+    compress512,
+    u64,
+    K512,
+    [1, 8, 7],
+    [19, 61, 6],
+    [28, 34, 39],
+    [14, 18, 41]
+);
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -185,6 +194,108 @@ hasher!(
     u64,
     32,
     compress256
+);
+const K512: [u64; 80] = [
+    0x428a2f98d728ae22,
+    0x7137449123ef65cd,
+    0xb5c0fbcfec4d3b2f,
+    0xe9b5dba58189dbbc,
+    0x3956c25bf348b538,
+    0x59f111f1b605d019,
+    0x923f82a4af194f9b,
+    0xab1c5ed5da6d8118,
+    0xd807aa98a3030242,
+    0x12835b0145706fbe,
+    0x243185be4ee4b28c,
+    0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f,
+    0x80deb1fe3b1696b1,
+    0x9bdc06a725c71235,
+    0xc19bf174cf692694,
+    0xe49b69c19ef14ad2,
+    0xefbe4786384f25e3,
+    0x0fc19dc68b8cd5b5,
+    0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275,
+    0x4a7484aa6ea6e483,
+    0x5cb0a9dcbd41fbd4,
+    0x76f988da831153b5,
+    0x983e5152ee66dfab,
+    0xa831c66d2db43210,
+    0xb00327c898fb213f,
+    0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2,
+    0xd5a79147930aa725,
+    0x06ca6351e003826f,
+    0x142929670a0e6e70,
+    0x27b70a8546d22ffc,
+    0x2e1b21385c26c926,
+    0x4d2c6dfc5ac42aed,
+    0x53380d139d95b3df,
+    0x650a73548baf63de,
+    0x766a0abb3c77b2a8,
+    0x81c2c92e47edaee6,
+    0x92722c851482353b,
+    0xa2bfe8a14cf10364,
+    0xa81a664bbc423001,
+    0xc24b8b70d0f89791,
+    0xc76c51a30654be30,
+    0xd192e819d6ef5218,
+    0xd69906245565a910,
+    0xf40e35855771202a,
+    0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8,
+    0x1e376c085141ab53,
+    0x2748774cdf8eeb99,
+    0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63,
+    0x4ed8aa4ae3418acb,
+    0x5b9cca4f7763e373,
+    0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc,
+    0x78a5636f43172f60,
+    0x84c87814a1f0ab72,
+    0x8cc702081a6439ec,
+    0x90befffa23631e28,
+    0xa4506cebde82bde9,
+    0xbef9a3f7b2c67915,
+    0xc67178f2e372532b,
+    0xca273eceea26619c,
+    0xd186b8c721c0c207,
+    0xeada7dd6cde0eb1e,
+    0xf57d4f7fee6ed178,
+    0x06f067aa72176fba,
+    0x0a637dc5a2c898a6,
+    0x113f9804bef90dae,
+    0x1b710b35131c471b,
+    0x28db77f523047d84,
+    0x32caab7b40c72493,
+    0x3c9ebe0a15c9bebc,
+    0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6,
+    0x597f299cfc657e2a,
+    0x5fcb6fab3ad6faec,
+    0x6c44198c4a475817,
+];
+hasher!(
+    Sha512,
+    sha512,
+    u64,
+    [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179
+    ],
+    8,
+    128,
+    u128,
+    64,
+    compress512
 );
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -213,6 +324,70 @@ pub(crate) fn git_object_id(kind: &[u8], content: &[u8], sha256: bool) -> String
         }
         hex(&h.finalize())
     }
+}
+
+pub(crate) fn base64_encode(bytes: &[u8], pad: bool) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut data = [0; 4];
+        data[1..=chunk.len()].copy_from_slice(chunk);
+        let n = u32::from_be_bytes(data);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> shift) & 63) as usize] as char);
+            } else if pad {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let data = input.trim_end_matches('=');
+    let padding = input.len() - data.len();
+    if data.len() % 4 == 1 || padding > 2 || (padding != 0 && input.len() % 4 != 0) {
+        return Err("Invalid base64 padding.".into());
+    }
+    let mut out = Vec::with_capacity(data.len() / 4 * 3 + 2);
+    let mut bits = 0;
+    let mut buffer = 0u16;
+    for byte in data.bytes() {
+        let n = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("Invalid base64 character.".into()),
+        };
+        buffer = (buffer << 6) | u16::from(n);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    if buffer != 0 {
+        return Err("Nonzero base64 padding bits.".into());
+    }
+    Ok(out)
+}
+
+pub(crate) fn crc24(bytes: &[u8]) -> u32 {
+    let mut crc = 0xb704ce;
+    for &byte in bytes {
+        crc ^= u32::from(byte) << 16;
+        for _ in 0..8 {
+            crc <<= 1;
+            if crc & 0x1000000 != 0 {
+                crc ^= 0x1864cfb;
+            }
+        }
+    }
+    crc
 }
 
 pub(crate) fn adler32(bytes: &[u8]) -> u32 {
@@ -250,6 +425,12 @@ pub(crate) fn zlib_stored<E>(
     emit(&adler32(bytes).to_be_bytes())
 }
 
+// Verification is independent of the external signers and Git's policy checks.
+mod ed25519;
+pub(crate) fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    ed25519::verify(public_key, message, signature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,15 +438,16 @@ mod tests {
     #[test]
     fn fips_180_4_vectors_and_incremental_padding() {
         let million = vec![b'a'; 1_000_000];
-        for (input,h1,h256) in [
-(b"".as_slice(), "da39a3ee5e6b4b0d3255bfef95601890afd80709", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-(b"abc".as_slice(), "a9993e364706816aba3e25717850c26c9cd0d89d", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
-(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_slice(), "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
-(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu".as_slice(), "a49b2446a02c645bf419f995b67091253a04a259", "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"),
-(&million, "34aa973cd4c4daa4f61eeb2bdbad27316534016f", "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"),
+        for (input,h1,h256,h512) in [
+(b"".as_slice(), "da39a3ee5e6b4b0d3255bfef95601890afd80709", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"),
+(b"abc".as_slice(), "a9993e364706816aba3e25717850c26c9cd0d89d", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_slice(), "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445"),
+(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu".as_slice(), "a49b2446a02c645bf419f995b67091253a04a259", "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1", "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"),
+(&million, "34aa973cd4c4daa4f61eeb2bdbad27316534016f", "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"),
         ] {
             assert_eq!(hex(&sha1(input)),h1);
             assert_eq!(hex(&sha256(input)),h256);
+            assert_eq!(hex(&sha512(input)),h512);
         }
         for length in [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 257] {
             let input = &million[..length];
@@ -281,6 +463,7 @@ mod tests {
                 }
                 split_hash!(Sha1, sha1);
                 split_hash!(Sha256, sha256);
+                split_hash!(Sha512, sha512);
             }
         }
     }
@@ -302,7 +485,37 @@ mod tests {
     }
 
     #[test]
-    fn zlib_stored_boundaries() {
+    fn rfc4648_vectors_and_malformed_encodings() {
+        for (n, encoded) in [
+            "", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input = &b"foobar"[..n];
+            for pad in [true, false] {
+                let text = if pad {
+                    *encoded
+                } else {
+                    encoded.trim_end_matches('=')
+                };
+                assert_eq!(base64_encode(input, pad), text);
+                assert_eq!(base64_decode(text).unwrap(), input);
+            }
+        }
+        assert_eq!(base64_decode("+///").unwrap(), [251, 255, 255]);
+        for bad in [
+            "=", "a", "A===", "aa=", "a===", "Zg===", "AA=A", "AA==AA==", "AB", "AA_", "AB==",
+            "AAB=", "a b\n", "é",
+        ] {
+            assert!(base64_decode(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn openpgp_crc_and_zlib_stored_boundaries() {
+        assert_eq!(crc24(b""), 0xb704ce);
+        assert_eq!(crc24(b"123456789"), 0x21cf02);
         assert_eq!(adler32(b"Wikipedia"), 0x11e60398);
         for size in [0, 1, 5552, 65534, 65535, 65536, 131070, 131071] {
             let input = vec![255; size];
@@ -337,5 +550,100 @@ mod tests {
         });
         assert_eq!(result, Err("closed"));
         assert_eq!(emitted, 3);
+    }
+
+    #[test]
+    fn rfc8032_section_7_1_and_mutations() {
+        let decode = |s| crate::profile::decode_hex(s, "test vector").unwrap();
+        for (key, msg, sig) in [
+            (
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "",
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+                5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ),
+            (
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                "72",
+                "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+                085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            ),
+            (
+                "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+                "af82",
+                "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac\
+                18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            ),
+            (
+                "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e",
+                "08b8b2b733424243760fe426a4b54908632110a66c2f6591eabd3345e3e4eb98\
+                fa6e264bf09efe12ee50f8f54e9f77b1e355f6c50544e23fb1433ddf73be84d8\
+                79de7c0046dc4996d9e773f4bc9efe5738829adb26c81b37c93a1b270b20329d\
+                658675fc6ea534e0810a4432826bf58c941efb65d57a338bbd2e26640f89ffbc\
+                1a858efcb8550ee3a5e1998bd177e93a7363c344fe6b199ee5d02e82d522c4fe\
+                ba15452f80288a821a579116ec6dad2b3b310da903401aa62100ab5d1a36553e\
+                06203b33890cc9b832f79ef80560ccb9a39ce767967ed628c6ad573cb116dbef\
+                efd75499da96bd68a8a97b928a8bbc103b6621fcde2beca1231d206be6cd9ec7\
+                aff6f6c94fcd7204ed3455c68c83f4a41da4af2b74ef5c53f1d8ac70bdcb7ed1\
+                85ce81bd84359d44254d95629e9855a94a7c1958d1f8ada5d0532ed8a5aa3fb2\
+                d17ba70eb6248e594e1a2297acbbb39d502f1a8c6eb6f1ce22b3de1a1f40cc24\
+                554119a831a9aad6079cad88425de6bde1a9187ebb6092cf67bf2b13fd65f270\
+                88d78b7e883c8759d2c4f5c65adb7553878ad575f9fad878e80a0c9ba63bcbcc\
+                2732e69485bbc9c90bfbd62481d9089beccf80cfe2df16a2cf65bd92dd597b07\
+                07e0917af48bbb75fed413d238f5555a7a569d80c3414a8d0859dc65a46128ba\
+                b27af87a71314f318c782b23ebfe808b82b0ce26401d2e22f04d83d1255dc51a\
+                ddd3b75a2b1ae0784504df543af8969be3ea7082ff7fc9888c144da2af58429e\
+                c96031dbcad3dad9af0dcbaaaf268cb8fcffead94f3c7ca495e056a9b47acdb7\
+                51fb73e666c6c655ade8297297d07ad1ba5e43f1bca32301651339e22904cc8c\
+                42f58c30c04aafdb038dda0847dd988dcda6f3bfd15c4b4c4525004aa06eeff8\
+                ca61783aacec57fb3d1f92b0fe2fd1a85f6724517b65e614ad6808d6f6ee34df\
+                f7310fdc82aebfd904b01e1dc54b2927094b2db68d6f903b68401adebf5a7e08\
+                d78ff4ef5d63653a65040cf9bfd4aca7984a74d37145986780fc0b16ac451649\
+                de6188a7dbdf191f64b5fc5e2ab47b57f7f7276cd419c17a3ca8e1b939ae49e4\
+                88acba6b965610b5480109c8b17b80e1b7b750dfc7598d5d5011fd2dcc5600a3\
+                2ef5b52a1ecc820e308aa342721aac0943bf6686b64b2579376504ccc493d97e\
+                6aed3fb0f9cd71a43dd497f01f17c0e2cb3797aa2a2f256656168e6c496afc5f\
+                b93246f6b1116398a346f1a641f3b041e989f7914f90cc2c7fff357876e506b5\
+                0d334ba77c225bc307ba537152f3f1610e4eafe595f6d9d90d11faa933a15ef1\
+                369546868a7f3a45a96768d40fd9d03412c091c6315cf4fde7cb68606937380d\
+                b2eaaa707b4c4185c32eddcdd306705e4dc1ffc872eeee475a64dfac86aba41c\
+                0618983f8741c5ef68d3a101e8a3b8cac60c905c15fc910840b94c00a0b9d0",
+                "0aab4c900501b3e24d7cdf4663326a3a87df5e4843b2cbdb67cbf6e460fec350\
+                aa5371b1508f9f4528ecea23c436d94b5e8fcd4f681e30a6ac00a9704a188a03",
+            ),
+            (
+                "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+                2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+                "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b589\
+                09351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704",
+            ),
+        ] {
+            let mut key: [u8; 32] = decode(key).try_into().unwrap();
+            let mut msg = decode(msg);
+            let mut sig: [u8; 64] = decode(sig).try_into().unwrap();
+            assert!(ed25519_verify(&key, &msg, &sig), "length {}", msg.len());
+            key[0] ^= 1;
+            assert!(!ed25519_verify(&key, &msg, &sig));
+            key[0] ^= 1;
+            msg.push(0);
+            assert!(!ed25519_verify(&key, &msg, &sig));
+            msg.pop();
+            for index in [0, 31, 32, 63] {
+                sig[index] ^= 1;
+                assert!(!ed25519_verify(&key, &msg, &sig));
+                sig[index] ^= 1;
+            }
+            let order = decode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+            let mut carry = 0u16;
+            for (byte, l) in sig[32..].iter_mut().zip(&order) {
+                let value = u16::from(*byte) + u16::from(*l) + carry;
+                *byte = value as u8;
+                carry = value >> 8;
+            }
+            assert!(!ed25519_verify(&key, &msg, &sig));
+            sig[32..].copy_from_slice(&order);
+            assert!(!ed25519_verify(&key, &msg, &sig));
+        }
     }
 }

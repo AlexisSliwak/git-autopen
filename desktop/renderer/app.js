@@ -620,7 +620,7 @@ function guideView() {
     ) +
     block(
       'Edit messages, people and dates',
-      'Choose Edit commit or Edit selection. Add a trailer, reword a message, replace text or change names, emails and timestamps. Use an explicit UTC offset for a new date. In a batch, changing a field for one commit under Apply to creates an individual override. Review changes checks the entire current branch without writing Git objects or refs. Inspect the proposed values under Affected commits. Branch impact shows the reviewed tip, additional descendants, new commit count and signature actions. Back to edit returns to your draft.',
+      'Choose Edit commit or Edit selection. Add a trailer, reword a message, replace text or change names, emails and timestamps. Use an explicit UTC offset for a new date. In a batch, changing a field for one commit under Apply to creates an individual override. Review changes checks your selection and affected descendants on the current branch without writing Git objects or refs. Inspect the proposed values under Affected commits. Branch impact shows the reviewed tip, additional descendants, new commit count and signature actions. Back to edit returns to your draft.',
     ) +
     block(
       'Reorganize a series',
@@ -636,7 +636,7 @@ function guideView() {
     ) +
     block(
       'Verify and register a public key',
-      'An icon means a signature is present. Verify checks it against the saved key. Copy public key copies the public block or SSH line to register with your Git host. GitHub requires SSH signing registration even for an authentication key. For GPG, check the committer email against the key and your verified GitHub addresses. Local verification does not guarantee a host badge.',
+      'An icon means a signature is present. Verify checks it against the saved key. For SSH commits it also honors the Git revocation file, even if Test signing succeeds. Copy public key copies the public block or SSH line to register with your Git host. GitHub requires SSH signing registration even for an authentication key. For GPG, check the committer email against the key and your verified GitHub addresses. Local verification does not guarantee a host badge.',
     ) +
     block(
       'Move a signing profile',
@@ -648,7 +648,7 @@ function guideView() {
     ) +
     block(
       'Apply the reviewed plan',
-      'Editing a commit changes its ID and affected descendant IDs. Coordinate before rewriting a shared branch. Keep the app open and check for a signing prompt. Git Autopen uses the reviewed signing profile and verifies new signatures. If the saved profile changes, review a fresh preview. The backup and branch update happen in one transaction. Pushing is a separate action.',
+      'Editing a commit changes its ID and affected descendant IDs. Coordinate before rewriting a shared branch. Keep the app open and check for a signing prompt. Git Autopen uses the reviewed signing profile and verifies new signatures. It stops if a rewrite would accidentally collapse distinct commits across a merge. If the saved profile changes, review a fresh preview. The backup and branch update happen in one transaction. Pushing is a separate action.',
     ) +
     block(
       'When a preview is blocked',

@@ -161,7 +161,7 @@ fn run(output: &mut impl Write) -> Result<(), String> {
                 .iter()
                 .map(|id| text(id))
                 .collect::<Result<Vec<_>, _>>()?;
-            let results = git.signatures_match_profile(&ids, &profile)?;
+            let results = git.signatures_match_profile(&ids, &profile, &mut None)?;
             results
                 .into_iter()
                 .flat_map(|valid| {

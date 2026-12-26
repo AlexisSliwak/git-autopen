@@ -129,6 +129,7 @@ struct RewritePlan {
     summary: HistoryResult,
     entries: Vec<PlanEntry>,
     parent_indices: Vec<ParentIndex>,
+    check_collapse: bool,
 }
 
 pub fn run(git: &Git, profile: &Profile, apply: bool) -> Result<HistoryResult, String> {
@@ -162,6 +163,8 @@ pub fn run_checked(
     }
 
     let signature_header = signature_header_for_oid(&plan.summary.original_tip)?;
+    let mut verifier = git.signature_verifier(profile);
+    let mut signer = profile.signing_session(plan.summary.commits_to_sign)?;
     let mut rewritten_oids: Vec<String> = Vec::with_capacity(plan.entries.len());
     let mut batch = git.cat_file_batch()?;
     let mut writer = git.commit_writer(plan.summary.original_tip.len(), plan.entries.len())?;
@@ -176,7 +179,7 @@ pub fn run_checked(
             let unsigned = rewrite_commit(raw, new_parents)
                 .map_err(|error| format!("could not rewrite commit {}: {error}", entry.oid))?;
             let rewritten = if entry.identity_matches {
-                let signature = profile
+                let signature = signer
                     .sign(&unsigned)
                     .map_err(|error| format!("could not sign commit {}: {error}", entry.oid))?;
                 embed_signature(unsigned, &signature, signature_header).map_err(|error| {
@@ -191,27 +194,17 @@ pub fn run_checked(
             let new_oid = writer.write_commit(&rewritten).map_err(|error| {
                 format!("could not store rewritten commit {}: {error}", entry.oid)
             })?;
+            if entry.identity_matches {
+                verifier.check_new(&new_oid, &rewritten)?;
+            }
             rewritten_oids.push(new_oid);
         }
     }
+    drop(signer);
     drop(batch);
     let _pack = writer.finish()?;
-    let signed: Vec<_> = plan
-        .entries
-        .iter()
-        .zip(&rewritten_oids)
-        .filter(|(entry, _)| entry.identity_matches)
-        .map(|(_, oid)| oid.as_str())
-        .collect();
-    verify_signed(git, &signed, profile)?;
+    verifier.verify_signed()?;
 
-    recheck_tip(git, &plan.summary.branch, &plan.summary.original_tip)?;
-    if reviewed.is_some() {
-        let current_profile = git.load_profile()?.ready()?;
-        if &current_profile != profile {
-            return Err("The signing profile changed during signing. Preview again.".to_owned());
-        }
-    }
     let new_tip = plan
         .entries
         .last()
@@ -221,6 +214,18 @@ pub fn run_checked(
     if new_tip == plan.summary.original_tip {
         return Err("rewrite unexpectedly produced the original branch tip".to_owned());
     }
+    // Signing can reproduce a commit already present on a different merge
+    // path. A linear history needs no second walk.
+    if plan.check_collapse && git.reachable_count(&new_tip)? != plan.summary.reachable_commits {
+        return Err("Signing would collapse distinct commits. No refs were changed.".into());
+    }
+    recheck_tip(git, &plan.summary.branch, &plan.summary.original_tip)?;
+    if reviewed.is_some() {
+        let current_profile = git.load_profile()?.ready()?;
+        if &current_profile != profile {
+            return Err("The signing profile changed during signing. Preview again.".to_owned());
+        }
+    }
     let backup = git.update_branch_with_backup(
         &plan.summary.branch,
         &plan.summary.original_tip,
@@ -229,18 +234,6 @@ pub fn run_checked(
     )?;
     plan.summary.publication = Some(Publication { new_tip, backup });
     Ok(plan.summary)
-}
-
-fn verify_signed(git: &Git, signed: &[&str], profile: &Profile) -> Result<(), String> {
-    let verified = git.signatures_match_profile(signed, profile)?;
-    for (oid, matches) in signed.iter().zip(verified) {
-        if !matches {
-            return Err(format!(
-                "rewritten commit {oid} did not verify with the configured fingerprint"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Reverse a confirmed publication from this desktop session. The original
@@ -316,9 +309,11 @@ fn build_plan(
     apply: bool,
 ) -> Result<RewritePlan, String> {
     let mut batch = git.cat_file_batch()?;
+    let verifier = git.signature_verifier(profile);
     let mut positions = HashMap::new();
     let mut entries = Vec::new();
     let mut parent_indices = Vec::new();
+    let mut check_collapse = false;
     let mut summary = HistoryResult {
         branch,
         original_tip,
@@ -350,7 +345,7 @@ fn build_plan(
             .filter(|(_, metadata)| metadata.identity_matches && metadata.has_signature)
             .map(|(oid, _)| oid.as_str())
             .collect();
-        let verified = git.signatures_match_profile(&signed, profile)?;
+        let verified = verifier.verify_oids(&signed, &mut batch)?;
         let mut verified = verified.into_iter();
         for (oid, metadata) in inspected {
             let identity_matches = metadata.identity_matches;
@@ -413,6 +408,7 @@ fn build_plan(
             };
             let oid = oid.into_boxed_str();
             if apply && will_change {
+                check_collapse |= parent_changed && parents.len() > 1;
                 entries.push(PlanEntry {
                     oid: oid.clone(),
                     parents,
@@ -430,6 +426,7 @@ fn build_plan(
     Ok(RewritePlan {
         entries,
         parent_indices,
+        check_collapse,
         summary,
     })
 }

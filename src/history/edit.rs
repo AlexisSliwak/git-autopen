@@ -377,6 +377,7 @@ fn build(git: &Git, request: &Request, profile: Option<&Profile>) -> Result<Plan
         }
     }
     let mut batch = git.cat_file_batch()?;
+    let verifier = profile.map(|p| git.signature_verifier(p));
     let mut plan = Plan::default();
     git.walk_revision_chunks(&request.tip, |ids| {
         batch.queue_commits(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
@@ -390,9 +391,9 @@ fn build(git: &Git, request: &Request, profile: Option<&Profile>) -> Result<Plan
             items.push(item);
         }
         let mut verified = HashSet::new();
-        if let Some(profile) = profile {
+        if let Some(verifier) = &verifier {
             let signed = plan.verification_candidates(&items, request);
-            let matches = git.signatures_match_profile(&signed, profile)?;
+            let matches = verifier.verify_oids(&signed, &mut batch)?;
             for (id, valid) in signed.into_iter().zip(matches) {
                 if valid { verified.insert(id.to_owned()); }
             }
@@ -445,6 +446,13 @@ fn write_steps(
     tip: &str,
 ) -> Result<(Vec<String>, PackKeep), String> {
     let header = commit::signature_header_for_oid(tip)?;
+    let count = plan.steps.iter().filter(|step| step.sign).count();
+    let mut verifier = profile.map(|p| git.signature_verifier(p));
+    let mut signer = if count == 0 {
+        None
+    } else {
+        Some(profile.ok_or(NO_PROFILE)?.signing_session(count)?)
+    };
     let mut batch = git.cat_file_batch()?;
     let mut written = Vec::with_capacity(plan.steps.len());
     let mut unique = HashSet::with_capacity(plan.steps.len());
@@ -475,7 +483,7 @@ fn write_steps(
                 commit::rewrite_commit(raw, parents.into_iter().map(Some))?
             };
             let edited = if step.sign {
-                let signature = profile.ok_or(NO_PROFILE)?.sign(&unsigned)?;
+                let signature = signer.as_mut().ok_or(NO_PROFILE)?.sign(&unsigned)?;
                 commit::embed_signature(unsigned, &signature, header)?
             } else {
                 unsigned
@@ -493,20 +501,20 @@ fn write_steps(
                     super::abbreviate(&id)
                 ));
             }
+            if step.sign {
+                verifier
+                    .as_mut()
+                    .ok_or(NO_PROFILE)?
+                    .check_new(&id, &edited)?;
+            }
             written.push(id);
         }
     }
+    drop(signer);
     drop(batch);
     let pack = writer.finish()?;
-    let signed = plan
-        .steps
-        .iter()
-        .zip(&written)
-        .filter(|(step, _)| step.sign)
-        .map(|(_, id)| id.as_str())
-        .collect::<Vec<_>>();
-    if !signed.is_empty() {
-        super::verify_signed(git, &signed, profile.ok_or(NO_PROFILE)?)?;
+    if let Some(verifier) = verifier {
+        verifier.verify_signed()?;
     }
     Ok((written, pack))
 }

@@ -28,9 +28,9 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   inside a loop over history. Keep raw commit operations in `src/history/commit.rs`
   and orchestration in `src/history.rs` and `src/history/edit.rs`.
 - Keep pure byte operations in `src/crypto.rs` separate from process and agent I/O.
-  Finish and validate the tree and commit pack in `src/git/write.rs` before
-  publishing. Hold its `.keep` file through the ref transaction and remove only
-  our own marker.
+  Use `src/crypto/ed25519.rs` only for public verification. Finish and validate
+  the tree and commit pack in `src/git/write.rs` before publishing. Hold its
+  `.keep` file through the ref transaction and remove only our own marker.
 - Keep graph and snapshot queries bounded in `src/git/browse.rs` and
   `src/git/navigate.rs`. Treat history text as untrusted display data. Accept
   only validated IDs and literal paths. Never run a repository helper to render a diff.
@@ -73,7 +73,8 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
 - Identity means the exact configured name and email, matched against the selected
   author/committer field. Verify OpenPGP signatures against the configured
   primary fingerprint, including valid signing subkeys. Verify SSH signatures
-  against the pinned public key and case-sensitive fingerprint. Keep private
+  against the pinned public key and case-sensitive fingerprint. Honor Git’s
+  `gpg.ssh.revocationFile` for all SSH commit verification. Keep private
   key access in GnuPG or OpenSSH. See [signing](docs/signing.md).
 - Preview writes no objects or refs. Bind each desktop operation to the chosen
   worktree and Git directories. Apply must match the reviewed branch, tip, profile

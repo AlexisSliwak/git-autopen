@@ -111,6 +111,7 @@ The following conditions stop a rewrite.
 - A commit has an unsupported header beginning with `gpgsig`.
 - An affected nonmatching descendant already has a commit signature.
 - Changing a tagged parent would invalidate an embedded signed merge tag.
+- Signing or editing would accidentally collapse distinct commits on different paths through a merge.
 
 A merge tag is preserved unchanged when only its other parents change. Selective editing refuses to invalidate a signature unless it can renew it with the matching profile or you explicitly request replacement on a matching commit. Removing a signature requires a matching identity and successful verification with the saved key. Structural operations require an unsigned range with no merges or dependent side children inside it. The final file tree must stay identical.
 
@@ -150,20 +151,37 @@ space for its folded lines before moving the message. Git excludes all
 `gpgsig`-prefixed headers from its verification payload, so an unrecognized
 signature header stops the rewrite.
 
-GnuPG or OpenSSH signs sequentially. Git Autopen inserts the detached signature under
-`gpgsig` or, for SHA-256 repositories, `gpgsig-sha256`. The engine computes object IDs in
-memory and streams any new trees followed by rewritten commits into one pack
-with `git index-pack --stdin --keep`. It checks the checksum, process exit and
-marker ownership before verifying new signatures. The marker protects the pack
-from repacking until the ref transaction finishes. An interruption can leave a
-temporary pack or a `.keep` file in Git’s object directory. The writer and verifier enable Windows long-path support for their
-own subprocesses.
+Commits are signed in parent-first order. GnuPG makes the first OpenPGP
+signature and selects the signing key. When supported, subsequent signatures
+reuse a `gpg-agent` session through `gpg-connect-agent`. Otherwise GnuPG
+continues signing. SSH agent keys can reuse a direct `ssh-agent` connection.
+The engine uses `ssh-keygen` for file keys or when it cannot connect directly
+to the agent. Git Autopen stores signatures
+under `gpgsig` or, in SHA-256 repositories, `gpgsig-sha256`.
 
-Git verifies batches of up to 128 IDs. At 32 distinct signatures, verification
-can use up to four workers, bounded by available CPU parallelism. Results are
-matched to their requested IDs, including duplicates. Machine output uses UTF-8
-with color, decoration and displayed signatures disabled. Every worker must
-finish and the writer must exit successfully before the final safety check. OpenPGP verification uses the primary fingerprint. SSH verification uses a temporary allowed-signers file pinned to the saved public key.
+The Rust engine computes object IDs, review digests and SSH fingerprints in
+memory. It builds split and reordered trees without writing objects during
+preview. Apply streams new trees followed by rewritten commits into one pack
+with `git index-pack --stdin --keep`. It checks the pack checksum, process exit
+and ownership of the `.keep` file. That file protects the pack from concurrent
+repacks until the ref transaction finishes. An interruption can leave a temporary
+pack or a `.keep` file in Git’s object directory.
+
+The engine verifies supported OpenPGP and SSH Ed25519 signatures in process
+using public keys. GnuPG supplies valid signing keys for the configured primary
+fingerprint. Unsupported OpenPGP signatures go through `git show` and GnuPG.
+Other SSH key types use `ssh-keygen -Y verify` with the pinned public key.
+When `gpg.ssh.revocationFile` is set, OpenSSH checks that file for all matching
+SSH keys, including Ed25519. A revoked key cannot verify a commit or publish a
+new signature.
+Verification batches contain up to 128 distinct IDs. Groups of four or more can
+use up to 16 workers, limited by available CPU parallelism. Results retain the
+original request order, including duplicates.
+
+Apply checks new signatures against the rewritten bytes as it builds the pack.
+Only unresolved checks wait for installation. The writer and Git verification
+subprocesses enable Windows long-path support locally. All writes and signature
+checks must succeed before the final safety check.
 
 The ref transaction prepares through HEAD, confirms the locked branch, and
 aborts unfinished preparations before waiting for Git. After requesting commit

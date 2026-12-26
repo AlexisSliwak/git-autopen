@@ -6,6 +6,13 @@ use std::process::{Command, Stdio};
 use super::{BatchCatFile, Git, validate_oid};
 
 impl Git {
+    pub(crate) fn reachable_count(&self, tip: &str) -> Result<usize, String> {
+        validate_oid(tip)?;
+        self.capture_text(&["rev-list", "--count", tip, "--"])?
+            .parse()
+            .map_err(|_| "Git returned an invalid reachable commit count.".into())
+    }
+
     pub fn walk_revision_chunks(
         &self,
         tip: &str,

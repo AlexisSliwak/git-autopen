@@ -45,6 +45,22 @@ pub struct Profile {
     pub signer: Signer,
 }
 
+pub struct SigningSession<'a>(Session<'a>);
+
+enum Session<'a> {
+    OpenPgp(crate::gpg::SigningSession<'a>),
+    Ssh(crate::ssh::SshSigningSession<'a>),
+}
+
+impl SigningSession<'_> {
+    pub fn sign(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        match &mut self.0 {
+            Session::OpenPgp(session) => session.sign(payload),
+            Session::Ssh(session) => session.sign(payload),
+        }
+    }
+}
+
 impl Profile {
     pub fn gpg_program(&self) -> Result<&std::path::Path, String> {
         match &self.signer {
@@ -71,12 +87,18 @@ impl Profile {
     }
 
     pub fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
-        match &self.signer {
-            Signer::OpenPgp(program) => {
-                crate::gpg::sign_payload(program, &self.fingerprint, payload)
-            }
-            Signer::Ssh(key) => key.sign(payload),
-        }
+        self.signing_session(1)?.sign(payload)
+    }
+
+    pub fn signing_session(&self, expected_commits: usize) -> Result<SigningSession<'_>, String> {
+        Ok(SigningSession(match &self.signer {
+            Signer::OpenPgp(program) => Session::OpenPgp(crate::gpg::SigningSession::new(
+                program,
+                &self.fingerprint,
+                expected_commits,
+            )),
+            Signer::Ssh(key) => Session::Ssh(crate::ssh::SshSigningSession::new(key)?),
+        }))
     }
 
     /// A lossless hint for profile transfers. The display path may contain

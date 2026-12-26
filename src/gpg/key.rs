@@ -9,6 +9,10 @@ struct KeyRecord {
     signing: bool,
     aggregate_signing: bool,
     fingerprint: Option<String>,
+    algorithm: Option<u8>,
+    curve: String,
+    grip: Option<String>,
+    agent_available: bool,
 }
 
 #[derive(Debug)]
@@ -73,6 +77,10 @@ fn uid(bytes: &[u8]) -> String {
 }
 
 pub(super) fn validate_listing(listing: &[u8], requested: &str) -> Result<(), String> {
+    signing_bundle(listing, requested).map(drop)
+}
+
+fn signing_bundle(listing: &[u8], requested: &str) -> Result<KeyBundle, String> {
     let bundles = parse_listing(listing)?;
     let requested = normalize_fingerprint(requested)?;
     let mut matches = bundles
@@ -102,7 +110,36 @@ pub(super) fn validate_listing(listing: &[u8], requested: &str) -> Result<(), St
             "secret key {requested} has no usable secret signing key material"
         ));
     }
-    Ok(())
+    Ok(bundle)
+}
+
+pub(super) fn signing_grip(
+    listing: &[u8],
+    primary: &str,
+    signer: &str,
+    algorithm: u8,
+    hash: u8,
+) -> Option<String> {
+    let bundle = signing_bundle(listing, primary).ok()?;
+    let mut matches = std::iter::once(bundle.primary)
+        .chain(bundle.subkeys)
+        .filter(|key| key.fingerprint.as_deref() == Some(signer));
+    let key = matches.next()?;
+    if matches.next().is_some()
+        || !key.valid
+        || !key.signing
+        || !key.agent_available
+        || key.algorithm != Some(algorithm)
+    {
+        return None;
+    }
+    match (algorithm, key.curve.as_str(), hash) {
+        (1, _, 8 | 10)
+        | (22, "ed25519", 8 | 10)
+        | (19, "nistp256" | "secp256k1", 8 | 10)
+        | (19, "nistp384" | "nistp521", 10) => key.grip,
+        _ => None,
+    }
 }
 
 pub(super) fn usable_fingerprints(listing: &[u8]) -> Result<Vec<String>, String> {
@@ -179,6 +216,21 @@ fn parse_listing(listing: &[u8]) -> Result<Vec<KeyBundle>, String> {
                     .ok_or("GnuPG returned a fingerprint without a preceding secret key record")?;
                 record.fingerprint = Some(fingerprint);
             }
+            b"grp" => {
+                if let Some(bundle) = bundles.last_mut() {
+                    let key = bundle.subkeys.last_mut().unwrap_or(&mut bundle.primary);
+                    let grip = fields()?.nth(8).unwrap_or_default();
+                    if key.fingerprint.is_none()
+                        || key.grip.is_some()
+                        || grip.len() != 40
+                        || !grip.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        key.agent_available = false;
+                    } else {
+                        key.grip = Some(grip.to_owned());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -202,8 +254,10 @@ fn parse_key_record(mut fields: std::str::Split<'_, char>) -> KeyRecord {
     // The record tag (field 1) was consumed. GnuPG numbers validity,
     // capabilities, and secret-key availability as fields 2, 12, and 15.
     let validity = fields.next().unwrap_or_default();
-    let capabilities = fields.nth(9).unwrap_or_default();
+    let algorithm = fields.nth(1).and_then(|algo| algo.parse().ok());
+    let capabilities = fields.nth(7).unwrap_or_default();
     let secret_marker = fields.nth(2).unwrap_or_default();
+    let curve = fields.nth(1).unwrap_or_default().to_owned();
     let unusable_validity = matches!(
         validity.as_bytes().first().copied(),
         Some(b'i' | b'd' | b'r' | b'e')
@@ -215,7 +269,81 @@ fn parse_key_record(mut fields: std::str::Split<'_, char>) -> KeyRecord {
         signing: capabilities.contains('s'),
         aggregate_signing: capabilities.contains('S'),
         fingerprint: None,
+        algorithm,
+        curve,
+        grip: None,
+        // Agent signing needs positive evidence of local material or a card serial.
+        agent_available: secret_marker == "+"
+            || (!secret_marker.is_empty() && secret_marker.bytes().all(|b| b.is_ascii_hexdigit())),
     }
+}
+
+pub(super) struct PublicKey {
+    pub fingerprint: [u8; 20],
+    pub created: u64,
+    pub expires: Option<u64>,
+    pub valid: bool,
+    pub signing: bool,
+    pub ed25519: Option<[u8; 32]>,
+}
+
+// Require an unambiguous v4 certificate. Never interpret public records as
+// evidence of secret key availability in the setup or signing paths.
+pub(super) fn public_keys(listing: &[u8], primary: &str) -> Option<Vec<PublicKey>> {
+    let mut keys = Vec::new();
+    let mut pending = None;
+    for line in listing.split(|&b| b == b'\n') {
+        let mut fields = line
+            .strip_suffix(b"\r")
+            .unwrap_or(line)
+            .split(|&b| b == b':');
+        match fields.next()? {
+            tag @ (b"pub" | b"sub") => {
+                if pending.is_some() || (tag == b"pub") != keys.is_empty() {
+                    return None;
+                }
+                let text = std::str::from_utf8(line).ok()?;
+                let record = parse_key_record(text.split_once(':')?.1.split(':'));
+                let created = std::str::from_utf8(fields.nth(4)?)
+                    .ok()?
+                    .parse::<u64>()
+                    .ok()?;
+                let expires = match fields.next()? {
+                    b"" | b"0" => None,
+                    value => Some(std::str::from_utf8(value).ok()?.parse::<u64>().ok()?),
+                };
+                pending = Some(PublicKey {
+                    fingerprint: [0; 20],
+                    created,
+                    expires,
+                    valid: record.valid
+                        && (tag == b"sub" || record.aggregate_signing || record.signing),
+                    signing: record.signing && record.algorithm == Some(22),
+                    ed25519: None,
+                });
+            }
+            b"fpr" => {
+                let mut key = pending.take()?;
+                let hex = std::str::from_utf8(fields.nth(8)?).ok()?;
+                if hex.len() != 40 || (keys.is_empty() && !hex.eq_ignore_ascii_case(primary)) {
+                    return None;
+                }
+                key.fingerprint = crate::profile::decode_hex(hex, "fingerprint")
+                    .ok()?
+                    .try_into()
+                    .ok()?;
+                if keys
+                    .iter()
+                    .any(|other: &PublicKey| other.fingerprint == key.fingerprint)
+                {
+                    return None;
+                }
+                keys.push(key);
+            }
+            _ => {}
+        }
+    }
+    (pending.is_none() && !keys.is_empty()).then_some(keys)
 }
 
 #[cfg(test)]
@@ -229,6 +357,40 @@ mod tests {
     const DISABLED_SUBKEY: &str = "3333333333333333333333333333333333333333";
     const STUB_SUBKEY: &str = "4444444444444444444444444444444444444444";
     const FALLBACK_SUBKEY: &str = "5555555555555555555555555555555555555555";
+
+    #[test]
+    fn public_listing_requires_exact_primary_and_usable_signing_records() {
+        let listing = format!(
+            "pub:u:255:22:KEY:100:200::u:::cS:\nfpr:::::::::{PRIMARY}:\nsub:u:255:22:SUB:120::::::s:\nfpr:::::::::{SUBKEY}:\n"
+        );
+        let keys = public_keys(listing.as_bytes(), PRIMARY).unwrap();
+        assert!(keys[0].valid && !keys[0].signing);
+        assert!(keys[1].valid && keys[1].signing);
+        assert_eq!((keys[0].created, keys[0].expires), (100, Some(200)));
+        assert_eq!((keys[1].created, keys[1].expires), (120, None));
+        assert!(public_keys(listing.as_bytes(), SUBKEY).is_none());
+        for malformed in [
+            listing.repeat(2),
+            listing.replace("120", "bad"),
+            listing.replace(SUBKEY, PRIMARY),
+            listing.replace("200", "-1"),
+        ] {
+            assert!(public_keys(malformed.as_bytes(), PRIMARY).is_none());
+        }
+        for bad in ["i", "r", "e", "d"] {
+            let changed = listing.replace(":u:255", &format!(":{bad}:255"));
+            assert!(
+                public_keys(changed.as_bytes(), PRIMARY)
+                    .unwrap()
+                    .iter()
+                    .all(|key| !key.valid)
+            );
+        }
+        for bad in ["c", "scSD"] {
+            let changed = listing.replace("cS", bad);
+            assert!(!public_keys(changed.as_bytes(), PRIMARY).unwrap()[0].valid);
+        }
+    }
 
     fn primary_line(validity: &str, capabilities: &str, marker: &str) -> String {
         format!("sec:{validity}:255:22:KEY:0:0::u:::{capabilities}:::{marker}::ed25519::0:")
@@ -305,6 +467,32 @@ mod tests {
         ]
         .concat();
         assert!(validate_listing(listing.as_bytes(), PRIMARY).is_ok());
+    }
+
+    #[test]
+    fn grip_is_bound_to_the_exact_usable_signer_under_the_selected_primary() {
+        let grip = format!("grp:::::::::{FALLBACK_SUBKEY}:\n");
+        let primary = primary("u", "scSC", "+", PRIMARY);
+        let lookup = |text: &str| signing_grip(text.as_bytes(), PRIMARY, SUBKEY, 22, 10);
+        for marker in ["+", "D276000124010000"] {
+            let good = format!("{primary}{}{grip}", subkey("u", "s", marker, SUBKEY));
+            assert_eq!(lookup(&good).as_deref(), Some(FALLBACK_SUBKEY));
+            assert!(signing_grip(good.as_bytes(), PRIMARY, SUBKEY, 1, 10).is_none());
+            assert!(signing_grip(good.as_bytes(), PRIMARY, SUBKEY, 22, 9).is_none());
+            assert!(lookup(&format!("{good}{grip}")).is_none());
+            assert!(lookup(&good.replace(FALLBACK_SUBKEY, "not-hex")).is_none());
+            assert!(lookup(&good.replace(PRIMARY, OTHER_PRIMARY)).is_none());
+        }
+        for (v, c, m) in [
+            ("r", "s", "+"),
+            ("u", "sD", "+"),
+            ("e", "s", "+"),
+            ("u", "e", "+"),
+            ("u", "s", "#"),
+            ("u", "s", ""),
+        ] {
+            assert!(lookup(&format!("{primary}{}{grip}", subkey(v, c, m, SUBKEY))).is_none());
+        }
     }
 
     #[test]

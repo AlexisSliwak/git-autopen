@@ -504,13 +504,58 @@ pub(super) fn rewrite_commit<'a>(
 }
 
 pub(super) fn signature_header_for_oid(oid: &str) -> Result<&'static [u8], String> {
-    match oid.len() {
+    signature_header(oid.len())
+}
+
+fn signature_header(oid_len: usize) -> Result<&'static [u8], String> {
+    match oid_len {
         40 => Ok(b"gpgsig"),
         64 => Ok(b"gpgsig-sha256"),
         length => Err(format!(
             "cannot select a commit signature header for a {length}-character object ID"
         )),
     }
+}
+
+pub(crate) struct SignedCommit {
+    pub armor: Vec<u8>,
+    pub payload: Vec<u8>,
+}
+
+pub(crate) fn extract_signature(
+    raw: &[u8],
+    oid_len: usize,
+) -> Result<Option<SignedCommit>, String> {
+    let expected = signature_header(oid_len)?;
+    let mut offset = 0;
+    let mut found = None;
+    for header in parse_headers(&raw[..header_end(raw)?]) {
+        let header = header?;
+        if matches!(header.name, Some(b"gpgsig" | b"gpgsig-sha256")) {
+            if found.is_some() || header.name != Some(expected) {
+                return Err("Multiple or mismatched commit signature headers".into());
+            }
+            found = Some((offset, header.raw));
+        }
+        offset += header.raw.len();
+    }
+    let Some((start, block)) = found else {
+        return Ok(None);
+    };
+    let mut armor = Vec::with_capacity(block.len());
+    for line in block[expected.len()..].split_inclusive(|&b| b == b'\n') {
+        armor.extend_from_slice(
+            line.strip_prefix(b" ")
+                .ok_or("Malformed signature header")?,
+        );
+    }
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(raw.len() - block.len())
+        .map_err(|e| format!("could not allocate signed payload: {e}"))?;
+    payload.extend_from_slice(&raw[..start]);
+    payload.extend_from_slice(&raw[start + block.len()..]);
+    Ok(Some(SignedCommit { armor, payload }))
 }
 
 pub(super) fn embed_signature(
@@ -1185,5 +1230,50 @@ mod tests {
         let raw = commit(format!("mergetag object {PARENT}\n type commit\n tag test\n").as_bytes());
         let metadata = inspect(&raw).unwrap();
         assert_eq!(metadata.mergetag_targets, [PARENT]);
+    }
+}
+
+#[cfg(test)]
+mod extraction_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_every_byte_outside_one_native_header() {
+        for len in [40, 64] {
+            for armor in [&b"A\n\n B\n"[..], b"A\r\n\r\n B\r\n"] {
+                for tail in [&b""[..], b"x \xff\n folded\nopaque\n\n\xfe\0\ngpgsig msg\n"] {
+                    let mut raw = embed_signature(
+                        b"tree x\n".to_vec(),
+                        armor,
+                        signature_header(len).unwrap(),
+                    )
+                    .unwrap();
+                    raw.extend_from_slice(tail);
+                    let signed = extract_signature(&raw, len).unwrap().unwrap();
+                    assert_eq!(signed.armor, armor);
+                    assert_eq!(signed.payload, [b"tree x\n".as_slice(), tail].concat());
+                }
+            }
+        }
+        assert!(
+            extract_signature(b"opaque\n\ngpgsig msg", 40)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_and_unsupported_headers() {
+        for raw in [
+            &b"gpgsig x\ngpgsig y\n"[..],
+            b"gpgsig x\ngpgsig-sha256 y\n",
+            b"gpgsig-sha256 y\n",
+            b"gpgsig-extra z\n",
+            b"gpgsig\n",
+            b"gpgsig x",
+        ] {
+            assert!(extract_signature(raw, 40).is_err());
+        }
+        assert!(extract_signature(b"gpgsig x\n", 64).is_err());
     }
 }

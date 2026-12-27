@@ -156,6 +156,109 @@ test('split filters page each proposed commit and keep the complete literal path
   assert.ok(editor.request(s).paths.includes('new-401'))
 })
 
+test('split undo restores the exact page action across filters and keeps later message edits', (t) => {
+  const s = selection()
+  const d = s.editor
+  renderEditor(t, s)
+  global.announce = () => {}
+  global.toast = () => {}
+  t.after(() => {
+    delete global.announce
+    delete global.toast
+  })
+  d.operation = 'split'
+  d.groupMessage = 'Title'
+  d.files = [
+    { path: 'a' },
+    { from: 'b', path: 'c' },
+    { path: 'd' },
+    { path: 'e' },
+    { path: 'x'.repeat(4097) },
+  ]
+  const pick = (pathIndex, checked) =>
+    editor.input(s, { dataset: { pathIndex }, checked })
+  const boxes = [1, 2].map((pathIndex) => ({
+    dataset: { pathIndex },
+    checked: false,
+  }))
+  const form = {
+    querySelectorAll: () => boxes,
+    querySelector: (selector) =>
+      selector.startsWith('#editProblem') ? null : {},
+  }
+  const act = (action) => editor.command(s, action, { form }, () => {})
+  pick(0, true)
+  act('includePaths')
+  assert.deepEqual(editor.request(s).paths, ['a', 'b', 'c', 'd'])
+  d.splitQuery = 'missing'
+  d.splitPart = 'second'
+  editor.input(s, { dataset: { field: 'groupMessage' }, value: 'New title' })
+  act('undoStructure')
+  assert.deepEqual(editor.request(s).paths, ['a'])
+  assert.equal(editor.request(s).message, 'New title')
+  assert.equal(d.splitQuery, 'missing')
+  assert.equal(pick(4, true), false)
+  act('redoStructure')
+  assert.deepEqual(editor.request(s).paths, ['a', 'b', 'c', 'd'])
+  act('undoStructure')
+  pick(3, true)
+  act('redoStructure')
+  assert.deepEqual(editor.request(s).paths, ['a', 'e'])
+  d.operation = 'edit'
+  act('undoStructure')
+  d.operation = 'split'
+  assert.deepEqual(editor.request(s).paths, ['a', 'e'])
+  const saved = editor.snapshot(s)
+  s.editor = editor.restore(saved, s.data.rows)
+  s.editor.files = d.files
+  act('undoStructure')
+  assert.deepEqual(editor.snapshot(s), saved)
+})
+
+test('reorder undo and redo cover position changes and resets with a bounded history', (t) => {
+  const s = selection(4)
+  const d = s.editor
+  renderEditor(t, s)
+  global.announce = () => {}
+  t.after(() => delete global.announce)
+  d.operation = 'reorder'
+  const act = (action, index = 0) =>
+    editor.command(s, action, { dataset: { index } }, () => {})
+  const order = () => editor.request(s).edits.map(({ id }) => id)
+  const initial = order()
+  const [a, b, c, last] = initial
+  editor.change(
+    s,
+    { id: 'edit-position', value: '3', dataset: { index: '0' } },
+    () => {},
+  )
+  assert.deepEqual(order(), [b, c, last, a])
+  act('moveUp', 1)
+  act('resetOrder')
+  assert.deepEqual(order(), initial)
+  act('undoStructure')
+  assert.deepEqual(order(), [c, b, last, a])
+  act('undoStructure')
+  assert.deepEqual(order(), [b, c, last, a])
+  act('redoStructure')
+  assert.deepEqual(order(), [c, b, last, a])
+  act('moveDown')
+  act('redoStructure')
+  assert.deepEqual(order(), [b, c, last, a])
+  const previous = []
+  for (let i = 0; i < 25; i++) {
+    previous.push(order())
+    act('moveDown')
+  }
+  for (let i = 0; i < 20; i++) {
+    act('undoStructure')
+    assert.deepEqual(order(), previous.pop())
+  }
+  const earliest = order()
+  act('undoStructure')
+  assert.deepEqual(order(), earliest)
+})
+
 test('structural edits stop at 128 commits while larger metadata edits stay available', () => {
   const s = selection(129)
   const d = s.editor
@@ -237,6 +340,11 @@ test('structural hints identify known blockers in the original chain without cha
 test('a complete squash preview becomes editable draft text and requires a new review', (t) => {
   const s = selection(2)
   const render = renderEditor(t, s)
+  let retired = 0
+  global.api = { endEditReview: () => retired++ }
+  t.after(() => {
+    delete global.api
+  })
   const d = s.editor
   d.operation = 'squash'
   const [newest, oldest] = d.rows
@@ -251,6 +359,7 @@ test('a complete squash preview becomes editable draft text and requires a new r
   assert.match(render(), /Edit combined message/)
   edit()
   assert.equal(s.review, null)
+  assert.equal(retired, 1)
   assert.equal(editor.request(s).message, joined)
   const draft = require('../../desktop/drafts.cjs').decodeDraft({
     history: editor.snapshot(s),
@@ -267,6 +376,7 @@ test('a complete squash preview becomes editable draft text and requires a new r
   edit()
   assert.equal(d.groupMessage, '')
   assert.equal(s.review, truncated)
+  assert.equal(retired, 1)
   s.review = preview(exact)
   edit()
   assert.equal(d.groupMessage, exact)
@@ -330,6 +440,102 @@ test('preview search reaches hidden pages without changing the reviewed plan', (
   assert.equal(result('.*').total, 0)
   assert.equal(editor.snapshot(s), null)
   assert.equal(s.review.affected, 500)
+})
+
+test('hiding viewed commits can fill a page without scanning the rest of the review', () => {
+  const rows = selection(1500).data.rows
+  let reads = 0
+  const impacts = rows.map(({ id }) => ({
+    get id() {
+      reads++
+      return id
+    },
+  }))
+  const viewed = new Set([rows[0].id, rows[150].id, rows[1499].id])
+  const page = (offset) =>
+    editor.impactPage(
+      { review: { impacts } },
+      { viewed, hideViewed: true, offset },
+    )
+  const first = page(0)
+  assert.equal(first.total, 1497)
+  assert.ok(reads < impacts.length / 2)
+  assert.equal(first.items[0], impacts[1])
+  assert.equal(first.items.at(-1), impacts[151])
+  const second = page(first.next)
+  assert.equal(second.total, first.total)
+  assert.equal(second.items[0], impacts[152])
+  assert.equal(second.previous, 0)
+  const last = page(1350)
+  assert.equal(last.items.length, 147)
+  assert.equal(last.items.at(-1), impacts[1498])
+  assert.equal(last.next, null)
+})
+
+test('review progress follows only listed changes and leaves the entire reviewed plan intact', (t) => {
+  const s = selection(151)
+  const render = renderEditor(t, s)
+  const rows = s.data.rows
+  s.editor.dirty = true
+  s.editor.common.sign = 'sign'
+  const before = structuredClone(editor.snapshot(s))
+  const original = editor.request(s)
+  s.review = reviewOf(
+    s,
+    rows.map(({ id }, i) => ({
+      id,
+      role: 'selected',
+      signature: i === 0 ? 'replace' : 'sign',
+    })),
+    { affected: 190, signatures: 151, replacements: 1 },
+  )
+  const results = {}
+  const progress = {}
+  const apply = {}
+  const hide = { checked: true }
+  const control = { focus() {}, scrollIntoView() {} }
+  global.document.querySelector = (selector) =>
+    ({
+      '#impactResults': results,
+      '#impactProgress': progress,
+      '#impactFind': control,
+      '#impactKind': control,
+      '#impactHideViewed': hide,
+      '#applyScope': apply,
+    })[selector]
+  const filter = (id, value) =>
+    editor.input(s, { id, value, checked: value, dataset: {} })
+  const mark = (row, checked = true) =>
+    editor.input(s, { dataset: { viewImpact: row.id }, checked })
+  const count = () => (results.innerHTML.match(/<article /g) || []).length
+  assert.match(render(), /Viewed 0 of 151 listed/)
+  filter('impactHideViewed', true)
+  assert.equal(count(), 150)
+  assert.equal(mark(rows[150]), false)
+  assert.match(render(), /Viewed 0 of 151 listed/)
+  editor.command(s, 'pageImpacts', { dataset: { index: 150 } })
+  assert.equal(count(), 1)
+  mark(rows[150])
+  assert.equal(count(), 150)
+  assert.equal(progress.textContent, 'Viewed 1 of 151 listed')
+  assert.match(results.innerHTML, /Apply still covers all 190/)
+  assert.match(apply.innerHTML, /Apply all edits/)
+  mark(rows[0])
+  filter('impactKind', 'replacements')
+  assert.equal(count(), 0)
+  // A warning always reveals all affected signatures, even if previously hidden.
+  editor.command(s, 'filterImpacts', { dataset: { kind: 'replacements' } })
+  assert.equal(count(), 1)
+  assert.equal(hide.checked, false)
+  assert.match(render(), /Viewed 2 of 151 listed/)
+  mark(rows[0], false)
+  assert.equal(progress.textContent, 'Viewed 1 of 151 listed')
+  editor.command(s, 'clearImpacts', {})
+  assert.match(apply.innerHTML, /Apply edits/)
+  assert.deepEqual(editor.request(s), original)
+  assert.deepEqual(editor.snapshot(s), before)
+  s.review = { ...s.review }
+  assert.match(render(), /Viewed 0 of 151 listed/)
 })
 
 test('review isolates signature replacements, removals and skipped commits with changed parents', (t) => {
@@ -834,6 +1040,114 @@ test('a fully skipped batch explains why group changes have no recipients', (t) 
   ])
 })
 
+test('group search distinguishes matching authors and committers unless both identities are identical', (t) => {
+  const s = selection(2)
+  const render = renderEditor(t, s)
+  const [distinct, same] = s.editor.rows
+  distinct.author = 'Ada'
+  distinct.committer = 'Grace'
+  same.author = same.committer = 'Jules'
+  same.committerEmail = same.email
+  s.editor.scopeSearch = { query: '@example.test', kind: 'all', offset: 0 }
+  const results = render()
+  assert.match(results, /Author · Ada/)
+  assert.match(results, /Committer · Grace/)
+  assert.match(results, /Both · Jules/)
+  assert.doesNotMatch(results, /Both · Ada/)
+  s.editor.scopeSearch.query = 'grace'
+  assert.match(render(), /Committer · Grace/)
+  assert.doesNotMatch(render(), /Author · Ada|Both · Jules/)
+})
+
+test('group actions affect only the displayed matches and protect personal and dormant edits', (t) => {
+  const s = selection(40)
+  const render = renderEditor(t, s)
+  const d = s.editor
+  const notices = []
+  global.announce = (text) => notices.push(text)
+  t.after(() => delete global.announce)
+  const command = (action) => editor.command(s, action, {}, () => {})
+  const group = (kind) => editor.scopePage(d, 'ana@example.', 0, kind)
+  d.common.sign = 'sign'
+  for (const [i, row] of d.rows.entries()) {
+    if (i % 4 === 1) row.email = 'Ana@example.test'
+    if (i % 4 === 3) row.committerEmail = 'ana@example.test'
+  }
+  const custom = d.rows[21]
+  const dormant = d.rows[23]
+  d.overrides.set(custom.id, {
+    ...d.common,
+    message: 'Custom ',
+    mode: 'prefix',
+  })
+  d.overrides.set(dormant.id, {
+    ...editor.create([dormant]).common,
+    textByMode: { append: 'Dormant paragraph' },
+  })
+  const before = structuredClone(editor.request(s))
+  d.scopeSearch = { query: 'ana@example.', kind: 'all', offset: 8 }
+  assert.equal(group('all').total, 20)
+  assert.match(render(), /Skip shown \(6\)/)
+  command('skipShown')
+  assert.equal(d.dirty, true)
+  assert.deepEqual(group('skipped').indices, [17, 19, 23, 25, 27, 29, 31])
+  assert.deepEqual(group('overrides').indices, [21])
+  assert.equal(editor.request(s).edits.length, 33)
+  assert.match(render(), /Rejoin shown \(6\)/)
+  command('rejoinShown')
+  assert.deepEqual(editor.request(s), before)
+  assert.equal(
+    d.overrides.get(dormant.id).textByMode.append,
+    'Dormant paragraph',
+  )
+  assert.equal(notices.length, 2)
+  d.scopeSearch = { query: 'ana@example.', kind: 'group', offset: 0 }
+  command('skipShown')
+  assert.deepEqual(group('skipped').indices, [1, 3, 5, 7, 9, 11, 13, 15])
+  assert.equal(group('skipped').total, 9)
+  assert.equal(group('group').total, 10)
+  assert.equal(d.scope, 'all')
+  const skipped = structuredClone(editor.snapshot(s))
+  d.scopeSearch = null
+  command('skipShown')
+  command('rejoinShown')
+  assert.deepEqual(editor.snapshot(s), skipped)
+})
+
+test('undoing a reset restores unused fields only in the same unreviewed editor', (t) => {
+  const s = selection(3)
+  const render = renderEditor(t, s)
+  const d = s.editor
+  const row = d.rows[0]
+  d.common.sign = 'sign'
+  d.scope = row.id
+  d.details.set(row.id, row)
+  d.overrides.set(row.id, {
+    ...editor.create([row]).common,
+    textByMode: { append: 'Private' },
+  })
+  const command = (action) => editor.command(s, action, {}, () => {})
+  const original = structuredClone(editor.request(s))
+  command('removeOverride')
+  assert.equal(editor.request(s).edits.length, 3)
+  assert.match(render(), /Undo reset/)
+  const reset = editor.snapshot(s)
+  assert.ok(!JSON.stringify(reset).includes('Private'))
+  command('undoReset')
+  assert.deepEqual(editor.request(s), original)
+  assert.equal(d.overrides.get(row.id).textByMode.append, 'Private')
+  assert.doesNotMatch(render(), /Undo reset/)
+  d.scope = row.id
+  command('removeOverride')
+  s.review = reviewOf(s, [])
+  command('undoReset')
+  assert.deepEqual(editor.snapshot(s), reset)
+  s.review = null
+  s.editor = editor.restore(reset, s.data.rows)
+  command('undoReset')
+  assert.deepEqual(editor.snapshot(s), reset)
+})
+
 test('validation loads an uncached invalid override and focuses its field before retrying', async (t) => {
   const s = selection(500)
   const d = s.editor
@@ -959,9 +1273,11 @@ test('preview corrections can reach only a selected commit and preserve the revi
   s.review = review
   const reads = []
   let fail = true
+  let retired = 0
   global.document = { querySelector: () => null }
   global.run = (_, work) => work().catch(() => {})
   global.api = {
+    endEditReview: () => retired++,
     detail: async (id) => {
       reads.push(id)
       if (fail) throw new Error('Could not read details')
@@ -982,11 +1298,13 @@ test('preview corrections can reach only a selected commit and preserve the revi
   assert.deepEqual(reads, [])
   await adjust(row.id)
   assert.equal(s.review, review)
+  assert.equal(retired, 0)
   assert.equal(d.scope, 'all')
   fail = false
   await adjust(row.id)
   assert.deepEqual(reads, [row.id, row.id])
   assert.equal(s.review, null)
+  assert.equal(retired, 1)
   assert.equal(d.scope, row.id)
   assert.equal(d.inspected.message, 'Shared ')
   assert.deepEqual(editor.request(s), before)

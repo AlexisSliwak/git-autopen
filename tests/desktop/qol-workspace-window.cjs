@@ -36,7 +36,20 @@ async function exercise({
     await click('.hero [data-action=preview]')
     await text('Review and sign')
   }
+  const help = async (title) => {
+    await key('F1', {})
+    await expect(
+      'document.querySelector("#contextHelp").open && document.activeElement.id === "helpTopic"',
+    )
+    assert.equal(
+      await js('document.activeElement.selectedOptions[0].textContent'),
+      title,
+    )
+    await expect('document.querySelector("#helpText").innerText.length > 50')
+  }
   await text('Open a Git repository')
+  await help('Before you begin')
+  await click('#helpClose')
   await click('.hero [data-action=pick]')
   await text('Workspace draft source')
   for (let i = 0; i < 2; i++) {
@@ -52,6 +65,22 @@ async function exercise({
     message.focus()
     message.setSelectionRange(5, 9, 'backward')
   })()`)
+  await help('Edit messages, people and dates')
+  await shot('quick-help')
+  await js(`{ const topic = document.querySelector('#helpTopic')
+    topic.selectedIndex = 0
+    topic.dispatchEvent(new Event('change', {bubbles: true}))
+  }`)
+  await expect(
+    'document.querySelector("#helpText").innerText.includes("trusted local repository")',
+  )
+  await click('#helpReturn')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.id,document.activeElement.selectionStart,document.activeElement.selectionEnd,document.activeElement.selectionDirection]',
+    ),
+    ['edit-message', 5, 9, 'backward'],
+  )
   await key('k')
   await expect('document.activeElement.id === "jumpQuery"')
   await fill('#jumpQuery', 'History')
@@ -77,6 +106,76 @@ async function exercise({
   await waitFor(() => /^[0-9a-f]{40}$/.test(clipboardText()))
   const checked = clipboardText()
   await shot('overview-checked')
+  const move = (from, to) =>
+    execFileSync('git', ['mv', from, to], { cwd: state.repo.dir })
+  const change = (value) =>
+    Promise.all(
+      Array.from({ length: 26 }, (_, i) =>
+        fs.writeFile(path.join(state.repo.dir, 'file-' + i + '.txt'), value),
+      ),
+    )
+  await change('work in progress')
+  move('file-26.txt', 'new & renamed.txt')
+  try {
+    await click('[data-action=checkRepository]')
+    await text('More tracked changes omitted')
+    await js(
+      'document.querySelector(".issue [data-action=trackedFiles]").focus()',
+    )
+    await click('.issue [data-action=trackedFiles]')
+    await expect('document.querySelectorAll(".tracked-row").length===25')
+    await click('#trackedClose')
+    await expect(
+      'document.activeElement.matches(".issue [data-action=trackedFiles]") && document.querySelector(".issue").innerText.includes("More tracked changes omitted")',
+    )
+    await click('.issue [data-action=trackedFiles]')
+    await expect(
+      'document.activeElement.id==="trackedQuery" && document.querySelectorAll(".tracked-row").length===25',
+    )
+    await click('#trackedNext')
+    await expect(
+      'document.querySelector("#trackedCount").textContent.includes("26–27 of 27")',
+    )
+    await click('#trackedPrevious')
+    await fill('#trackedQuery', 'file-26 NEW')
+    await expect(
+      'document.querySelectorAll(".tracked-row").length===1 && document.querySelector("#trackedRows").innerText.includes("new & renamed.txt")',
+    )
+    await click('#trackedCopy')
+    await waitFor(() => clipboardText().includes('Staged rename'))
+    assert.doesNotMatch(clipboardText(), /file-25/)
+    assert.match(
+      await cancelRead('tracked-files', '#trackedRefresh', 'trackedFiles'),
+      /Read canceled.*previous result/,
+    )
+    await expect(
+      'document.querySelector("#trackedQuery").value === "file-26 NEW" && document.querySelectorAll(".tracked-row").length === 1 && !document.querySelector("#trackedRefresh").disabled',
+    )
+    await js(`{ const filter = document.querySelector('#trackedScope')
+      filter.value = 'unstaged'
+      filter.dispatchEvent(new Event('change', {bubbles: true}))
+    }`)
+    await expect(
+      'document.querySelector("#trackedCopy").disabled && document.querySelector("#trackedRows").innerText.includes("No matches")',
+    )
+    await key('Escape', {})
+    await expect(
+      '!document.querySelector("#trackedQuery").value && document.querySelector("#trackedCount").textContent.includes("1–25 of 26")',
+    )
+    await shot('tracked-changes')
+  } finally {
+    move('new & renamed.txt', 'file-26.txt')
+    await change('original')
+  }
+  await click('#trackedRefresh')
+  await expect(
+    'document.querySelector("#trackedRows").innerText.includes("No tracked changes") && document.querySelector("#trackedScope").value==="unstaged"',
+  )
+  await click('#trackedCheck')
+  await text('Repository checks passed')
+  await expect(
+    '!document.querySelector("#trackedFiles").open && !!document.querySelector("[data-action=resumeEditor]")',
+  )
   await click('[data-action=exportDraft]')
   await expect(
     'document.querySelector("#toast").textContent.includes("Draft exported")',
@@ -105,11 +204,30 @@ async function exercise({
   await text('Commit message')
   await click('#previewEdits')
   await text('READ-ONLY PREVIEW')
+  await help('Review selected changes')
+  await click('#helpReturn')
   await key('p', { ...mod, shiftKey: true })
   await expect(
     'document.activeElement.matches(".edit-review h2") && !document.querySelector("#plan")',
   )
-  await click('[data-h=backEdit]')
+  const confirm = dialog.showMessageBox
+  let confirmations = 0
+  try {
+    dialog.showMessageBox = async (_win, options) => {
+      assert.equal(options.title, 'Apply history edits')
+      confirmations++
+      return { response: 0 }
+    }
+    // Cancel keeps the active review. Going back must invalidate it in main, too.
+    const apply = () =>
+      js('window.autopen.applyEdits().catch(error => error.message)')
+    assert.equal(await apply(), null)
+    await click('[data-h=backEdit]')
+    assert.match(await apply(), /fresh edit preview/)
+    assert.equal(confirmations, 1)
+  } finally {
+    dialog.showMessageBox = confirm
+  }
   await click('[data-h=discardEdit]')
   await expect('!document.querySelector("#editForm")')
   await click('[data-page=workspace]')
@@ -120,6 +238,8 @@ async function exercise({
   try {
     await click('[data-action=checkRepository]')
     await text('cherry-pick is in progress')
+    await help('When a preview is blocked')
+    await click('#helpReturn')
     await expect(
       '!document.querySelector(".repository-check") && document.activeElement.matches("[role=alert]")',
     )
@@ -202,6 +322,17 @@ async function exercise({
   )
   win.setSize(820, 640)
   await expect('innerWidth < 850')
+  await find('Help for this view')
+  await expect(
+    'document.querySelector("#contextHelp").open && document.querySelector("#helpTopic").selectedOptions[0].textContent === "Customize the app"',
+  )
+  await expect(
+    'document.querySelector("#contextHelp").scrollWidth <= document.querySelector("#contextHelp").clientWidth',
+  )
+  await click('#helpGuide')
+  await expect(
+    'document.activeElement.matches("summary") && document.activeElement.innerText.includes("Customize the app")',
+  )
   await find('Recover an original tip')
   await expect(
     'document.activeElement.matches("summary") && document.activeElement.innerText.includes("Recover an original tip")',
@@ -371,6 +502,12 @@ async function exercise({
     ),
     longText.slice(0, 4095),
   )
+  await key('f')
+  await expect('document.activeElement.id==="draftFind"')
+  await fill('#draftFind', '<local>')
+  await expect(
+    'document.querySelector(".draft-details mark")?.textContent === "<local>" && !document.querySelector(".draft-details local")',
+  )
   await click(other)
   await waitFor(() => clipboardText() === longText)
   await click('#draftPreview [aria-label="Copy saved tip"]')
@@ -444,6 +581,16 @@ async function backups({
 }) {
   const mod = process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'
   await text('3 backups')
+  await require('./backups-window.cjs').exercise({
+    js,
+    text,
+    click,
+    fill,
+    expect,
+    shot,
+    original,
+    edited,
+  })
   // Archive commits are late on Nov 14 UTC, already Nov 15 east of UTC+2.
   // Changing time zones can hide the focused commit. The backup comparison
   // requested afterwards must open even if no graph rows remain visible.
@@ -963,6 +1110,104 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
     ),
     path.basename(first),
   )
+
+  const confirmations = []
+  const confirm = dialog.showMessageBox
+  const submit = () => click('#locationForm [type=submit]')
+  const protocol = win.webContents.debugger
+  const drop = async (files) => {
+    for (const type of ['dragEnter', 'dragOver', 'drop']) {
+      await protocol.sendCommand('Input.dispatchDragEvent', {
+        type,
+        x: 100,
+        y: 100,
+        data: { items: [], files, dragOperationsMask: 1 },
+      })
+      if (type === 'dragOver')
+        await expect('!document.querySelector("#folderDrop").hidden')
+    }
+    await expect('document.querySelector("#folderDrop").hidden')
+  }
+  protocol.attach()
+  try {
+    dialog.showMessageBox = async (_win, options) => {
+      confirmations.push(options)
+      return { response: confirmations.length === 1 ? 0 : 1 }
+    }
+    await shortcut('l')
+    await expect('document.activeElement.id === "locationPath"')
+    const paste = (value) =>
+      js(`(() => {
+        const input = document.querySelector('#locationPath')
+        input.setSelectionRange(1, input.value.length)
+        const data = new DataTransfer()
+        data.setData('text/plain', ${JSON.stringify(value)})
+        return input.dispatchEvent(new ClipboardEvent('paste', {
+          bubbles: true, cancelable: true, clipboardData: data
+        }))
+      })()`)
+    await fill('#locationPath', '/old')
+    assert.equal(await paste('first\nsecond'), false)
+    await expect(
+      'document.querySelector("#locationError").innerText.includes("single line")',
+    )
+    assert.equal(await paste('a'.repeat(32767)), false)
+    assert.equal(await paste('a'.repeat(32766)), true)
+    assert.equal(
+      await js('document.querySelector("#locationPath").value'),
+      '/old',
+    )
+    await fill('#locationPath', 'relative/folder')
+    await expect('!document.querySelector("#locationError").innerText')
+    await submit()
+    await expect(
+      'document.querySelector("#locationError").innerText.includes("absolute folder path")',
+    )
+    assert.equal(confirmations.length, 0)
+    await fill('#locationPath', '"' + first + '"')
+    await submit()
+    await expect('document.activeElement.id === "locationPath"')
+    assert.equal(confirmations[0].title, 'Open repository')
+    assert.equal(confirmations[0].cancelId, 0)
+    assert.equal(confirmations[0].defaultId, 0)
+    assert.ok(confirmations[0].detail.startsWith(first + '\n'))
+    assert.equal(
+      await js('document.querySelector("#locationPath").value'),
+      '"' + first + '"',
+    )
+    await text('Open a Git repository')
+    await fill('#locationPath', path.join(first, '.git', 'HEAD'))
+    await submit()
+    await expect(
+      'document.querySelector("#locationError").innerText.includes("accessible folder")',
+    )
+    await fill('#locationPath', first)
+    await shot('open-by-path')
+    await submit()
+    await text('First workspace')
+    assert.equal(await current(), first)
+    assert.equal(await js('document.querySelector("#locationPath").value'), '')
+    await open()
+    await shortcut('l')
+    await expect(
+      'document.querySelector("#folderLocation").open && !document.querySelector("#repositories").open',
+    )
+    await click('[data-action=cancelLocation]')
+    await drop([first, second])
+    await expect(
+      'document.querySelector("#toast").innerText.includes("one repository folder")',
+    )
+    assert.equal(confirmations.length, 3)
+    assert.equal(await current(), first)
+    await drop([second])
+    await text('Second workspace')
+    assert.equal(confirmations.length, 4)
+    assert.ok(confirmations.at(-1).detail.startsWith(second + '\n'))
+    assert.equal(await current(), second)
+  } finally {
+    protocol.detach()
+    dialog.showMessageBox = confirm
+  }
 }
 
 module.exports = { exercise, backups, folders }

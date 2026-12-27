@@ -250,6 +250,47 @@ async function exercise({
       ' Start the archive',
   )
 
+  // A pasted summary reselects the hidden endpoint, but only after the
+  // entire list resolves. A bad line or Cancel must leave the selection alone.
+  const summaries = clipboardText()
+  await click(button('clear'))
+  await key(' ')
+  await count('1 selected')
+  await changed('#selectionTools', 'paste')
+  await expect('document.activeElement.id === "pasteIds"')
+  await fill('#pasteIds', summaries)
+  await text('1 new · 1 hidden by filters · 1 already selected')
+  await fill('#pasteIds', summaries + '\n<em>bad ID</em>')
+  await expect(`document.querySelector('#pasteSelection .primary').disabled &&
+    document.querySelector('#pasteIds').getAttribute('aria-invalid') === 'true' &&
+    document.querySelector('#pasteStatus').textContent.includes('Line 3') &&
+    !document.querySelector('#pasteSelection li, #pasteSelection em')`)
+  await click('#pasteSelection button:not(.primary)')
+  await expect('!document.querySelector("#pasteSelection")')
+  await count('1 selected')
+  await key('k', mod)
+  await fill('#jumpQuery', 'Paste commit IDs')
+  await expect(
+    'document.querySelector("#jump-0 [data-pick]")?.innerText.includes("Paste commit IDs")',
+  )
+  await key('Enter', {}, '#jumpQuery')
+  await expect('document.activeElement.id === "pasteIds"')
+  await fill(
+    '#pasteIds',
+    summaries + '\n' + head.toUpperCase() + ' <b>ignored</b>',
+  )
+  await expect(`document.querySelector('#pasteSelection li bdi').textContent === 'Archive revision 246' &&
+    !document.querySelector('#pasteSelection b, #pasteIds[aria-invalid]') &&
+    document.querySelectorAll('#pasteSelection li').length === 1`)
+  await shot('history-paste-selection')
+  await click('#pasteSelection .primary')
+  await count('2 selected · 1 hidden')
+  await expect('document.activeElement.id === "graphViewport"')
+  await key('z', mod)
+  await count('1 selected')
+  await key('Z', { ...mod, shiftKey: true })
+  await count('2 selected · 1 hidden')
+
   // Reveal the hidden endpoint without losing the selection or later pages.
   await key('s')
   await key('Home')
@@ -525,6 +566,38 @@ async function exercise({
   await expect('!!document.querySelector("[data-h=resolveCommit]")')
   await click(button('clearFilters'))
   await count('240+ commits')
+  await changed('#historyKind', 'mine')
+  await text('Set up your identity')
+  await expect('!document.querySelector("[data-h=findOlder]")')
+  // Revision 7 is already loaded, but its parent arrives on page two.
+  await changed('#historyKind', 'empty')
+  await count('239+ commits')
+  await click(button('findOlder'))
+  await count('246 commits')
+  await expect(`document.querySelector('.focused .subject bdi').textContent === 'Archive revision 7' &&
+    document.activeElement.id === 'graphViewport'`)
+  await click(button('back'))
+  await count('247 commits')
+  await changed('#historyScope', 'all')
+  await count('240+ commits')
+  await key('Home')
+  await key(' ')
+  await fill('#historyQuery', 'Start the archive')
+  await count('1 selected · 1 hidden')
+  await text('No matching commits')
+  await changed('#selectionTools', 'paste')
+  await fill('#pasteIds', head + '\n' + root)
+  await text('Line 2 is outside the loaded commits')
+  await expect('document.querySelector("#pasteSelection .primary").disabled')
+  await click('#pasteSelection button:not(.primary)')
+  await click(button('findOlder'))
+  await count('1 selected · 1 hidden')
+  assert.equal(await focused(), root)
+  await expect(`document.querySelector('#historyQuery').value === 'Start the archive' &&
+    document.activeElement.id === 'graphViewport' &&
+    !document.querySelector('[data-h=findOlder], [data-h=more]')`)
+  await key('z', mod)
+  await count('1 commit')
   await click(button('back'))
   await count('247 commits')
 
@@ -555,6 +628,22 @@ async function exercise({
     await expect(
       '!document.querySelector("[data-h=undoSelection], [data-h=redoSelection]")',
     )
+    changedPage = '240'
+    // Restore a genuine first-page snapshot. Otherwise Git rejects the
+    // previous forged snapshot before we can exercise a stale page reply.
+    await click(button('reload'))
+    await count('240+ commits')
+    await key('Home')
+    await key(' ')
+    await fill('#historyQuery', 'Start the archive')
+    await click(button('findOlder'))
+    await text('History changed while loading more commits')
+    await count('1 selected · 1 hidden')
+    await expect(`document.querySelector('#historyQuery').value === 'Start the archive' &&
+      !!document.querySelector('[data-h=findOlder]')`)
+    await fill('#historyQuery', '')
+    await click(button('clear'))
+    await count('240+ commits')
   } finally {
     Workspace.prototype.request = request
   }

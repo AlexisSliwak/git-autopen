@@ -306,6 +306,32 @@ test('edit apply can consume only the immutable reviewed bytes once, with a matc
     /fresh edit preview/,
   )
 })
+test('ending an edit review during confirmation prevents publication', async (t) => {
+  const { instance, root, calls } = await workspace(t, reviewed())
+  await instance.open(root)
+  await instance.previewEdits(edits())
+  await assert.rejects(
+    instance.applyEdits(() => {
+      instance.endEditReview()
+      return true
+    }),
+    /fresh edit preview/,
+  )
+  assert.ok(!calls.some(({ action }) => action === 'edit-apply'))
+  await instance.preview()
+  const wholeBranch = instance.review
+  instance.endEditReview()
+  assert.equal(instance.review, wholeBranch)
+  await assert.rejects(
+    instance.apply(() => {
+      instance.review = null
+      return true
+    }),
+    /fresh preview/,
+  )
+  assert.ok(!calls.some(({ action }) => action === 'apply'))
+})
+
 test('a reviewed edit rejects changed branch, profile, tip, count and operation labels', async (t) => {
   for (const [slot, value] of [
     [1, 'refs/heads/other'],

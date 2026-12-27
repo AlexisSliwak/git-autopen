@@ -76,15 +76,16 @@ const draftPreview = (() => {
       : null
   }
 
+  function literal(term, flags) {
+    // A literal Unicode match gives offsets into the original text even
+    // when converting the whole value to lowercase would change its length.
+    return new RegExp(term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), flags)
+  }
+
   async function search(history, query, pause) {
     const term = query.trim()
     if (!term || history.operation !== 'edit') return null
-    // A literal Unicode match gives offsets into the original text even
-    // when converting the whole value to lowercase would change its length.
-    const pattern = new RegExp(
-      term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'),
-      'iu',
-    )
+    const pattern = literal(term, 'iu')
     const positions = []
     let deadline = performance.now() + 8
     // Keep only the matching indices. Let a new query or closing the dialog
@@ -105,6 +106,21 @@ const draftPreview = (() => {
     return { positions, pattern }
   }
 
+  function partEnd(value, start) {
+    const end = start + 4096
+    if (end >= value.length) return value.length
+    // Prefer complete lines for lists of IDs and paths. Bound the scan
+    // even when a single message has no line breaks.
+    const newline = value.slice(start, end).lastIndexOf('\n')
+    if (newline >= 2048) return start + newline + 1
+    if (
+      /[\uDC00-\uDFFF]/.test(value[end]) ||
+      (value[end - 1] === '\r' && value[end] === '\n')
+    )
+      return end - 1
+    return end
+  }
+
   // Only mount one part of each field. Keep surrogate pairs, line endings
   // and the first search hit together, including hits beyond the preview.
   function textParts(value, pattern) {
@@ -113,25 +129,14 @@ const draftPreview = (() => {
     let part = 0
     let start = 0
     do {
-      let end = start + 4096
-      if (end < value.length) {
-        // Prefer complete lines for lists of IDs and paths. Bound the scan
-        // even when a single message has no line breaks.
-        const newline = value.slice(start, end).lastIndexOf('\n')
-        if (newline >= 2048) end = start + newline + 1
-        else if (
-          /[\uDC00-\uDFFF]/.test(value[end]) ||
-          (value[end - 1] === '\r' && value[end] === '\n')
-        )
-          end--
-        if (
-          hit &&
-          hit.index > start &&
-          hit.index < end &&
-          hit.index + hit[0].length > end
-        )
-          end = hit.index
-      }
+      let end = partEnd(value, start)
+      if (
+        hit &&
+        hit.index > start &&
+        hit.index < end &&
+        hit.index + hit[0].length > end
+      )
+        end = hit.index
       if (hit && hit.index >= start) part = parts.length
       parts.push(value.slice(start, end))
       start = end
@@ -139,12 +144,68 @@ const draftPreview = (() => {
     // Match the main process clipboard limit. A large split path list can
     // exceed it even though each individual path fits in the draft format.
     const fullCopy = value.length <= 2 * 1024 * 1024 ? value : null
-    return { parts, part, pattern, fullCopy }
+    return { value, parts, part, pattern, fullCopy }
   }
 
-  function partText({ parts, part, pattern }) {
+  // Index matching parts, not individual hits. Even a one-letter search in a
+  // large split list needs just one offset per part and one mounted mark.
+  async function findEntry(texts, term, pause) {
+    if (!term || term.length > 256) return null
+    const pattern = literal(term, 'giu')
+    const pages = []
+    let count = 0
+    let deadline = performance.now() + 8
+    for (const [field, text] of texts.entries()) {
+      const parts = []
+      for (let start = 0; start < text.length;) {
+        let end = partEnd(text, start)
+        const offset = count
+        // Look just far enough into the next part to catch a crossing hit.
+        const chunk = text.slice(start, end + term.length - 1)
+        pattern.lastIndex = 0
+        let previousEnd = 0
+        while (pattern.test(chunk)) {
+          if (start + pattern.lastIndex > end) {
+            // Only the crossing hit needs its exact start. Avoid allocating
+            // a result for every character in dense matches.
+            pattern.lastIndex = previousEnd
+            end = start + pattern.exec(chunk).index
+            break
+          }
+          previousEnd = pattern.lastIndex
+          count++
+        }
+        if (count > offset)
+          pages.push({ field, part: parts.length, parts, offset })
+        parts.push(text.slice(start, end))
+        start = end
+        if (pause && performance.now() >= deadline) {
+          if (!(await pause())) return null
+          deadline = performance.now() + 8
+        }
+      }
+    }
+    return {
+      count,
+      at(position) {
+        if (!count) return null
+        const index = ((position % count) + count) % count
+        const { field, part, parts, offset } = pages.findLast(
+          (p) => p.offset <= index,
+        )
+        pattern.lastIndex = 0
+        let hit
+        for (let i = offset; i <= index; i++) hit = pattern.exec(parts[part])
+        return { field, part, parts, hit, index }
+      },
+    }
+  }
+
+  function partText(
+    { parts, part, pattern },
+    hit = pattern?.exec(parts[part]),
+  ) {
     const text = parts[part]
-    const hit = pattern?.exec(text)
     if (!hit) return escape(text || '(empty)')
     return (
       escape(text.slice(0, hit.index)) +
@@ -166,7 +227,7 @@ const draftPreview = (() => {
         <span aria-live="polite" aria-atomic="true"></span>
         <button type="button" class="icon-button" data-draft-step="1" aria-label="Next draft entry" title="Next draft entry (Enter)">${glyph('arrow')}</button>
       </div>
-      <div id="draftSearchHelp"><kbd>${shortcutLabel('F')}</kbd> Find <kbd>Enter</kbd> Next <kbd>Shift Enter</kbd> Previous <kbd>Esc</kbd> Clear search</div>`
+      <div id="draftSearchHelp"><kbd>${shortcutLabel('F')}</kbd> Overrides <kbd>${shortcutLabel('Shift+F')}</kbd> This entry <kbd>Enter</kbd> Next <kbd>Shift Enter</kbd> Previous <kbd>Esc</kbd> Clear</div>`
   }
 
   function show(draft, heading = 'Saved draft', inactive = false) {
@@ -179,6 +240,7 @@ const draftPreview = (() => {
     const count = history?.operation === 'edit' ? history.overrides.length : 0
     const selection = history?.ids.length
     const saved = heading === 'Saved draft'
+    const findKey = count ? 'Shift+F' : 'F'
     let position = 0
     let results = null
     let match = 0
@@ -200,9 +262,20 @@ const draftPreview = (() => {
           : ''
       }
       ${count ? pager() : ''}
-      <div class="draft-details"></div>`
+      <div class="draft-filter draft-find">
+        <label class="list-filter">${glyph('search')}<input id="draftFind" type="search" autocomplete="off" spellcheck="false" maxlength="256"
+          placeholder="Find in this entry" aria-label="Find in this entry" title="Find in this entry (${shortcutLabel(findKey)})"
+          aria-keyshortcuts="${mac ? 'Meta' : 'Control'}+${count ? 'Shift+' : ''}f" aria-controls="draftFields"></label>
+        <span id="draftFindCount" role="status"></span>
+        <button type="button" class="icon-button" data-draft-find-step="-1" aria-label="Previous text match" title="Previous text match (Shift+Enter)" disabled>${glyph('previous')}</button>
+        <button type="button" class="icon-button" data-draft-find-step="1" aria-label="Next text match" title="Next text match (Enter)" disabled>${glyph('arrow')}</button>
+      </div>
+      <div class="draft-details" id="draftFields"></div>`
 
     const query = dialog.querySelector('#draftQuery')
+    const find = dialog.querySelector('#draftFind')
+    const findCount = dialog.querySelector('#draftFindCount')
+    const arrows = dialog.querySelectorAll('[data-draft-find-step]')
     const details = dialog.querySelector('.draft-details')
     const row = ([label, value], pattern) => {
       const entry = textParts(value, pattern)
@@ -228,6 +301,76 @@ const draftPreview = (() => {
       return lines.map((line) => row(line, pattern)).join('')
     }
 
+    let findRevision = 0
+    let matches = null
+    let selected = null
+    let selectedPage
+    function visible(index) {
+      return selected?.field === index ? selectedPage : values[index]
+    }
+
+    function paintPart(index) {
+      const field = details.querySelector(`[data-draft-field="${index}"]`)
+      const entry = visible(index)
+      const counter = field.querySelector('.draft-parts span')
+      if (counter)
+        counter.textContent = `${entry.part + 1} / ${entry.parts.length}`
+      const highlight =
+        selected?.field === index && selected.part === entry.part
+      field.querySelector('bdi').innerHTML = partText(
+        entry,
+        highlight ? selected.hit : matches ? null : undefined,
+      )
+      field.querySelector('dd').scrollTop = 0
+      return field
+    }
+
+    function seek(direction = 0) {
+      if (direction && !selected) return
+      const previous = selected?.field
+      selected = matches?.at(direction ? selected.index + direction : 0)
+      selectedPage = selected && { part: selected.part, parts: selected.parts }
+      findCount.textContent = !matches
+        ? ''
+        : selected
+          ? `${selected.index + 1} of ${matches.count}`
+          : 'No matches'
+      for (const arrow of arrows) arrow.disabled = !matches || matches.count < 2
+      // Keep the override and its original pages intact behind the local search.
+      for (const [index, entry] of values.entries()) {
+        if (
+          index === previous ||
+          index === selected?.field ||
+          (!direction && entry.pattern)
+        )
+          paintPart(index)
+      }
+      details.querySelector('mark')?.scrollIntoView({ block: 'nearest' })
+    }
+
+    async function findText() {
+      const request = ++findRevision
+      const current = () =>
+        request === findRevision && dialog.open && find.isConnected
+      matches = null
+      if (find.value && !find.disabled) {
+        findCount.textContent = 'Searching…'
+        for (const arrow of arrows) arrow.disabled = true
+        const result = await findEntry(
+          values.map((entry) => entry.value),
+          find.value,
+          async () => {
+            await new Promise(requestAnimationFrame)
+            return current()
+          },
+        )
+        if (!current()) return
+        matches = result
+      }
+      seek()
+    }
+    find.oninput = findText
+
     function updatePager() {
       const total = results?.positions.length ?? count + 1
       const entry = position
@@ -250,6 +393,11 @@ const draftPreview = (() => {
 
     function render() {
       values = []
+      findRevision++
+      selectedPage = selected = matches = null
+      find.disabled = searching || results?.positions.length === 0
+      findCount.textContent = ''
+      for (const arrow of arrows) arrow.disabled = true
       if (query) updatePager()
       if (searching || results?.positions.length === 0) {
         details.innerHTML = searching
@@ -283,7 +431,8 @@ const draftPreview = (() => {
       details.innerHTML =
         body + '<div class="draft-copy-status" role="status"></div>'
       details.scrollTop = 0
-      details.querySelector('mark')?.scrollIntoView({ block: 'nearest' })
+      if (find.value) findText()
+      else details.querySelector('mark')?.scrollIntoView({ block: 'nearest' })
     }
 
     function step(direction) {
@@ -305,7 +454,6 @@ const draftPreview = (() => {
       render()
     }
 
-    dialog.onkeydown = null
     if (query) {
       query.oninput = async () => {
         const request = ++revision
@@ -326,23 +474,35 @@ const draftPreview = (() => {
         position = results?.positions[0] ?? position
         render()
       }
-      dialog.onkeydown = (event) => {
-        if (event.defaultPrevented || event.isComposing || event.altKey) return
-        if (event.ctrlKey || event.metaKey) {
-          if (shortcutCombination(event) === 'F') {
-            event.preventDefault()
-            query.focus()
-            query.select()
-          }
-          return
-        }
-        if (event.key === 'Escape' && query.value) {
+    }
+    dialog.onkeydown = (event) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey) return
+      if (event.ctrlKey || event.metaKey) {
+        const key = shortcutCombination(event)
+        if (key === 'F' || key === 'Shift+F') {
           event.preventDefault()
-          clear()
-        } else if (event.target === query && event.key === 'Enter') {
-          event.preventDefault()
-          step(event.shiftKey ? -1 : 1)
+          const target =
+            key === 'Shift+F' && !find.disabled ? find : query || find
+          target.focus()
+          target.select()
         }
+        return
+      }
+      if (event.key === 'Escape' && find.value && !find.disabled) {
+        event.preventDefault()
+        find.value = ''
+        findText()
+        find.focus()
+      } else if (event.key === 'Escape' && query?.value) {
+        event.preventDefault()
+        clear()
+      } else if (
+        event.key === 'Enter' &&
+        (event.target === query || event.target === find)
+      ) {
+        event.preventDefault()
+        const move = event.target === query ? step : seek
+        move(event.shiftKey ? -1 : 1)
       }
     }
 
@@ -352,8 +512,15 @@ const draftPreview = (() => {
       if (control.hasAttribute('data-draft-close')) return dialog.close()
       if (control.hasAttribute('data-draft-inactive'))
         return show(draft, heading, !inactive)
-      const { draftCopy, draftStep, draftPart, draftGroup, draftClear } =
-        control.dataset
+      const {
+        draftCopy,
+        draftStep,
+        draftPart,
+        draftGroup,
+        draftClear,
+        draftFindStep,
+      } = control.dataset
+      if (draftFindStep) return seek(Number(draftFindStep))
       if (draftStep) return step(Number(draftStep))
       if (draftGroup !== undefined || draftClear !== undefined) {
         if (draftGroup !== undefined) position = 0
@@ -361,17 +528,18 @@ const draftPreview = (() => {
       }
       if (draftPart) {
         const field = control.closest('[data-draft-field]')
-        const entry = values[Number(field.dataset.draftField)]
+        const index = Number(field.dataset.draftField)
+        const entry = visible(index)
         const count = entry.parts.length
         entry.part = (entry.part + Number(draftPart) + count) % count
-        field.querySelector('.draft-parts span').textContent =
-          `${entry.part + 1} / ${count}`
-        field.querySelector('bdi').innerHTML = partText(entry)
-        field.querySelector('dd').scrollTop = 0
-        field.querySelector('mark')?.scrollIntoView({ block: 'nearest' })
+        paintPart(index)
+          .querySelector('mark')
+          ?.scrollIntoView({ block: 'nearest' })
       } else if (draftCopy !== undefined) {
         const status = details.querySelector('.draft-copy-status')
-        const { fullCopy, parts, part } = values[Number(draftCopy)]
+        status.textContent = ''
+        const { fullCopy } = values[Number(draftCopy)]
+        const { parts, part } = visible(Number(draftCopy))
         try {
           await api.copy(fullCopy ?? parts[part])
           status.textContent =
@@ -392,6 +560,6 @@ const draftPreview = (() => {
     if (!dialog.open) dialog.showModal()
     else (query ?? dialog.querySelector('[data-draft-inactive]')).focus()
   }
-  return { fields, inactiveMetadata, search, textParts, show }
+  return { fields, inactiveMetadata, search, textParts, findEntry, show }
 })()
 if (typeof module !== 'undefined') module.exports = draftPreview

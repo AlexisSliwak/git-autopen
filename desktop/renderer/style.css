@@ -533,6 +533,93 @@ main {
 #repositories {
   width: min(540px, 90vw);
 }
+#trackedFiles[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 92vw);
+  max-height: 88vh;
+}
+#trackedFiles .modal-head {
+  margin-bottom: 0;
+  gap: 10px;
+}
+#trackedHeading {
+  flex: 1;
+}
+.tracked-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+#trackedScope {
+  width: auto;
+}
+#trackedRows {
+  margin-block: 15px;
+  overflow: auto;
+  min-height: 64px;
+  max-height: 48vh;
+  padding: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  background: var(--inset);
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+}
+.tracked-row {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: minmax(130px, 32%) 1fr;
+  gap: 16px;
+  padding: 10px;
+  font-size: 12px;
+}
+.tracked-row + .tracked-row {
+  border-top: 1px solid var(--edge);
+}
+.tracked-row bdi {
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tracked-row.conflict span {
+  color: var(--red);
+}
+#folderLocation {
+  width: min(550px, 90vw);
+}
+#locationPath {
+  font: 13px var(--mono);
+}
+#folderDrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  background: #09102788;
+}
+#folderDrop > div {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: 12px;
+  padding: 28px;
+  color: var(--ink);
+  background: var(--panel);
+  box-shadow: 0 12px 40px #030b2244;
+  font-size: 17px;
+  font-weight: 580;
+}
+#folderDrop .icon {
+  color: var(--accent);
+  width: 22px;
+  height: 22px;
+}
 .recent-entry {
   display: flex;
   align-items: center;
@@ -714,6 +801,18 @@ body.rail-hidden {
 .welcome .open-folder kbd {
   padding: 3px 6px;
   font-size: 11px;
+}
+.open-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+.open-options .link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
 }
 .welcome-notes,
 .welcome-recent {
@@ -1214,6 +1313,18 @@ input.mono {
 .backup-id [aria-expanded='true'] .glyph {
   transform: rotate(180deg);
 }
+.backup-previous {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.backup-previous code {
+  color: var(--text);
+}
 .backup-preview {
   margin-block: 8px;
   border-left: 2px solid var(--line);
@@ -1390,6 +1501,23 @@ dialog .actions {
 }
 .modal-error:empty {
   display: none;
+}
+#contextHelp {
+  width: min(610px, 90vw);
+}
+#helpTopic {
+  width: 100%;
+  font-weight: 600;
+}
+#helpText {
+  margin-top: 12px;
+  max-height: 48vh;
+  overflow: auto;
+  padding-right: 6px;
+  line-height: 1.55;
+}
+#helpText p:last-child {
+  margin-bottom: 0;
 }
 #draftPreview {
   width: min(640px, 90vw);

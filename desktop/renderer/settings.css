@@ -37,6 +37,12 @@ body.compact .settings-heading .page-title {
   width: min(310px, 100%);
   margin: 0;
 }
+#settingsReturn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
 .settings-search .glyph,
 .settings-search kbd {
   position: absolute;
@@ -318,14 +324,53 @@ p.settings-note > .icon {
   text-align: left;
 }
 #releaseNotes {
-  width: min(520px, 90vw);
+  width: min(620px, 90vw);
 }
 #releaseNotes h3 {
   color: var(--accent);
 }
+.notes-version,
+.notes-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.notes-version {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+#notesOffer:not(:empty) {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+#switchNotes[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+  text-decoration: none;
+}
+.notes-tools {
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+#notesFind {
+  flex: 1 1 190px;
+  min-width: 0;
+  font-size: inherit;
+  height: 33px;
+}
+#notesCount {
+  font-variant-numeric: tabular-nums;
+}
+#notesText mark {
+  background: var(--accent);
+  color: var(--action-ink);
+}
 #releaseNotes p {
   margin: 16px 0 0;
-  max-height: 55vh;
+  max-height: min(55vh, calc(100vh - 260px));
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -441,6 +486,10 @@ p.settings-note > .icon {
 }
 .shortcut-conflict {
   flex-basis: 100%;
+}
+.shortcut-conflict span {
+  display: block;
+  color: var(--text);
 }
 .shortcut-conflict:empty {
   display: none;

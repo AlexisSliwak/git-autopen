@@ -1,0 +1,81 @@
+.tip-summary,
+.tip-summary label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+#tipComparison[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(890px, 94vw);
+  max-height: 90vh;
+}
+#tipComparison .modal-head {
+  margin-bottom: 0;
+}
+#tipComparison section {
+  overflow: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.tip-summary {
+  justify-content: space-between;
+  padding: 4px 0 12px;
+}
+.tip-summary label,
+.tip-summary input {
+  width: auto;
+  margin: 0;
+  cursor: pointer;
+}
+.tip-warning {
+  color: var(--amber);
+  background: var(--amber-wash);
+  padding: 9px;
+  border-radius: 6px;
+}
+#tipComparison table {
+  table-layout: fixed;
+  width: 100%;
+  border-spacing: 0;
+  text-align: left;
+  line-height: 1.5;
+}
+#tipComparison th,
+#tipComparison td {
+  padding: 9px 12px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--edge);
+}
+#tipComparison th {
+  font-size: 12px;
+  font-weight: 550;
+}
+#tipComparison th:first-child {
+  width: 132px;
+}
+#tipComparison thead th {
+  position: sticky;
+  top: 0;
+  background: var(--inset);
+}
+#tipComparison code {
+  display: block;
+  font: 11px/1.5 var(--mono);
+  color: var(--muted);
+}
+#tipComparison td div {
+  white-space: pre-wrap;
+  max-height: 12lh;
+  overflow: auto;
+}
+#tipComparison .different {
+  background: var(--accent-wash);
+}
+#tipComparison .different th {
+  color: var(--accent);
+}
+#tipComparison .changes-only .matching {
+  display: none;
+}

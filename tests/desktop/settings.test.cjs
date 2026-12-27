@@ -193,6 +193,79 @@ test('remapped and unassigned shortcuts persist while reserved, duplicate and un
   assert.equal(next.data.global.shortcuts.profile, '2')
 })
 
+test('a shortcut conflict can be swapped or moved in one preferences revision', async (t) => {
+  const file = await storage(t)
+  const store = await reopen(file)
+  await store.change('global', 'channel', 'nightly')
+  await store.change('global', 'autoCheck', true)
+  await store.change('project', 'dates', 'utc', project)
+  await store.change('shortcut', 'pick', 'K')
+  const before = structuredClone(store.data)
+  const swap = (current, requested) =>
+    store.change('swapShortcuts', 'pick', {
+      owner: 'settings',
+      current,
+      requested,
+    })
+  await swap('K', ',')
+  const exchanged = structuredClone(before)
+  Object.assign(exchanged.global.shortcuts, { pick: ',', settings: 'K' })
+  assert.deepEqual((await reopen(file)).data, exchanged)
+  await swap(',', 'K')
+  assert.deepEqual((await reopen(file)).data, before)
+  await store.change('shortcut', 'pick', '')
+  await swap('', ',')
+  assert.deepEqual((await reopen(file)).data.global.shortcuts, {
+    ...before.global.shortcuts,
+    pick: ',',
+    settings: '',
+  })
+})
+
+test('invalid, stale or blocked shortcut swaps never leave one binding changed', async (t) => {
+  const file = await storage(t)
+  const store = await reopen(file)
+  await store.change('shortcut', 'pick', 'K')
+  const before = structuredClone(store.data)
+  const exchange = { owner: 'settings', current: 'K', requested: ',' }
+  const swap = (action, value) => store.change('swapShortcuts', action, value)
+  for (const [action, change] of [
+    ['unknown', exchange],
+    [['pick'], exchange],
+    ['pick', null],
+    ['pick', { ...exchange, owner: '__proto__' }],
+    ['pick', { ...exchange, owner: 'pick', requested: 'K' }],
+    ['pick', { ...exchange, current: '' }],
+    ['pick', { ...exchange, requested: 'K' }],
+    ['pick', { ...exchange, requested: '' }],
+    ['pick', { ...exchange, requested: 'X' }],
+    ['pick', { ...exchange, owner: ['settings'] }],
+    ['pick', { ...exchange, channel: 'nightly' }],
+  ])
+    await assert.rejects(swap(action, change))
+  assert.deepEqual(store.data, before)
+  assert.deepEqual((await reopen(file)).data, before)
+
+  // A live writer must not observe an intermediate clear-and-reassign.
+  await fs.mkdir(file + '.lock')
+  await fs.writeFile(
+    path.join(file + '.lock', process.pid + '-' + randomUUID()),
+    '',
+  )
+  await assert.rejects(swap('pick', exchange), /Another window/)
+  assert.deepEqual(store.data, before)
+  assert.deepEqual((await reopen(file)).data, before)
+  await fs.rm(file + '.lock', { recursive: true })
+
+  const other = await reopen(file)
+  await other.change('shortcut', 'settings', 'N')
+  await assert.rejects(swap('pick', exchange), /changed in another window/)
+  assert.deepEqual((await reopen(file)).data, other.data)
+  assert.deepEqual(store.data, other.data)
+  await assert.rejects(swap('pick', exchange), /changed/)
+  assert.deepEqual((await reopen(file)).data, other.data)
+})
+
 test('restoring shortcuts alone preserves channel, consent, and worktree preferences', async (t) => {
   const file = await storage(t)
   const store = await reopen(file)

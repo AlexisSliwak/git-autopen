@@ -5,25 +5,25 @@ const { execFileSync } = require('node:child_process')
 const { clipboard } = require('electron')
 
 const unused = 'x'.repeat(4095) + '📖 A private <note> in part two'
+const mod =
+  process.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true }
+const keyInPreview = (js, key, modifiers = {}) =>
+  js(
+    `document.activeElement.dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({ key, ...modifiers, bubbles: true, cancelable: true })}))`,
+  )
 
 async function inspectOverrides(
   { js, click, fill, expect, screenshot },
   history,
 ) {
-  const key = (key, modifiers = {}) =>
-    js(
-      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({ key, ...modifiers, bubbles: true, cancelable: true })}))`,
-    )
+  const key = (key, modifiers) => keyInPreview(js, key, modifiers)
   const status = (label) =>
     expect(
       `document.querySelector('.draft-pager').textContent.includes(${JSON.stringify(label)})`,
     )
   const query = '#draftQuery'
   await js('document.querySelector("[data-draft-step]").focus()')
-  await key(
-    'f',
-    process.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true },
-  )
+  await key('f', mod)
   await expect('document.activeElement.id==="draftQuery"')
   const first = history.overrides[0][0]
   await fill(query, first.toUpperCase())
@@ -81,6 +81,45 @@ async function inspectOverrides(
       ),
       ['draftQuery', 1, 5],
     )
+    await key('f', { ...mod, shiftKey: true })
+    await expect('document.activeElement.id==="draftFind"')
+    await fill('#draftFind', 'x')
+    await expect(
+      'document.querySelector("#draftFindCount").innerText==="1 of 4095"',
+    )
+    await key('Enter', { shiftKey: true })
+    await expect(
+      'document.querySelector("#draftFindCount").innerText==="4095 of 4095"',
+    )
+    await key('Enter', { isComposing: true })
+    await expect(
+      'document.querySelector("#draftFindCount").innerText==="4095 of 4095"',
+    )
+    await click('[data-draft-find-step="1"]')
+    await expect(
+      'document.querySelector("#draftFindCount").innerText==="1 of 4095"',
+    )
+    await fill('#draftFind', 'x📖 a')
+    await expect(
+      'document.querySelector(".draft-details mark")?.textContent==="x📖 A"',
+    )
+    assert.equal(await part(), unused.slice(4094))
+    copied = null
+    await click(copy)
+    await expect(
+      'document.querySelector(".draft-copy-status").innerText==="Copied to clipboard."',
+    )
+    assert.equal(copied, unused)
+    await fill('#draftFind', '.*')
+    await expect(
+      'document.querySelector("#draftFindCount").innerText==="No matches" && !document.querySelector(".draft-details mark")',
+    )
+    await key('Escape')
+    await expect(
+      '!document.querySelector("#draftFind").value && document.querySelector("#draftQuery").value==="<NOTE>" && document.querySelector(".draft-details mark")?.textContent==="<note>"',
+    )
+    await key('f', mod)
+    await expect('document.activeElement.id==="draftQuery"')
     clipboard.writeText = async () => {
       throw new Error('Clipboard unavailable')
     }
@@ -519,6 +558,22 @@ async function exercise({
     )
     assert.ok(preview.includes(message) && preview.includes(name))
     assert.ok(await js('!document.querySelector("#draftPreview local")'))
+    await keyInPreview(js, 'f', mod)
+    await expect(
+      'document.activeElement.id==="draftFind" && !document.querySelector("#draftQuery")',
+    )
+    await fill('#draftFind', 'NOT YET SAVED')
+    await expect(
+      'document.querySelector(".draft-details mark")?.textContent==="Not yet saved"',
+    )
+    await fill('#draftFind', '<LOCAL>')
+    await expect(
+      'document.querySelector(".draft-details mark")?.textContent==="<local>" && !document.querySelector(".draft-details local")',
+    )
+    await keyInPreview(js, 'Escape')
+    await expect(
+      'document.querySelector("#draftPreview").open && !document.querySelector(".draft-details mark")',
+    )
     await click('[data-draft-close]')
     await expect('!document.querySelector("#draftPreview").open')
     assert.match(await fresh(), /fresh edit preview/)

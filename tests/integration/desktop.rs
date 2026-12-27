@@ -119,6 +119,55 @@ fn repository_check_reports_the_first_blocker_without_signing_or_writing() {
 }
 
 #[test]
+fn tracked_files_report_is_read_only_and_independent_of_rewrite_readiness() {
+    let c = TestContext::new();
+    let list = || fields(engine(&c, &["tracked-files"]));
+    let file = c.repository.join("both.txt");
+    fs::write(&file, "first").unwrap();
+    fs::write(c.repository.join("old name"), "rename me").unwrap();
+    fs::write(c.repository.join("removed"), "later deleted").unwrap();
+    c.git_ok(["add", "--all"]);
+    let head = c.commit("first", MATCHING, MATCHING);
+    fs::write(c.repository.join("untracked"), "ignored").unwrap();
+    assert_eq!(list(), ["0"]);
+    c.git_ok(["mv", "old name", "new name"]);
+    fs::write(&file, "staged").unwrap();
+    c.git_ok(["add", "both.txt"]);
+    fs::write(&file, "in progress").unwrap();
+    fs::remove_file(c.repository.join("removed")).unwrap();
+    let before = c.all_objects();
+    let index = c.repository.join(".git/index");
+    let staged = fs::read(&index).unwrap();
+    let marker = c.repository.join(".git/CHERRY_PICK_HEAD");
+    fs::write(&marker, format!("{head}\n")).unwrap();
+    assert_eq!(
+        list(),
+        [
+            "0",
+            "both",
+            "Staged and unstaged modifications",
+            r#""both.txt""#,
+            "staged",
+            "Staged rename",
+            r#""old name" → "new name""#,
+            "unstaged",
+            "Unstaged deletion",
+            r#""removed""#,
+        ]
+    );
+    assert_refused(
+        &engine(&c, &["check-repository"]),
+        "cherry-pick is in progress",
+    );
+    fs::remove_file(marker).unwrap();
+    assert_refused(&engine(&c, &["check-repository"]), "commit or stash");
+    assert_eq!(fs::read(index).unwrap(), staged);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "in progress");
+    assert_eq!(c.all_objects(), before);
+    c.assert_unpublished(&head);
+}
+
+#[test]
 fn reviewed_plan_is_bound_to_profile_branch_tip_and_counts() {
     let context = TestContext::configured("author");
     let old = context.commit("before preview", MATCHING, MATCHING);
@@ -453,6 +502,10 @@ fn electron_switches_between_matching_folder_names_without_reordering_recent_his
 #[test]
 fn electron_workspace_protects_drafts_and_review_state() {
     let c = TestContext::configured("author");
+    for i in 0..27 {
+        fs::write(c.repository.join(format!("file-{i}.txt")), "original").unwrap();
+    }
+    c.git_ok(["add", "--all"]);
     let original = c.commit("Workspace draft source", MATCHING, MATCHING);
     let objects = c.all_objects();
     window(&c)
@@ -715,6 +768,12 @@ fn desktop_selection_supports_linked_worktrees_and_bare_repositories() {
         assert_eq!(listing[0], tip);
         assert_eq!(listing[1], format!("refs/heads/{branch}"));
         assert_eq!(listing[3], (directory == &bare).to_string());
+        let status = fields(
+            desktop(&context, directory)
+                .args(["tracked-files", id])
+                .run(),
+        );
+        assert_eq!(status, [if directory == &bare { "bare" } else { "0" }]);
         let plan = fields(desktop(&context, directory).args(["preview", id]).run());
         assert_eq!(plan[0], format!("refs/heads/{branch}"));
         assert_eq!(plan[1], tip);

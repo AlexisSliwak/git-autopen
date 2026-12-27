@@ -201,6 +201,16 @@ const signingKeys = (() => {
       (item) => item.count && item[field].toLowerCase() === lower,
     )
   }
+  function similarIdentities(options, draft) {
+    const name = draft.name.toLowerCase()
+    const email = draft.email.toLowerCase()
+    return options.filter(
+      (item) =>
+        item.count &&
+        (item.name.toLowerCase() === name ||
+          item.email.toLowerCase() === email),
+    )
+  }
   function sources(keys, history) {
     const options = new Map()
     function add({ name, email, count }, source) {
@@ -232,6 +242,15 @@ const signingKeys = (() => {
     return /^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$/.test(hex)
       ? hex.toUpperCase()
       : ''
+  }
+  // Both values are complete normalized public fingerprints. Compare only
+  // like formats, keeping the original case of each SSH character.
+  function fingerprintDifferences(left, right) {
+    const positions = []
+    if (left.length === right.length)
+      for (let i = 0; i < left.length; i++)
+        if (left[i] !== right[i]) positions.push(i)
+    return positions
   }
   function profileChanges(draft, original) {
     if (!original || draft.conflict) return []
@@ -302,21 +321,28 @@ const signingKeys = (() => {
       item.fingerprint.includes(isSSH(item) ? word : upper) ||
       metadata().includes(lower)
   }
+  const identityText = new WeakMap()
   function search(items, query) {
     const term = query.trim()
     if (!term || !items.length) return items
     if (!items[0].fingerprint) {
       const lower = term.toLowerCase()
-      return items.filter(
-        (item) =>
-          item.name.toLowerCase().includes(lower) ||
-          item.email.toLowerCase().includes(lower) ||
-          item.source.toLowerCase().includes(lower) ||
-          (lower.includes('<') &&
-            (item.name + ' <' + item.email + '>')
-              .toLowerCase()
-              .includes(lower)),
-      )
+      const words = lower.split(/\s+/, 17)
+      const terms = words.length > 16 ? [lower] : words
+      return items.filter((item) => {
+        let text = identityText.get(item)
+        if (!text) {
+          text = (
+            item.name +
+            ' <' +
+            item.email +
+            '>\n' +
+            item.source
+          ).toLowerCase()
+          identityText.set(item, text)
+        }
+        return terms.every((word) => text.includes(word))
+      })
     }
     const words = /^[a-f0-9]{8,}$/i.test(primaryDigits(term))
       ? [term]
@@ -352,8 +378,10 @@ const signingKeys = (() => {
     matchCounts,
     matchDetails,
     relatedIdentities,
+    similarIdentities,
     profileChanges,
     fingerprint,
+    fingerprintDifferences,
     source,
     keyFilters,
     search,
@@ -380,11 +408,15 @@ function identityPicker() {
   const history = historyWorkspace.identities(model.draft.match)
   let list = signingIdentities.get(model.draft)
   if (!list || list.history !== history || list.keys !== model.keys) {
-    const names = new Set(),
-      emails = new Set()
+    const names = new Map(),
+      emails = new Map()
+    const count = (map, text) => {
+      const key = text.toLowerCase()
+      map.set(key, (map.get(key) || 0) + 1)
+    }
     for (const { name, email } of history) {
-      names.add(name.toLowerCase())
-      emails.add(email.toLowerCase())
+      count(names, name)
+      count(emails, email)
     }
     list = {
       initial: list?.initial,
@@ -466,11 +498,11 @@ function identityMatches() {
   const breakdown = counts
     ? `<span class="match-counts" title="Either counts each commit once, even when both roles match.">Author ${counts.author.toLocaleString()} · Committer ${counts.committer.toLocaleString()} · Either ${counts.either.toLocaleString()}</span>`
     : ''
-  const sameEmail = !count && emails.has(d.email.toLowerCase())
-  const sameName = !count && !sameEmail && names.has(d.name.toLowerCase())
+  const sameEmail = emails.get(d.email.toLowerCase()) > (count ? 1 : 0)
+  const sameName = names.get(d.name.toLowerCase()) > (count ? 1 : 0)
   const nearby =
     sameEmail || sameName
-      ? `<button type="button" class="link" data-signing="${sameEmail ? 'email' : 'name'}" aria-haspopup="dialog">Compare similar identities</button>`
+      ? `<button type="button" class="link" data-signing="${count ? 'similar' : sameEmail ? 'email' : 'name'}" aria-haspopup="dialog">Compare similar identities</button>`
       : ''
   return `<span class="match-total"><strong class="${count ? 'match-some' : 'match-none'}">${count.toLocaleString()} loaded commit${count === 1 ? '' : 's'} match${count === 1 ? 'es' : ''}</strong>
   ${counts ? '<button type="button" class="link" data-signing="matches" aria-haspopup="dialog">Inspect matches</button>' : ''}</span>
@@ -497,11 +529,16 @@ function refreshSigningFields(field) {
   const form = field.form
   if (field.id === 'fingerprint') {
     form.querySelector('#localKey').value = currentKey()?.fingerprint || ''
-    form.querySelector('[data-signing=compare]').hidden =
-      !signingKeys.fingerprint(field.value, signerIsSSH())
+    form.querySelector('[data-signing=compare]').textContent =
+      fingerprintAction()
   }
   form.querySelector('#keyInfo').innerHTML = keyInformation()
   form.querySelector('#identityMatches').innerHTML = identityMatches()
+}
+function fingerprintAction() {
+  return signingKeys.fingerprint(model.draft.fingerprint, signerIsSSH())
+    ? 'Compare fingerprint'
+    : 'Find by fingerprint'
 }
 function useSigningKey(key, automatic = false) {
   const d = model.draft
@@ -790,7 +827,7 @@ function signingFields() {
     ${ssh && data?.sshProgram ? `<details class="agent-hint"><summary>OpenSSH and agent status${issue && available.length ? ' · Check agent' : ''}</summary><p class="hint trusted-program">${escape(data.sshProgram)}</p>${issue && available.length ? `<p class="key-warning">${escape(issue)}</p>` : ''}<p class="hint">Use your agent for passphrases and security keys. After unlocking it, choose Find local keys.</p></details>` : ''}
     <div class="key-meta">
       <div><div class="signing-label"><label for="fingerprint">${ssh ? 'SSH fingerprint' : 'Primary key fingerprint'}</label>
-      <button type="button" class="link" data-signing="compare" aria-haspopup="dialog" ${signingKeys.fingerprint(d.fingerprint, ssh) ? '' : 'hidden'}>Compare fingerprint</button></div>
+      <button type="button" class="link" data-signing="compare" aria-haspopup="dialog">${fingerprintAction()}</button></div>
       <input class="mono" id="fingerprint" name="fingerprint" required aria-describedby="keyInfo" maxlength="256" ${ssh ? 'readonly' : ''} placeholder="${ssh ? 'Select a public key above' : '40 or 64 hexadecimal characters'}" value="${escape(d.fingerprint)}" autocomplete="off" spellcheck="false"></div>
       ${ssh ? '' : `<div><label for="programMode">GnuPG executable</label><div class="keyline"><select id="programMode" name="mode">${options.map(([value, label]) => `<option value="${value}" ${d.mode === value ? 'selected' : ''}>${escape(label)}</option>`).join('')}</select>${button('program', 'Browse…', null)}</div><p class="hint trusted-program">${escape(hint[d.mode])}</p>${otherProgram ? '<p class="key-warning">The listed GnuPG path differs from this selection. Choose Find local keys to refresh it.</p>' : ''}</div>`}
     </div><div id="keyInfo">${keyInformation()}</div>
@@ -865,7 +902,8 @@ function signingControl(button) {
       review: model.repo.profile
         ? 'Review profile edits'
         : 'Review identity edits',
-      compare: 'Compare fingerprint',
+      compare: fingerprintAction(),
+      similar: 'Compare similar identities',
       matches: 'Loaded identity matches',
       userIds: 'Choose an OpenPGP user ID',
     }[kind] || (key ? 'Choose a local signing key' : 'Choose a commit identity')
@@ -1090,7 +1128,14 @@ function compareFingerprint(dialog) {
   dialog.insertAdjacentHTML(
     'beforeend',
     `<div class="signing-compare">
-    <p class="compare-label">Fingerprint in this draft</p><code>${escape(id)}</code>
+    ${
+      id
+        ? `<div class="compare-label">
+      <strong>Fingerprint in this draft</strong>
+      <button id="copyDraftFingerprint" type="button" class="link">${icon('copy')}Copy fingerprint</button>
+    </div><code id="draftFingerprint">${escape(id)}</code><p id="fingerprintFeedback" role="status"></p>`
+        : '<p>Find a local key by its full fingerprint. Choose a match to add it to this draft.</p>'
+    }
     <label for="trustedFingerprint">Fingerprint from a trusted source</label>
     <input id="trustedFingerprint" class="mono" autocomplete="off" spellcheck="false" maxlength="256" autofocus placeholder="SSH or OpenPGP primary fingerprint">
     <p id="fingerprintResult" role="status"></p>
@@ -1101,6 +1146,18 @@ function compareFingerprint(dialog) {
   const input = dialog.querySelector('input')
   const result = dialog.querySelector('#fingerprintResult')
   const choice = dialog.querySelector('#fingerprintChoice')
+  const draft = dialog.querySelector('#draftFingerprint')
+  const feedback = dialog.querySelector('#fingerprintFeedback')
+  dialog
+    .querySelector('#copyDraftFingerprint')
+    ?.addEventListener('click', async () => {
+      try {
+        await api.copy(id)
+        if (dialog.open) feedback.textContent = 'Fingerprint copied.'
+      } catch (error) {
+        if (dialog.open) feedback.textContent = error.message
+      }
+    })
   input.addEventListener('input', () => {
     const value = input.value.trim()
     const expected =
@@ -1108,23 +1165,42 @@ function compareFingerprint(dialog) {
       signingKeys.fingerprint(value, false)
     choice.hidden = true
     choice.replaceChildren()
-    result.className = !value
-      ? ''
-      : expected && expected === id
-        ? 'match-some'
-        : 'match-none'
+    if (draft) {
+      feedback.textContent = ''
+      draft.textContent = id
+    }
+    result.className =
+      !value || (!id && expected)
+        ? ''
+        : expected && expected === id
+          ? 'match-some'
+          : 'match-none'
     result.textContent = !value
       ? ''
       : !expected
         ? 'Enter the full SSH SHA256 fingerprint or OpenPGP primary fingerprint.'
         : expected === id
           ? 'Full fingerprints match. Use Test signing to check local access.'
-          : 'Fingerprints differ.'
+          : id
+            ? 'Fingerprints differ.'
+            : ''
     if (!expected || expected === id) return
+    const differences = signingKeys.fingerprintDifferences(id, expected)
+    if (differences.length) {
+      draft.innerHTML = [...id]
+        .map((digit, i) =>
+          differences.includes(i)
+            ? `<mark>${escape(digit)}</mark>`
+            : escape(digit),
+        )
+        .join('')
+      result.textContent += ` First difference at character ${differences[0] + 1}. ${differences.length} of ${id.length} differ.`
+    }
     const matching = model.keys?.keys.find(
       (key) => key.fingerprint === expected,
     )
     if (!matching) {
+      result.className = 'match-none'
       result.textContent += expected.startsWith('SHA256:')
         ? ' No matching SSH key in this list. Unlock your agent and refresh, or choose the matching .pub file.'
         : ' No matching OpenPGP key in this list. Check the GnuPG executable and refresh.'
@@ -1170,14 +1246,17 @@ function signingResults(dialog, kind) {
     )
     items = options.filter(({ name, email }) => ids.has(name + '\0' + email))
   }
+  if (kind === 'similar') items = signingKeys.similarIdentities(options, d)
   const prompt = keys
     ? 'Fingerprint, user ID, comment or source'
-    : 'Search by name, email or source'
+    : 'Name, email or source'
   const help = keys
     ? 'Check the full fingerprint against a trusted copy.'
-    : kind === 'name' || kind === 'email'
-      ? 'Compare spelling and case. Choosing a result fills both fields exactly.'
-      : 'Fills both fields exactly. Counts reflect the loaded history and match rule.'
+    : kind === 'similar'
+      ? 'Loaded identities sharing a name or email. Choosing one fills both fields exactly.'
+      : kind === 'name' || kind === 'email'
+        ? 'Compare spelling and case. Choosing a result fills both fields exactly.'
+        : 'Fills both fields exactly. Counts reflect the loaded history and match rule.'
   const scopes =
     filters.length > 1
       ? `<select id="keyFilter" aria-label="Filter local signing keys">${filters
@@ -1224,6 +1303,11 @@ function signingResults(dialog, kind) {
         item.email.toLowerCase() === d.email.toLowerCase()
       )
         source += ' · Different capitalization'
+      else if (kind === 'similar' && !selected)
+        source +=
+          item.name.toLowerCase() === d.name.toLowerCase()
+            ? ' · Different email'
+            : ' · Different name'
     }
     return `<div id="signingOption-${i}" data-choice="${i}" role="option" aria-posinset="${i + 1}" aria-setsize="${hits.length}" aria-disabled="${!!item.issue}" aria-selected="${i === index}">
       <div><strong><bdi>${escape(label)}</bdi></strong>${selected ? '<span class="signing-current">In draft</span>' : ''}</div>

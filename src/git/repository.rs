@@ -13,7 +13,7 @@ pub(super) struct Repository {
     root: PathBuf,
     git_dir: PathBuf,
     common_dir: PathBuf,
-    bare: bool,
+    pub(super) bare: bool,
     identity: String,
 }
 

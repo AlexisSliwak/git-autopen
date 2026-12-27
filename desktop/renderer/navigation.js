@@ -85,7 +85,31 @@ function contextActions() {
   const add = (label, graphic, hint, open, kind = 'Workspace', keywords = '') =>
     items.push({ label, graphic, hint, open, kind, keywords })
 
+  add(
+    'Open by path',
+    'folder-open',
+    shortcutOwner('L') ? 'Enter a folder path' : shortcutLabel('L'),
+    actions.location,
+    'Workspace',
+    'paste repository folder directory',
+  )
+  add(
+    'Help for this view',
+    'book-open',
+    'F1',
+    actions.contextHelp,
+    'Workspace',
+    'guide instructions quick help',
+  )
   if (model.page === 'history') {
+    if (content.querySelector('#selectionTools:enabled option[value=paste]'))
+      add(
+        'Paste commit IDs',
+        'list-checks',
+        'Add loaded commits by ID or copied summary',
+        historyWorkspace.pasteSelection,
+        'History',
+      )
     const controls = [
       [
         'filters',
@@ -115,6 +139,12 @@ function contextActions() {
       ['previousMatch', 'Previous matching commit', 'up', 'Shift+F3'],
       ['nextMatch', 'Next matching commit', 'down', 'F3'],
       [
+        'findOlder',
+        'Find older matches',
+        'down',
+        'Search up to ten more pages',
+      ],
+      [
         'selectMatches',
         'Select matching commits',
         'list-checks',
@@ -141,6 +171,12 @@ function contextActions() {
       ['copySelection', 'Copy selected commit IDs', 'copy', 'Full IDs'],
       ['compare', 'Compare selected commits', 'diff', 'Open changes'],
       ['comparePin', 'Compare with pinned commit', 'diff', 'Open changes'],
+      [
+        'compareDetails',
+        'Compare commit details',
+        'commit',
+        'Inspect messages, people, dates and trees',
+      ],
       ['files', 'Show commit changes', 'diff', 'Inspect patch'],
       ['copyId', 'Copy commit ID', 'copy', 'Full ID of focused commit'],
       ['copyMessage', 'Copy commit message', 'copy', 'Full message'],
@@ -180,6 +216,14 @@ function contextActions() {
         )
   }
   if (model.repo) {
+    add(
+      'Tracked changes',
+      'list-checks',
+      'Inspect staged, unstaged and conflicted paths',
+      actions.trackedFiles,
+      'Workspace',
+      'index unmerged status worktree modified files',
+    )
     add(
       'Check repository',
       'list-checks',

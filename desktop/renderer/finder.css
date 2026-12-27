@@ -294,6 +294,15 @@
   white-space: nowrap;
   color: var(--ink);
 }
+.origin-nav {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: 6px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 #finder .line-authors button[tabindex='0'] {
   color: var(--accent);
   background: var(--accent-wash);

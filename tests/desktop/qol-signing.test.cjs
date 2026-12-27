@@ -1,6 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const signing = require('../../desktop/renderer/signing.js')
+const review = require('../../desktop/renderer/signing-review.js')
 
 const name = 'Ana Rivera'
 const email = 'ana@example.test'
@@ -118,6 +119,90 @@ test('identity suggestions can find spelling variants without granting an exact 
     signing.matchCounts(history, 'ANA RIVERA', 'Ana@example.test'),
     undefined,
   )
+})
+
+test('identity search combines name, email and source terms without mixing people', () => {
+  const options = signing.sources({ name, email, keys: [] }, [
+    { name, email, count: 5 },
+    { name, email: 'work@example.test', count: 2 },
+    { name: 'Anita', email: 'anita@elsewhere.test', count: 2 },
+  ])
+  assert.deepEqual(signing.search(options, 'GIT rivera ana@'), [options[0]])
+  assert.deepEqual(signing.search(options, 'loaded WORK@ ANA'), [options[1]])
+  assert.deepEqual(signing.search(options, 'ANA <work@example.test>'), [
+    options[1],
+  ])
+  assert.deepEqual(signing.search(options, 'work@ anita'), [])
+  assert.deepEqual(signing.search(options, 'ana .*'), [])
+  assert.deepEqual(signing.search(options, 'ana '.repeat(18)), [])
+})
+
+test('similar loaded identities remain visible when the draft already matches one', () => {
+  const options = signing.sources(
+    { name, email: 'git-only@example.test', keys: [] },
+    [
+      { name, email, count: 4 },
+      { name, email: 'other@example.test', count: 3 },
+      { name: 'Anita', email: 'ANA@example.test', count: 2 },
+      { name: 'ana rivera', email, count: 1 },
+      { name: 'Anna', email: 'anna@example.test', count: 1 },
+    ],
+  )
+  assert.deepEqual(
+    signing.similarIdentities(options, { name, email }),
+    options.slice(1, 5),
+  )
+  assert.deepEqual(
+    signing.similarIdentities(options, { name: 'Other', email: 'x@test' }),
+    [],
+  )
+})
+
+test('fingerprint differences use normalized full OpenPGP digits and retain SSH case', () => {
+  const left = signing.fingerprint('0x' + 'abcd '.repeat(10), false)
+  const compare = (right) =>
+    signing.fingerprintDifferences(left, signing.fingerprint(right, false))
+  assert.deepEqual(compare('ABCD'.repeat(10)), [])
+  assert.deepEqual(compare('bbcD ' + 'AbCD '.repeat(8) + ' ABcf'), [0, 39])
+  assert.deepEqual(compare('a'.repeat(64)), [])
+  assert.deepEqual(compare('abc'), [])
+  const ssh = 'SHA256:' + 'A'.repeat(43)
+  assert.deepEqual(
+    signing.fingerprintDifferences(ssh, ssh.slice(0, -1) + 'a'),
+    [49],
+  )
+})
+
+test('a signing checklist filters original IDs without mutating the reviewed decisions', () => {
+  const changes = Object.freeze(
+    Array.from({ length: 102 }, (_, i) =>
+      Object.freeze({
+        action: i % 2 ? 'sign' : 'replace',
+        id: 'abc' + i.toString(16).padStart(61, '0'),
+      }),
+    ),
+  )
+  const viewed = new Set([changes[0].id, changes[50].id, changes[101].id])
+  assert.deepEqual(
+    review.filter(changes, '', ' ABC ', viewed),
+    changes.filter((_, i) => ![0, 50, 101].includes(i)),
+  )
+  assert.deepEqual(
+    review.filter(changes, 'replace', '', viewed),
+    changes.filter((_, i) => !(i % 2) && i !== 0 && i !== 50),
+  )
+  assert.deepEqual(review.filter(changes, '', changes[0].id, viewed), [])
+  assert.deepEqual(review.filter(changes, '', changes[0].id), [changes[0]])
+  assert.deepEqual(review.filter(changes, '', ''), changes)
+})
+
+test('signing review jumps require a whole position in the filtered result', () => {
+  assert.equal(review.targetIndex('001', 50), 0)
+  assert.equal(review.targetIndex(' 51 ', 51), 50)
+  assert.equal(review.targetIndex('40000', 40000), 39999)
+  assert.equal(review.targetIndex('1', 0), -1)
+  for (const value of ['', '0', '-2', '2.5', '+1', '0x1', '2e1', '52', '1 2'])
+    assert.equal(review.targetIndex(value, 51), -1)
 })
 
 test('local key filters distinguish signing sources, public copies and exact OpenPGP emails', () => {

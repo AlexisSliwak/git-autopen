@@ -2,12 +2,14 @@
 .edit-scope,
 .edit-stepper,
 #overrideNote,
+.scope-actions,
 .order-tools,
 .split-actions,
 .split-count,
 .split-paging,
 .impact-pages,
 .impact-tools,
+.impact-progress,
 .impact-count {
   display: flex;
   flex-wrap: wrap;
@@ -94,6 +96,7 @@
   border-top: 1px solid var(--faint);
 }
 .scope-row .scope-override,
+.scope-actions .button.mini,
 .scope-row .button.mini {
   padding: 4px 6px;
 }
@@ -121,6 +124,14 @@
   flex: 1;
   overflow: hidden;
   white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#scopeResults small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 #scopeResults .scope-override {
@@ -155,6 +166,14 @@
 .order-tools {
   justify-content: space-between;
   margin-top: 14px;
+}
+.structure-steps {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+}
+.structure-steps .icon-button:disabled {
+  opacity: 0.35;
 }
 #editForm .structure-issue + .edit-field {
   margin-top: 12px;
@@ -303,8 +322,21 @@
 .review-skipped {
   margin-bottom: 12px;
 }
-.impact-list [data-h='editImpact'] {
+.impact-progress {
+  gap: 5px 15px;
+  margin-top: 8px;
+}
+.impact-progress span:last-child {
   margin-left: auto;
+}
+.impact-list .edit-checkbox {
+  margin-left: auto;
+  font-size: 12px;
+}
+.impact-list .edit-checkbox:has(:checked) {
+  color: var(--green);
+}
+.impact-list [data-h='editImpact'] {
   padding: 4px 8px;
 }
 .impact-count {

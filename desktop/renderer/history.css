@@ -1028,6 +1028,51 @@
   background: var(--panel);
   font-size: 12px;
 }
+#pasteSelection {
+  width: min(520px, 90vw);
+}
+#pasteIds {
+  display: block;
+  width: 100%;
+  padding: 10px;
+  font: 12px/1.6 var(--mono);
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  resize: vertical;
+  max-height: 36vh;
+}
+#pasteIds[aria-invalid] {
+  border-color: var(--red);
+}
+#pasteIds[aria-invalid] + #pasteStatus {
+  color: var(--red);
+}
+#pasteStatus {
+  color: var(--ink);
+  margin-bottom: 8px;
+  font-variant-numeric: tabular-nums;
+}
+#pasteSelection ul {
+  margin: 0;
+  padding: 0;
+}
+#pasteSelection li {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  font-size: 12px;
+  padding: 4px 0;
+}
+#pasteSelection code {
+  color: var(--muted);
+  font: 11px var(--mono);
+}
+#pasteSelection bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .blob-view:focus-visible {
   outline: 1px solid var(--accent);
 }

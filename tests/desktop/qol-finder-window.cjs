@@ -341,6 +341,35 @@ async function exerciseFinder({
   await openLocation('timeline.ts:2')
   assert.equal(await value('#blobLine'), '2')
   await copy('#copyLocation', 'timeline.ts:2')
+  // The same two commits alternate across four blocks. Navigate by block
+  // without leaving Files, changing the source or loading another page.
+  await click('#blameFile')
+  await idle()
+  const block = () => js('document.querySelector("#originBlock").textContent')
+  assert.equal(await block(), 'Block 2 / 4')
+  const origin = () =>
+    js('document.querySelector("#copyOrigin code").textContent')
+  const first = await origin()
+  const activeOrigin = '.line-authors [tabindex="0"]'
+  await key(activeOrigin, ']')
+  assert.equal(await value('#blobLine'), '3')
+  assert.equal(await block(), 'Block 3 / 4')
+  assert.notEqual(await origin(), first)
+  assert.equal(await js('document.activeElement.dataset.line'), '3')
+  await click('[data-block-step="1"]')
+  assert.equal(await block(), 'Block 4 / 4')
+  assert.equal(await origin(), first)
+  await fits()
+  await shot('finder-origin-blocks-small')
+  await key('.blob-view', ']')
+  assert.equal(await block(), 'Block 1 / 4')
+  assert.equal(await value('#blobLine'), '1')
+  await key('.blob-view', '[')
+  assert.equal(await block(), 'Block 4 / 4')
+  await click('[data-block-step="-1"]')
+  assert.equal(await value('#blobLine'), '3')
+  await key('#blobFind', ']')
+  assert.equal(await value('#blobLine'), '3')
   await click('#folderUp')
   assert.equal(await value('#jumpQuery'), '')
   assert.equal(
@@ -452,6 +481,7 @@ async function exerciseFinder({
   await goLine(405)
   await click('#blameFile')
   await idle()
+  assert.equal(await js('document.querySelector("#originBlock")'), null)
   assert.equal(
     await js('document.querySelectorAll(".line-authors button").length'),
     400,

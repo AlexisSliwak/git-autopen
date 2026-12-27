@@ -22,6 +22,7 @@ const builtInShortcuts = {
   K: 'Actions',
   F: 'Find',
   'Shift+O': 'Switch repository',
+  L: 'Open by path',
 }
 const optionNames = {
   match: [
@@ -272,6 +273,14 @@ function updateStatus(update = model.update) {
 let beforeCheck
 function refreshStatus(status, previous) {
   const update = model.update
+  const notes = document.querySelector('#releaseNotes[open]')
+  if (
+    notes &&
+    (previous?.channel !== update.channel ||
+      previous?.available?.version !== update.available?.version ||
+      previous?.available?.notes !== update.available?.notes)
+  )
+    refreshNoteControls(notes)
   const policy = document.querySelector('#updatePolicy')
   const summary = updatePolicy(update.permissions)
   if (policy.textContent !== summary) policy.textContent = summary
@@ -329,19 +338,136 @@ function refreshStatus(status, previous) {
     ;(target || status).focus({ preventScroll: true })
   }
 }
+function releaseNoteSource({ update, runningNotes }, offered) {
+  const { version, running, available, channel } = update
+  const hasOffer =
+    available &&
+    (available.version.includes('-nightly.') ? 'nightly' : 'stable') === channel
+  if (offered && !hasOffer) return null
+  return {
+    title:
+      'Git Autopen ' +
+      labelChannel(offered ? channel : running) +
+      ' · v' +
+      (offered ? available.version : version),
+    text: offered ? available.notes : runningNotes,
+    other: !hasOffer
+      ? ''
+      : offered
+        ? 'View running v' + version
+        : 'View offered v' + available.version,
+  }
+}
+function releaseNoteMatch(text, query, position = 0) {
+  const term = query.trim()
+  if (!term) return { count: 0 }
+  const pattern = new RegExp(term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu')
+  const hits = [...text.matchAll(pattern)]
+  const count = hits.length
+  if (!count) return { count }
+  const index = ((position % count) + count) % count
+  const start = hits[index].index
+  return { count, index, start, end: start + hits[index][0].length }
+}
+function findNote(dialog, step = 0) {
+  const query = dialog.querySelector('#notesFind').value.trim()
+  const body = dialog.querySelector('#notesText')
+  const text = body.textContent
+  const position = step ? Number(body.dataset.index) + step : 0
+  const { count, index, start, end } = releaseNoteMatch(text, query, position)
+  body.dataset.index = index ?? 0
+  dialog.querySelector('#notesCount').textContent = !query
+    ? ''
+    : count
+      ? `${index + 1} of ${count}`
+      : 'No matches'
+  for (const control of dialog.querySelectorAll('[data-notes-step]'))
+    control.disabled = count < 2
+  if (!count) {
+    body.textContent = text
+    body.scrollTop = 0
+    return
+  }
+  // Render one hit as inert text, even for a release containing markup or
+  // thousands of occurrences of a single character.
+  const mark = document.createElement('mark')
+  mark.textContent = text.slice(start, end)
+  body.replaceChildren(text.slice(0, start), mark, text.slice(end))
+  mark.scrollIntoView({ block: 'nearest' })
+}
+// A background check can withdraw or replace an offer while the user is
+// reading it. Only an explicit version switch should change the document.
+function refreshNoteControls(dialog) {
+  const offered = dialog.dataset.offered === 'true'
+  const source = releaseNoteSource(model, offered)
+  const stale =
+    offered &&
+    (!source ||
+      dialog.querySelector('#notesVersion').textContent !== source.title ||
+      dialog.querySelector('#notesText').textContent !== source.text)
+  dialog.querySelector('#notesOffer').textContent = stale
+    ? 'The update offer changed. These notes are for the version shown above.'
+    : ''
+  const label = source?.other ?? 'View running v' + model.update.version
+  const toggle = dialog.querySelector('#switchNotes')
+  toggle.hidden = !label && document.activeElement !== toggle
+  toggle.ariaDisabled = String(!label)
+  toggle.textContent = label || 'Offer unavailable'
+}
+function displayNotes(dialog, offered) {
+  const source = releaseNoteSource(model, offered)
+  if (!source) return
+  dialog.dataset.offered = offered
+  dialog.querySelector('#notesVersion').textContent = source.title
+  dialog.querySelector('#notesText').textContent = source.text
+  if (
+    !source.other &&
+    document.activeElement === dialog.querySelector('#switchNotes')
+  )
+    dialog.querySelector('#notesFind').focus()
+  refreshNoteControls(dialog)
+  findNote(dialog)
+}
 function showNotes(offered) {
-  const { version, running, available, channel } = model.update
   const dialog = document.querySelector('#releaseNotes')
-  if (offered && !available) return
-  dialog.querySelector('h3').textContent =
-    'Git Autopen ' +
-    labelChannel(offered ? channel : running) +
-    ' · v' +
-    (offered ? available.version : version)
-  dialog.querySelector('p').textContent = offered
-    ? available.notes
-    : model.runningNotes
+  if (offered && !releaseNoteSource(model, true)) return
+  dialog.querySelector('#notesFind').value = ''
+  displayNotes(dialog, offered)
   dialog.showModal()
+}
+function setupNotes(dialog) {
+  const input = dialog.querySelector('#notesFind')
+  const toggle = dialog.querySelector('#switchNotes')
+  dialog
+    .querySelector('.notes-version')
+    .insertAdjacentHTML('afterend', '<div id="notesOffer" role="status"></div>')
+  toggle.onblur = () => {
+    if (toggle.ariaDisabled === 'true') toggle.hidden = true
+  }
+  toggle.onclick = () => {
+    if (toggle.ariaDisabled !== 'true')
+      displayNotes(dialog, dialog.dataset.offered !== 'true')
+  }
+  for (const control of dialog.querySelectorAll('[data-notes-step]'))
+    control.onclick = () => findNote(dialog, Number(control.dataset.notesStep))
+  input.oninput = () => findNote(dialog)
+  dialog.onkeydown = (event) => {
+    if (event.isComposing || event.altKey) return
+    if (shortcutCombination(event) === 'F' && !shortcutOwner('F')) {
+      event.preventDefault()
+      input.focus()
+      input.select()
+    } else if (event.ctrlKey || event.metaKey) return
+    else if (event.target === input && event.key === 'Enter') {
+      event.preventDefault()
+      findNote(dialog, event.shiftKey ? -1 : 1)
+    } else if (event.key === 'Escape' && input.value) {
+      event.preventDefault()
+      input.value = ''
+      findNote(dialog)
+      input.focus()
+    }
+  }
 }
 function updateSettings() {
   const { running, version, channel } = model.update
@@ -418,19 +544,24 @@ function lookupShortcut(event) {
 
 // A duplicate can be corrected in place. The main process still validates
 // each write against the latest preferences from both channels.
-function assignShortcut(binding, key) {
+function assignShortcut(binding, key, swap) {
   const target = content.querySelector('[data-binding="' + binding + '"]')
   if (!target || model.busy) return
   target.focus({ preventScroll: true })
   const owner = key && shortcutOwner(key)
-  if (owner && owner !== binding) {
+  if (!swap && owner && owner !== binding) {
     const row = target.closest('.setting-row')
+    const current = model.preferences.global.shortcuts[binding]
+    const effect = current
+      ? commandNames[owner] + ' will use ' + shortcutLabel(current) + '.'
+      : commandNames[owner] + ' will become unassigned.'
     row.querySelector('.shortcut-conflict').innerHTML =
       escape(
         shortcutLabel(key) + ' is already in use by ' + commandNames[owner],
       ) +
       '. ' +
-      shortcutLink(owner)
+      shortcutLink(owner) +
+      `<span>${escape(effect)} <button type="button" class="link" data-swap-binding="${binding}" data-owner="${owner}" data-current="${escape(current)}" data-requested="${escape(key)}">${current ? 'Swap shortcuts' : 'Move shortcut here'}</button></span>`
     row.scrollIntoView({ block: 'nearest' })
     return
   }
@@ -444,7 +575,12 @@ function assignShortcut(binding, key) {
     )
   )
     filter.value = ''
-  return editSettings('preferences', 'shortcut', binding, key)
+  return editSettings(
+    'preferences',
+    swap ? 'swapShortcuts' : 'shortcut',
+    binding,
+    swap ?? key,
+  )
 }
 function shortcutSettings() {
   const commands = shortcutCommands(model.preferences)
@@ -548,6 +684,10 @@ function currentDiagnostics() {
 function visibleDiagnostics() {
   return currentDiagnostics().text
 }
+function supportSummary({ running, version, channel }, shown = '') {
+  const build = `Git Autopen ${labelChannel(running)} v${version} · Update channel ${labelChannel(channel)}`
+  return shown ? build + '\n\n' + shown : build
+}
 function diagnosticActions({ actions, action }) {
   return htmlOptions(
     [['', 'All actions'], ...actions.map((name) => [name, name])],
@@ -606,6 +746,7 @@ function diagnosticReport({
   return `${context}<pre class="diagnostic-log" tabindex="0" aria-label="Diagnostic events">${text ? events.join('\n') : empty}</pre>
     <div class="form-foot diagnostic-footer"><span role="status">${count} of ${total} ${total === 1 ? 'event' : 'events'}</span>
     ${filtered ? button('clearLogFilters', 'Clear filters', null, 'mini quiet') : ''}
+    <button type="button" class="button mini quiet" data-action="copySupport" title="Copy version, channels and only the visible events">Copy support summary</button>
     <button type="button" class="button mini" data-action="copyLog" ${count ? '' : 'data-block disabled'}>${icon('copy')}${copyLabel}</button></div>`
 }
 function updateDiagnosticReport(filters = currentDiagnostics()) {
@@ -636,7 +777,7 @@ async function showUpdateFailures(action) {
 function supportSettings() {
   const filters = currentDiagnostics()
   return `<section class="panel">${panelHead('Help and feedback', 'book-open')}
-    <div class="settings-foot"><p>Open a GitHub issue in your browser. Review what you share before posting. No diagnostics are attached automatically.</p>
+    <div class="settings-foot"><p><strong id="supportBuild">${escape(supportSummary(model.update))}</strong><br>Open a GitHub issue in your browser. Review what you share before posting. No diagnostics are attached automatically.</p>
       <div class="actions">${button('bug', 'Report a bug', 'alert-circle', 'mini')}${button('idea', 'Suggest an improvement', 'plus', 'mini')}</div></div></section>
     <section class="panel section">${panelHead('Diagnostic log', 'history', button('refreshLog', 'Refresh', 'refresh-cw', 'mini quiet'))}
       <p class="settings-note">Last 80 events in UTC, newest first. Only the time, action and outcome are recorded. Paths, identities, keys, Git output and error text are excluded.</p>
@@ -869,6 +1010,13 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
     'Show only events since Git Autopen last started',
     { keywords: 'current session' },
   )
+  add(
+    'support',
+    'Copy support summary',
+    '[data-action=copySupport]',
+    'Running version, channels and visible log events',
+    { keywords: 'troubleshooting app details' },
+  )
   return entries
 }
 async function focusSetting(section, selector) {
@@ -946,9 +1094,38 @@ function settingResults(query, destinations = settingsDestinations()) {
 function searchSettings(input) {
   const results = content.querySelector('#settingsResults')
   const searching = !!input.value.trim()
+  content.querySelector('#settingsReturn').hidden = true
   results.hidden = !searching
   content.querySelector('#settingsBody').hidden = searching
   results.innerHTML = settingResults(input.value)
+}
+async function openSettingResult(index) {
+  const query = content.querySelector('#settingsQuery').value
+  const entry = matchingSettings(query, settingsDestinations())[index]
+  if (!entry) return
+  await entry.open()
+  const back = content.querySelector('#settingsReturn')
+  if (!back || model.error || model.section !== entry.section) return
+  back.dataset.query = query
+  back.dataset.label = entry.label
+  back.dataset.index = index
+  back.hidden = false
+}
+function returnToSettingsResults() {
+  const back = content.querySelector('#settingsReturn')
+  if (!back || back.hidden) return false
+  const { query, label, index } = back.dataset
+  const input = content.querySelector('#settingsQuery')
+  input.value = query
+  searchSettings(input)
+  // Customized results can disappear or move as the user makes changes.
+  const rows = [...content.querySelectorAll('[data-setting-index]')]
+  const match = rows.find(
+    (row) => row.querySelector('strong').textContent === label,
+  )
+  const next = match || rows[Math.min(Number(index), rows.length - 1)] || input
+  next.focus()
+  return true
 }
 // A policy change in the other channel can add or remove a Customized
 // result on any tab. Keep the focused destination, even if its index moves.
@@ -963,6 +1140,9 @@ function refreshSettingsPolicy(previous) {
     return
   const count = content.querySelector('.settings-customized span')
   if (!count) return
+  const build = content.querySelector('#supportBuild')
+  if (build && previous?.channel !== channel)
+    build.textContent = supportSummary(model.update)
   const entries = settingsDestinations()
   count.textContent = entries.filter((entry) => entry.customized).length
   const input = content.querySelector('#settingsQuery')
@@ -997,12 +1177,26 @@ function settingsKey(event) {
     event.defaultPrevented ||
     model.busy ||
     model.recording ||
-    event.isComposing ||
-    event.altKey
+    event.isComposing
   )
     return
   const input = content.querySelector('#settingsQuery')
   if (!input || document.querySelector('dialog[open]')) return
+  if (event.altKey) {
+    if (
+      event.key === 'ArrowLeft' &&
+      !event.repeat &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !event.target.closest(
+        'input:not([type=checkbox]),textarea,[contenteditable]',
+      ) &&
+      returnToSettingsResults()
+    )
+      event.preventDefault()
+    return
+  }
   if (event.target.id === 'findShortcut' && event.target.ariaPressed === 'true')
     return lookupShortcut(event)
   if (event.ctrlKey || event.metaKey) {
@@ -1083,10 +1277,9 @@ function settingsClick(event) {
       scope === 'project' ? null : model.preferences.defaultGlobal[key],
     )
   } else if (settingIndex !== undefined) {
-    const query = content.querySelector('#settingsQuery').value
-    matchingSettings(query, settingsDestinations())[
-      Number(settingIndex)
-    ]?.open()
+    openSettingResult(Number(settingIndex))
+  } else if (item.id === 'settingsReturn') {
+    returnToSettingsResults()
   } else if (showBinding) revealSetting(`[data-binding="${showBinding}"]`)
   else if (action === 'showCustomized') {
     const input = content.querySelector('#settingsQuery')
@@ -1094,6 +1287,9 @@ function settingsClick(event) {
     searchSettings(input)
     input.focus()
     input.select()
+  } else if (item.dataset.swapBinding) {
+    const { swapBinding, owner, current, requested } = item.dataset
+    assignShortcut(swapBinding, requested, { owner, current, requested })
   } else if (clearBinding) assignShortcut(clearBinding, '')
   else if (restoreBinding)
     assignShortcut(
@@ -1101,6 +1297,11 @@ function settingsClick(event) {
       model.preferences.defaultShortcuts[restoreBinding],
     )
   else if (action === 'copyDigest') copyDigest()
+  else if (action === 'copySupport')
+    copyWorkspaceText(
+      supportSummary(model.update, visibleDiagnostics()),
+      'Support summary',
+    )
   else if (item.dataset.updateFailure)
     showUpdateFailures(item.dataset.updateFailure)
   else if (item.dataset.failedAction)
@@ -1135,12 +1336,17 @@ function settingsView() {
 
   const previous = content.querySelector('#settingsQuery')
   const query = previous?.dataset.tab === model.section ? previous.value : ''
+  const back =
+    previous?.dataset.tab === model.section && !query
+      ? content.querySelector('#settingsReturn:not([hidden])')?.dataset
+      : null
   const hint = shortcutOwner('F') ? '' : `<kbd>${shortcutLabel('F')}</kbd>`
   const entries = settingsDestinations()
   const count = entries.filter((entry) => entry.customized).length
   const customized = `<button type="button" class="settings-customized" data-action="showCustomized" title="Review changed preferences, shortcuts and project overrides">Customized <span>${count}</span></button>`
   return `<div class="settings-heading">
     ${title('Settings', 'Manage Git Autopen on this device.')}
+    <button type="button" id="settingsReturn" class="link" title="Back to results (Alt+Left)" aria-keyshortcuts="Alt+ArrowLeft" ${back ? `data-query="${escape(back.query)}" data-label="${escape(back.label)}" data-index="${escape(back.index)}"` : 'hidden'}>${glyph('previous')}Back to results</button>
     <label class="settings-search">${glyph('search')}
       <input id="settingsQuery" data-tab="${model.section}" type="search" placeholder="Find a setting…" aria-label="Find a setting" aria-controls="settingsResults" spellcheck="false" autocomplete="off" maxlength="128" value="${escape(query)}">${hint}
     </label>
@@ -1158,6 +1364,9 @@ if (typeof module !== 'undefined') {
     matchingSettings,
     shortcutCombination,
     diagnosticView,
+    releaseNoteMatch,
+    releaseNoteSource,
+    supportSummary,
     installerSize,
     updateFailureAction,
     updateCommandResult,
@@ -1165,6 +1374,7 @@ if (typeof module !== 'undefined') {
   }
 } else {
   const root = document.getElementById('content')
+  setupNotes(document.getElementById('releaseNotes'))
   root.addEventListener('click', settingsClick)
   root.addEventListener('input', (event) => {
     if (event.target.id === 'settingsQuery') searchSettings(event.target)

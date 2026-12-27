@@ -382,9 +382,26 @@
   overflow-wrap: anywhere;
 }
 .signing-compare .compare-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   margin: 0 0 8px;
   color: var(--text);
+  font-size: 12px;
+}
+.signing-compare .compare-label strong {
   font-weight: 550;
+}
+#draftFingerprint mark {
+  background: var(--red-wash);
+  color: var(--red);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+#fingerprintFeedback:not(:empty) {
+  margin: -8px 0 14px;
+  color: var(--ink);
 }
 .signing-compare code {
   display: block;
@@ -399,7 +416,8 @@
   font-size: 12px;
   margin: 9px 0 0;
 }
-#fingerprintResult:empty {
+#fingerprintResult:empty,
+#fingerprintFeedback:empty {
   display: none;
 }
 #fingerprintChoice {

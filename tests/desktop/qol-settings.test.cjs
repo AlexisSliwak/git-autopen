@@ -5,7 +5,10 @@ const {
   installerSize,
   matchingSettings,
   settingsDestinations,
+  releaseNoteMatch,
+  releaseNoteSource,
   shortcutCombination,
+  supportSummary,
   updateCommandResult,
   updateFailureAction,
   updatePolicy,
@@ -212,6 +215,7 @@ test('shortcut lookup finds the effective command, including built-ins, by name 
       ['K', 'Actions'],
       ['F', 'Find'],
       ['Shift+O', 'Switch repository'],
+      ['L', 'Open by path'],
     ]) {
       const match = matchingSettings(modifier + '+' + key, entries)
       assert.equal(match.length, 1)
@@ -284,6 +288,67 @@ test('search follows custom shortcuts and removes a cleared binding from key sea
     'Shortcut · Preview history',
   )
   assert.deepEqual(matchingSettings(' + ', entries), [])
+})
+
+test('release notes switch only between the running build and the current channel’s offer', () => {
+  const state = {
+    runningNotes: 'Local notes',
+    update: {
+      running: 'stable',
+      version: '0.4.0',
+      channel: 'nightly',
+      available: { version: '0.5.0-nightly.42', notes: '<b>Nightly</b>' },
+    },
+  }
+  assert.equal(releaseNoteSource(state, false).text, 'Local notes')
+  assert.match(releaseNoteSource(state, false).other, /0\.5\.0-nightly\.42/)
+  assert.deepEqual(releaseNoteSource(state, true), {
+    title: 'Git Autopen Nightly · v0.5.0-nightly.42',
+    text: '<b>Nightly</b>',
+    other: 'View running v0.4.0',
+  })
+  state.update.channel = 'stable'
+  assert.equal(releaseNoteSource(state, true), null)
+  assert.equal(releaseNoteSource(state, false).other, '')
+  state.update.available = { version: '0.5.0', notes: 'Stable' }
+  assert.equal(releaseNoteSource(state, true).text, 'Stable')
+  delete state.update.available
+  assert.equal(releaseNoteSource(state, true), null)
+})
+
+test('release note search keeps literal Unicode offsets and wraps in either direction', () => {
+  const text = 'İ 📝 TEST.* <img> test.* fin'
+  const at = (index) => releaseNoteMatch(text, 'Test.*', index)
+  assert.deepEqual(at(0), { count: 2, index: 0, start: 5, end: 11 })
+  assert.equal(text.slice(at(-1).start, at(-1).end), 'test.*')
+  assert.deepEqual(at(2), at(0))
+  assert.deepEqual(at(-1), at(1))
+  assert.equal(releaseNoteMatch(text, '<IMG>').count, 1)
+  assert.equal(releaseNoteMatch(text, '\\w+').count, 0)
+  assert.equal(releaseNoteMatch(text, ' ').count, 0)
+  assert.equal(releaseNoteMatch('a'.repeat(16000), 'a', -1).start, 15999)
+})
+
+test('support summaries add only public build details to the visible log subset', () => {
+  const update = {
+    running: 'stable',
+    channel: 'nightly',
+    version: '0.4.0',
+    error: 'Private path or identity',
+    available: { notes: 'Untrusted text' },
+    permissions: { autoCheck: true },
+    previous: '1.0.0',
+  }
+  const log = [
+    '2026-12-21T00:00:00.000Z  preview  failed',
+    '2026-12-21T01:00:00.000Z  start  complete',
+    '2026-12-21T01:00:01.000Z  check  failed',
+    '2026-12-21T01:00:02.000Z  check  complete',
+  ]
+  const failed = diagnosticView(log.join('\n'), 'check', 'failed', true)
+  const details = 'Git Autopen Stable v0.4.0 · Update channel Nightly'
+  assert.equal(supportSummary(update, failed.text), details + '\n\n' + log[2])
+  assert.equal(supportSummary(update, ''), details)
 })
 
 test('the automatic update summary distinguishes paused downloads from active transfers', () => {

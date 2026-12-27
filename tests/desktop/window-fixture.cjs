@@ -474,6 +474,15 @@ async function exercise(win) {
         reviewedTip,
       )
       await shot('signing-multiple')
+      await require('./qol-signing-window.cjs').review({
+        js,
+        click,
+        fill,
+        waitFor,
+        shot,
+        ids,
+        clipboardText: () => pasted,
+      })
     }
     await click('#closeReview')
     assert.ok(!(await inspect('.open')))

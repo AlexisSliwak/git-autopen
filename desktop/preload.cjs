@@ -1,12 +1,18 @@
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 const methods = {}
+async function invoke(name, ...args) {
+  const result = await ipcRenderer.invoke('autopen:' + name, ...args)
+  if (result.error) throw new Error(result.error)
+  return result.value
+}
 for (const name of [
   'state',
   'pick',
   'recent',
   'closeRepository',
   'checkRepository',
+  'trackedFiles',
   'reloadProfile',
   'clearRecent',
   'forgetRecent',
@@ -27,6 +33,7 @@ for (const name of [
   'blob',
   'blame',
   'detail',
+  'compareDetails',
   'diff',
   'verify',
   'branch',
@@ -67,12 +74,14 @@ for (const name of [
   'later',
   'install',
 ]) {
-  methods[name] = async (...args) => {
-    const result = await ipcRenderer.invoke('autopen:' + name, ...args)
-    if (result.error) throw new Error(result.error)
-    return result.value
-  }
+  methods[name] = (...args) => invoke(name, ...args)
 }
+methods.openFolder = (input, draft) =>
+  invoke(
+    'openFolder',
+    typeof input === 'string' ? input : webUtils.getPathForFile(input),
+    draft,
+  )
 methods.onUpdate = (receive) => {
   ipcRenderer.on('autopen:update', (_event, update) => receive(update))
 }
@@ -86,6 +95,7 @@ methods.onCloseState = (snapshot, resume) => {
   })
 }
 methods.cancelRead = (id) => ipcRenderer.send('autopen:cancelRead', id)
+methods.endEditReview = () => ipcRenderer.send('autopen:endEditReview')
 methods.inspectorLayout = (width, split) =>
   ipcRenderer.send('autopen:inspectorLayout', width, split)
 methods.draftChanged = (edited, editingHistory) => {

@@ -15,6 +15,40 @@
   height: clamp(205px, 49vh, 472px);
   margin: 12px 0;
 }
+.review-marks,
+.review-marks label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+}
+.review-marks {
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 12px;
+  color: var(--muted);
+}
+.review-marks label {
+  cursor: pointer;
+  color: var(--ink);
+}
+.review-marks label:last-child {
+  margin-left: auto;
+}
+.review-marks label:has(:disabled) {
+  color: var(--dim);
+  cursor: default;
+}
+.review-marks input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--action);
+}
+#reviewProgress {
+  font-variant-numeric: tabular-nums;
+}
 #reviewList,
 #reviewDetail {
   overflow: auto;
@@ -45,6 +79,16 @@
   color: var(--accent);
   background: var(--accent-wash);
   box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+.review-check {
+  margin-right: auto;
+  color: var(--green);
+  display: inline-flex;
+  align-items: center;
+}
+.review-check .icon {
+  width: 14px;
+  height: 14px;
 }
 #reviewDetail {
   padding: 14px;
@@ -77,6 +121,15 @@
   flex-wrap: wrap;
   gap: 7px;
   align-items: center;
+}
+#reviewPosition {
+  width: 66px;
+  padding: 6px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+#reviewPosition[aria-invalid='true'] {
+  border-color: var(--red);
 }
 #reviewCount {
   margin-right: auto;

@@ -54,6 +54,13 @@ const historyFinder = (() => {
   const pageStart = (i) => Math.floor(i / pageSize) * pageSize
   const blameStart = (line) =>
     Math.floor((line - 1) / blameSize) * blameSize + 1
+  function originBlocks(rows, start) {
+    const blocks = []
+    rows.forEach((row, i) => {
+      if (row.id !== rows[i - 1]?.id) blocks.push(start + i)
+    })
+    return blocks
+  }
 
   function nearbyFiles(rows, index) {
     const find = (step) => {
@@ -100,7 +107,13 @@ const historyFinder = (() => {
 
   // Resolve literal components only after an explicit Open. Pass only
   // returned tree IDs to the engine. Keep the old view intact on failure.
-  async function followPath(path, stack, readTree, live) {
+  async function followPath(
+    path,
+    stack,
+    readTree,
+    live,
+    { literal = false } = {},
+  ) {
     const folder = path.endsWith('/')
     const parts = (folder ? path.slice(0, -1) : path).split('/')
     if (
@@ -129,7 +142,13 @@ const historyFinder = (() => {
       const entry = find(name)
       // A colon is legal in Git names. Interpret a trailing location only
       // when a complete listing rules out the literal name.
-      if (!entry && !parent.clipped && !folder && i === parts.length - 1) {
+      if (
+        !literal &&
+        !entry &&
+        !parent.clipped &&
+        !folder &&
+        i === parts.length - 1
+      ) {
         const location = locationSuffix(name)
         if (location && !['.', '..'].includes(location.name)) {
           const target = find(location.name)
@@ -274,6 +293,7 @@ const historyFinder = (() => {
       previewText,
       sourceLines,
       findLines,
+      originBlocks,
       blameStart,
       pageStart,
       traceable,
@@ -336,7 +356,7 @@ const historyFinder = (() => {
     stack = []
     file = mode = null
     const modes = context.data ? tabs : tabs.slice(0, 2)
-    dialog.innerHTML = `<div class="finder-head">${modes.map(([id, label, graphic]) => `<button data-mode="${id}" title="${label} · Ctrl+Tab to switch" ${id === 'tree' && !context.row?.tree ? 'disabled' : ''}>${glyph(graphic)}${label}</button>`).join('')}
+    dialog.innerHTML = `<div class="finder-head">${modes.map(([id, label, graphic]) => `<button data-mode="${id}" title="${label} · Ctrl+Tab to switch" ${id === 'tree' && !context.row?.tree && !context.location ? 'disabled' : ''}>${glyph(graphic)}${label}</button>`).join('')}
       <div class="grow"></div><button class="icon-button" id="finderClose" title="Close" aria-label="Close">${icon('x')}</button></div>
       <div id="finderBody"></div><div class="sr-only" id="finderStatus" role="status"></div>`
     dialog.setAttribute('aria-busy', 'false')
@@ -516,7 +536,7 @@ const historyFinder = (() => {
       focus.setSelectionRange(...saved.selection)
     announcePreview()
   }
-  function switchMode(next) {
+  async function switchMode(next) {
     if (busy) return
     remember()
     if (mode === 'actions' && next === 'jump' && context.loadJump) {
@@ -561,15 +581,25 @@ const historyFinder = (() => {
     } else if (mode === 'actions') items = actionDestinations()
     else if (mode === 'refs') items = refs()
     else if (mode === 'tree' || mode === 'events' || mode === 'stashes') {
-      return task(async (live) => {
+      const opened = context
+      await task(async (live) => {
         const tree = mode === 'tree'
         if (tree || !events[mode]) {
           items = null
           get('#jumpResults').innerHTML =
             '<div class="finder-empty">Reading local history…</div>'
           const stash = mode === 'stashes'
+          // A comparison endpoint can be outside the loaded graph.
+          if (tree && !row.tree) {
+            const detail = await api.detail(row.id)
+            if (!live()) return
+            if (!detail.tree || detail.id !== row.id)
+              throw new Error('The selected commit has no readable tree.')
+            context.row = { id: row.id, tree: detail.tree }
+            current().id = detail.tree
+          }
           const result = await (tree
-            ? api.tree(row.tree)
+            ? api.tree(current().id)
             : stash
               ? api.stashes()
               : api.reflog())
@@ -591,6 +621,21 @@ const historyFinder = (() => {
         // Use the live query and leave its caret and focus where the user put them.
         draw()
       })
+      if (
+        !dialog.open ||
+        context !== opened ||
+        !items ||
+        mode !== 'tree' ||
+        !opened.location
+      )
+        return
+      const location = opened.location
+      await task(
+        (live) => openEntry(location, live),
+        () => opened.location === location,
+      )
+      opened.location = null
+      return
     }
     filters()
     draw()
@@ -651,16 +696,19 @@ const historyFinder = (() => {
       entry = item,
       range
     if (item.path) {
+      // A patch provides the path and line separately. A colon followed by
+      // digits in that path must always remain part of the literal name.
       const found = await followPath(
         item.path,
         stack.length ? stack : [rootFolder()],
         (id) => api.tree(id),
         live,
+        { literal: !!item.line },
       )
       if (!live()) return
       trail = found.trail
       entry = found.entry && describe(found.entry)
-      range = found.range
+      range = entry?.kind === 'blob' ? (item.line ?? found.range) : undefined
     } else if (item.kind === 'tree') {
       const result = await api.tree(item.id)
       if (!live()) return
@@ -821,11 +869,20 @@ const historyFinder = (() => {
     return first === last ? 'line ' + first : 'lines ' + first + '–' + last
   }
   function footer() {
-    const { start, end, lines, attribution, status } = file
+    const { start, end, lines, attribution, blocks, status } = file
     get('.finder-footer').innerHTML = `${
       attribution
         ? `<button class="button mini quiet" id="copyOrigin" title="Copy originating commit ID" aria-label="Copy originating commit ID">${icon('copy')}<code></code></button>
-         <bdi class="origin-summary"></bdi>${file.clipped ? '<span>Preview limited to 256 KiB</span>' : ''}`
+         <bdi class="origin-summary"></bdi>${file.clipped ? '<span>Preview limited to 256 KiB</span>' : ''}
+         ${
+           blocks.length > 1
+             ? `<div class="origin-nav" role="group" aria-label="Blocks of lines from the same commit on this page">
+         <button class="icon-button" data-block-step="-1" title="Previous block on this page ([)" aria-label="Previous block on this page" aria-keyshortcuts="[">${glyph('up')}</button>
+         <span role="status" id="originBlock"></span>
+         <button class="icon-button" data-block-step="1" title="Next block on this page (])" aria-label="Next block on this page" aria-keyshortcuts="]">${glyph('down')}</button>
+         </div>`
+             : ''
+         }`
         : `<span>${status}</span><div class="grow"></div>`
     }${
       attribution
@@ -842,6 +899,7 @@ const historyFinder = (() => {
     get('#blameFile')?.setAttribute('aria-pressed', String(!!attribution))
     view.classList.toggle('annotated', !!attribution)
     if (attribution) {
+      file.blocks = originBlocks(attribution, start)
       const labels = attribution
         .map((item, i) => {
           const repeat = item.id === attribution[i - 1]?.id
@@ -1023,6 +1081,11 @@ const historyFinder = (() => {
         originButton.focus({ preventScroll: true })
       const origin = file.attribution[line - file.start]
       get('#copyOrigin code').textContent = short(origin.id)
+      if (file.blocks.length > 1) {
+        file.block = file.blocks.findLastIndex((start) => start <= line)
+        get('#originBlock').textContent =
+          `Block ${file.block + 1} / ${file.blocks.length}`
+      }
       const summary = get('.origin-summary')
       summary.textContent = origin.author + ' · ' + origin.subject
       summary.title = summary.textContent + ' · original line ' + origin.line
@@ -1264,6 +1327,8 @@ const historyFinder = (() => {
     })
   }
   function changeQuery(term) {
+    // Typing supersedes a jump from the patch, even if the query is erased.
+    context.location = null
     position.term = term
     position.index = position.scroll = 0
     if (!items) {
@@ -1283,6 +1348,10 @@ const historyFinder = (() => {
     const buttons = [...dialog.querySelectorAll(selector)]
     const i = buttons.findIndex((button) => button.ariaPressed === 'true')
     return buttons[(i + step + buttons.length) % buttons.length]
+  }
+  function stepBlock(step) {
+    const { blocks, block } = file
+    showLine(blocks[(block + step + blocks.length) % blocks.length])
   }
   function sourceKey(event) {
     const { key, target, shiftKey, altKey, ctrlKey, metaKey } = event
@@ -1367,6 +1436,7 @@ const historyFinder = (() => {
       return go('jump', d.origin)
     }
     if (d.start) return showAttribution(Number(d.start), Number(d.start))
+    if (d.blockStep) return stepBlock(Number(d.blockStep))
     if (button.id === 'blameFile') return toggleAttribution()
     if (button.id === 'copyOrigin')
       return copy(
@@ -1519,6 +1589,15 @@ const historyFinder = (() => {
       return
     }
     if (file) {
+      if (
+        file.attribution &&
+        file.blocks.length > 1 &&
+        !target.matches('input') &&
+        (key === '[' || key === ']')
+      ) {
+        event.preventDefault()
+        return stepBlock(key === ']' ? 1 : -1)
+      }
       if (key === 'Enter' && ['blobFind', 'blobLine'].includes(target.id)) {
         event.preventDefault()
         return target.id === 'blobFind'

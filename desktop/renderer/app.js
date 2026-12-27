@@ -5,6 +5,8 @@ const content = document.querySelector('#content')
 const modal = document.querySelector('#modal')
 const repositories = document.querySelector('#repositories')
 const labelDialog = document.querySelector('#labelDialog')
+const folderLocation = document.querySelector('#folderLocation')
+const locationPath = document.querySelector('#locationPath')
 // Keep positions only for recent folders in this window. The same binding
 // and snapshot checks used for restart still apply when switching back.
 const folderViews = new Map()
@@ -401,6 +403,67 @@ function folderSearch(id, query) {
   if (model.recent.length < 2) return ''
   return `<label class="list-filter">${glyph('search')}<input id="${id}" type="search" autocomplete="off" spellcheck="false" ${id === 'folderQuery' ? 'autofocus' : ''} aria-label="Filter recent repositories" placeholder="Name, label or path" value="${escape(query)}"></label>`
 }
+function locationButton() {
+  const hint = shortcutOwner('L') ? '' : `<kbd>${shortcutLabel('L')}</kbd>`
+  return `<button type="button" class="link" data-action="location" aria-haspopup="dialog">Open by path${hint}</button>`
+}
+function showLocation() {
+  if (repositories.open) repositories.close()
+  locationPath.value = ''
+  folderLocation.querySelector('.modal-error').textContent = ''
+  folderLocation.showModal()
+}
+folderLocation.addEventListener('cancel', (event) => {
+  if (model.busy) event.preventDefault()
+})
+folderLocation.addEventListener('close', () => {
+  if (!folderLocation.open) locationPath.value = ''
+})
+locationPath.addEventListener('paste', (event) => {
+  // Single-line inputs silently join pasted lines. Refuse multiple paths.
+  const text = event.clipboardData.getData('text/plain')
+  const selected = locationPath.selectionEnd - locationPath.selectionStart
+  if (
+    /[\r\n]/.test(text) ||
+    text.length + locationPath.value.length - selected > locationPath.maxLength
+  ) {
+    event.preventDefault()
+    folderLocation.querySelector('.modal-error').textContent =
+      'Paste one complete folder path on a single line.'
+  }
+})
+locationPath.addEventListener('input', () => {
+  folderLocation.querySelector('.modal-error').textContent = ''
+})
+function openFolder(input) {
+  return run('Opening repository…', () => selectRepository('openFolder', input))
+}
+const folderDrop = document.querySelector('#folderDrop')
+const canDrop = () => !model.busy && !document.querySelector('dialog[open]')
+function endDrop() {
+  folderDrop.hidden = true
+}
+document.addEventListener('dragover', (event) => {
+  if (!event.dataTransfer.types.includes('Files')) return
+  event.preventDefault()
+  const available = canDrop()
+  event.dataTransfer.dropEffect = available ? 'copy' : 'none'
+  if (folderDrop.hidden === available) folderDrop.hidden = !available
+})
+document.addEventListener('dragleave', (event) => {
+  if (!event.relatedTarget) endDrop()
+})
+window.addEventListener('blur', endDrop)
+document.addEventListener('dragend', endDrop)
+document.addEventListener('drop', (event) => {
+  endDrop()
+  if (!event.dataTransfer.types.includes('Files')) return
+  event.preventDefault()
+  if (!canDrop()) return
+  const { files } = event.dataTransfer
+  if (files.length !== 1) return toast('Drop one repository folder at a time.')
+  openFolder(files[0])
+})
 function showRepositories() {
   const query = repositories.querySelector('#folderQuery')?.value || ''
   repositories.innerHTML = `<div class="modal-head"><h2>Repositories</h2>
@@ -413,7 +476,7 @@ function showRepositories() {
         : '<p>Open a local folder to get started.</p>'
     }
     <p class="modal-error" role="alert"></p>
-    <div class="actions">${model.repo ? button('closeRepository', 'Close repository', null, 'quiet') : ''}${openControl(model.recent.length < 2)}</div>`
+    <div class="actions">${model.repo ? button('closeRepository', 'Close repository', null, 'quiet') : ''}${locationButton()}${openControl(model.recent.length < 2)}</div>`
   if (query && model.recent.length > 1) filterRecent(repositories, query)
   if (!repositories.open) repositories.showModal()
 }
@@ -481,6 +544,17 @@ labelDialog.addEventListener('close', () => {
 })
 function recentKey(event) {
   const root = event.target.closest?.('#repositories, .welcome-recent')
+  if (
+    root === repositories &&
+    !model.busy &&
+    !event.isComposing &&
+    shortcutCombination(event) === 'L' &&
+    !shortcutOwner('L')
+  ) {
+    event.preventDefault()
+    showLocation()
+    return
+  }
   if (
     !root ||
     model.busy ||
@@ -575,8 +649,8 @@ function welcomeView() {
       <div class="welcome-tools">${goToButton()}${actionsButton()}${button('guide', 'History guide', 'book-open', 'mini quiet')}${button('settings', 'Settings', 'sliders', 'mini quiet')}</div>
       <div class="hero">
         <h1 tabindex="-1">Open a Git repository</h1>
-        <p>Explore the graph, compare changes and edit or sign commits in a trusted local folder.</p>
-        ${openControl()}
+        <p>Choose or drop a trusted folder to explore its history, compare changes and edit or sign commits.</p>
+        <div class="open-options">${openControl()}${locationButton()}</div>
         ${
           model.recent.length
             ? `<div class="welcome-recent">
@@ -609,7 +683,7 @@ function workspaceView() {
   return `<section class="hero overview">
     <div class="eyebrow">${icon('git-branch')}<bdi>${escape(repo.branch || 'Detached HEAD')}</bdi>${repo.branch ? `<button class="icon-button" data-action="copyBranch" aria-label="Copy branch name" title="Copy branch name">${icon('copy')}</button>` : ''}</div>
     <h1 tabindex="-1"><bdi>${escape(repositoryLabel())}</bdi></h1><div class="repo-path"><p class="mono"><bdi>${escape(repo.dir)}</bdi></p><button class="icon-button" data-action="copyPath" aria-label="Copy repository path" title="Copy repository path">${icon('copy')}</button></div>
-    <div class="hero-actions">${button('history', 'Explore history', 'git-branch', plan ? '' : 'primary')}${p ? button('preview', plan ? 'Refresh preview' : 'Preview history', 'scan-line') : button('profile', repo.profileError ? 'Repair signing profile' : 'Set up signing profile', 'key-round')}${button('checkRepository', 'Check repository', 'list-checks', 'quiet')}</div>
+    <div class="hero-actions">${button('history', 'Explore history', 'git-branch', plan ? '' : 'primary')}${p ? button('preview', plan ? 'Refresh preview' : 'Preview history', 'scan-line') : button('profile', repo.profileError ? 'Repair signing profile' : 'Set up signing profile', 'key-round')}${button('checkRepository', 'Check repository', 'list-checks', 'quiet')}${button('trackedFiles', 'Tracked changes', null, 'quiet')}</div>
     ${repositoryStatus()}</section>
     ${hasDraft() || historyWorkspace.hasEditor() ? draftTools() : ''}
     ${plan ? planView(plan) : ''}
@@ -911,6 +985,7 @@ function render() {
   const help =
     model.error && model.checkFailed
       ? button('checkRepository', 'Check again', 'refresh-cw', 'mini') +
+        button('trackedFiles', 'Tracked changes', null, 'mini quiet') +
         button('blockedGuide', 'Troubleshoot', 'book-open', 'mini quiet')
       : ''
   const controls = model.error
@@ -976,7 +1051,9 @@ async function run(
         historyWorkspace.session(),
       )
   } catch (error) {
-    const dialog = [labelDialog, modal, repositories].find((el) => el.open)
+    const dialog = [labelDialog, folderLocation, modal, repositories].find(
+      (el) => el.open,
+    )
     if (dialog) dialog.querySelector('.modal-error').textContent = error.message
     else {
       model.error = error.message
@@ -1035,7 +1112,8 @@ async function run(
         }
       }
     }
-    if (modal.open) modal.querySelector('#branchName').focus()
+    if (folderLocation.open) locationPath.focus()
+    else if (modal.open) modal.querySelector('#branchName').focus()
     else if (target) {
       target.focus({ preventScroll: true })
       target.scrollIntoView({ block: 'nearest' })
@@ -1069,6 +1147,7 @@ async function selectRepository(method, arg) {
     draftSnapshot(),
   )
   if (!state) return
+  if (folderLocation.open) folderLocation.close()
   const previous = model.repo?.dir
   if (previous && model.recent.some(({ dir }) => dir === previous)) {
     const view = historyWorkspace.session()
@@ -1123,6 +1202,7 @@ const actions = {
   findActions: () => historyWorkspace.finder('actions'),
   resumeEditor,
   toggleGuide,
+  contextHelp: showContextHelp,
   inspectSigning: () => signingReview.show(model.result || model.review),
   inspectReplacements: () =>
     signingReview.show(model.result || model.review, 'replace'),
@@ -1148,13 +1228,14 @@ const actions = {
   copyBranch: () => copyWorkspaceText(model.repo?.branch, 'Branch name'),
   copyError: () => copyWorkspaceText(model.error, 'Error message'),
   blockedGuide: () =>
-    openGuideTopic(guideTopics.findIndex((topic) => topic.blocked)),
+    openGuideTopic(guideTopics.findIndex((topic) => topic.key === 'blocked')),
   copyRecovery: () => {
     if (model.pending && !model.pending.incomplete)
       return copyWorkspaceText(recoveryRefs(model.pending), 'Refs and tips')
   },
   copyCheckedTip: () =>
     copyWorkspaceText(model.repositoryCheck?.tip, 'Commit ID'),
+  trackedFiles: trackedFiles.show,
   checkRepository: () =>
     run(
       'Checking the current branch and tracked changes…',
@@ -1274,6 +1355,8 @@ const actions = {
       toast('Profile loaded for review. Save to apply it.')
     }),
   pick: () => run('Choosing a repository…', () => selectRepository('pick')),
+  location: showLocation,
+  cancelLocation: () => folderLocation.close(),
   closeRepository: () =>
     run('Closing repository…', () => selectRepository('closeRepository')),
   repositories: showRepositories,
@@ -1331,6 +1414,7 @@ const actions = {
   pinBackup: backupList.pin,
   unpinBackup: () => backupList.pin(),
   inspectBackup: backupList.inspect,
+  comparePreviousBackup: backupList.comparePrevious,
   compareSaved: backupList.compare,
   prevBackups: () => backupList.update(-1),
   nextBackups: () => backupList.update(1),
@@ -1560,6 +1644,7 @@ document.addEventListener('change', (event) => {
 })
 document.addEventListener('submit', (event) => {
   event.preventDefault()
+  if (event.target.id === 'locationForm') return openFolder(locationPath.value)
   if (model.page === 'history') historyWorkspace.submit(event.target)
   if (event.target.id === 'profileForm')
     run('Validating the key and saving the profile…', async () => {
@@ -1608,10 +1693,14 @@ api.onReading((id) => {
     document.querySelector('.busy-line').append(cancelRead)
     return
   }
-  // A modal finder makes the normal progress bar inert. The same control
-  // must be reachable there, even for reads outside the main busy state.
+  // A modal makes the normal progress bar inert. Keep Cancel reachable
+  // inside the active dialog, even outside the main busy state.
   if (historyFinder.isOpen())
     document.querySelector('#finderClose').before(cancelRead)
+  else if (document.querySelector('#trackedFiles').open)
+    document.querySelector('#trackedClose').before(cancelRead)
+  else if (document.querySelector('#tipComparison[open]'))
+    document.querySelector('#closeComparison').before(cancelRead)
   cancelRead.disabled = false
   cancelRead.onclick = () => {
     cancelRead.disabled = true
@@ -1703,6 +1792,17 @@ document.addEventListener('keydown', (event) => {
   if (model.busy || event.repeat || event.isComposing || !model.preferences)
     return
   const recording = model.recording
+  if (
+    !recording &&
+    event.key === 'F1' &&
+    !event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.shiftKey
+  ) {
+    event.preventDefault()
+    return showContextHelp()
+  }
   if (recording && event.key === 'Escape') {
     event.preventDefault()
     model.recording = null
@@ -1731,7 +1831,9 @@ document.addEventListener('keydown', (event) => {
   }
   const action =
     bound ||
-    { K: 'findActions', P: 'goTo', 'Shift+O': 'repositories' }[combination]
+    { K: 'findActions', P: 'goTo', 'Shift+O': 'repositories', L: 'location' }[
+      combination
+    ]
   if (!action && !recording) return
   event.preventDefault()
   if (recording) assignShortcut(recording, combination)

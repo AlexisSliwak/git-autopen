@@ -1,12 +1,19 @@
 const assert = require('node:assert/strict')
 
+const primary = process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'
+const press = (js, key, options = {}) =>
+  js(`(() => {
+    const event = new KeyboardEvent('keydown', {key: ${JSON.stringify(key)}, bubbles:true, cancelable:true, ...${JSON.stringify(options)}})
+    document.activeElement.dispatchEvent(event)
+    return event.defaultPrevented
+  })()`)
+
 async function findHere(js, source, target) {
-  const modifier = process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'
   assert.ok(
     await js(`(() => {
     const field = document.querySelector('${source}')
     field.focus()
-    const event = new KeyboardEvent('keydown', { key: 'f', bubbles: true, cancelable: true, ${modifier}: true })
+    const event = new KeyboardEvent('keydown', { key: 'f', bubbles: true, cancelable: true, ${primary}: true })
     field.dispatchEvent(event)
     const query = document.activeElement
     return event.defaultPrevented && query.id === '${target}' && query.offsetWidth > 0 &&
@@ -90,6 +97,10 @@ async function batch({ js, click, fill, changed, expect, fits, shot }) {
   const proposed = [...original.slice(1), original[0]]
   assert.deepEqual(await ids(), proposed)
   assert.equal(await js('document.activeElement.dataset.index'), '3')
+  assert.ok(await press(js, 'z', { [primary]: true }))
+  assert.deepEqual(await ids(), original)
+  assert.ok(await press(js, 'Z', { [primary]: true, shiftKey: true }))
+  assert.deepEqual(await ids(), proposed)
   await fits()
   // A proposed order belongs only to Reorder, even after switching modes.
   await changed('#edit-operation', 'squash')
@@ -212,6 +223,26 @@ async function batch({ js, click, fill, changed, expect, fits, shot }) {
   await expect(
     'document.querySelector("#edit-scope").value === "all" && !document.querySelector("[data-h=nextOverride]")',
   )
+  await click('[data-h=undoReset]')
+  await click('[data-h=nextOverride]')
+  assert.equal(await js('document.querySelector("#edit-message").value'), value)
+  assert.equal(
+    await js('document.querySelector("#edit-email").value'),
+    'ada@example.test',
+  )
+  await click('[data-h=removeOverride]')
+  await click('[data-h=browseScope]')
+  await fill('#scopeFind', '@')
+  await expect('document.querySelectorAll("#scopeResults small").length === 4')
+  await click('[data-h=skipShown]')
+  await expect(
+    'document.activeElement.id === "scopeKind" && document.querySelector("#edit-scope").options[0].innerText.includes("0 of 4")',
+  )
+  await click('[data-h=rejoinShown]')
+  await expect(
+    '!document.querySelector("[data-h=nextOverride], [data-h=undoReset]")',
+  )
+  await click('[data-h=browseScope]')
   await fits()
 }
 
@@ -241,6 +272,39 @@ async function review({ js, click, fill, changed, expect, fits, shot }) {
   await click('[data-h=clearImpacts]')
   assert.equal(await count(), all)
   assert.equal(await js('document.activeElement.id'), 'impactFind')
+  assert.equal(await press(js, 'v'), false)
+  assert.ok(await press(js, 'Enter'))
+  await expect(
+    'document.activeElement.matches(".impact-list article:first-child")',
+  )
+  assert.ok(await press(js, 'j'))
+  await expect(
+    'document.activeElement.matches(".impact-list article:nth-child(2)")',
+  )
+  assert.ok(await press(js, 'k'))
+  assert.ok(await press(js, 'v'))
+  await expect(
+    'document.querySelector(".impact-list article:first-child [data-view-impact]").checked',
+  )
+  assert.ok(await press(js, 'v', { repeat: true }))
+  await click('#impactHideViewed')
+  assert.equal(await count(), all - 1)
+  await expect(
+    'document.querySelector("#applyScope").innerText.includes("Apply all edits")',
+  )
+  await findHere(js, '.edit-review h2', 'impactFind')
+  assert.ok(await press(js, 'Enter'))
+  assert.ok(await press(js, 'v'))
+  assert.equal(await count(), all - 2)
+  await expect(
+    'document.activeElement.matches(".impact-list article:first-child [data-view-impact]")',
+  )
+  await click('[data-h=clearImpacts]')
+  assert.equal(await count(), all)
+  await expect(
+    'document.querySelectorAll("[data-view-impact]:checked").length === 2 && !document.querySelector("#impactHideViewed").checked',
+  )
+  await fits()
 
   // Follow a filtered result back to the same commit. Exclude it, then
   // change just its prefix and inspect that exception in a fresh preview.
@@ -257,6 +321,9 @@ async function review({ js, click, fill, changed, expect, fits, shot }) {
   await click('#previewEdits')
   await expect(
     `document.querySelector('.review-skipped')?.innerText.includes('3 of 4')`,
+  )
+  await expect(
+    'document.querySelector("#impactProgress").textContent.startsWith("Viewed 0 of ")',
   )
   assert.equal(await js(`document.querySelectorAll('${edit}').length`), 3)
   assert.equal(
@@ -338,6 +405,16 @@ async function split({ js, click, fill, changed, expect, fits }) {
   await fill('#splitFind', 'TIMELINE.TEST')
   await findHere(js, '#edit-groupMessage', 'splitFind')
   await click('[data-h=includePaths]')
+  assert.deepEqual(await paths(), ['timeline.test.ts'])
+  await js('document.querySelector("#splitFind").focus()')
+  assert.equal(await press(js, 'z', { [primary]: true }), false)
+  await click('[data-h=undoStructure]')
+  assert.deepEqual(await paths(), [])
+  assert.equal(
+    await js('document.querySelector("#splitFind").value'),
+    'TIMELINE.TEST',
+  )
+  await click('[data-h=redoStructure]')
   assert.deepEqual(await paths(), ['timeline.test.ts'])
   await click('#previewEdits')
   await expect(`document.activeElement.id === 'edit-groupMessage' &&

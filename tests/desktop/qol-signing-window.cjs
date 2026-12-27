@@ -144,6 +144,10 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await expect(
       'document.querySelector("#signingQuery").getAttribute("aria-activedescendant")==="signingOption-1"',
     )
+    await fill('#signingQuery', 'iqbal NADIA@ loaded')
+    await expect(
+      'document.querySelectorAll("#signingResults [role=option]").length===1 && document.querySelector("#signingResults").innerText.includes("Nadia Iqbal")',
+    )
     await fill('#signingQuery', '<img src=x>')
     await expect(
       '!document.querySelector("#signingResults img, #signingResults [role=option]")',
@@ -287,11 +291,19 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
       )
     await fill('#trustedFingerprint', 'SHA256:' + different)
     await expect(
-      'document.querySelector("#fingerprintResult").innerText.includes("differ") && !document.querySelector("#fingerprintChoice button")',
+      'document.querySelector("#fingerprintResult").innerText.includes("First difference at character") && !document.querySelector("#fingerprintChoice button") && document.querySelectorAll("#draftFingerprint mark").length===1',
+    )
+    assert.equal(
+      await js('document.querySelector("#draftFingerprint").textContent'),
+      ssh,
+    )
+    await click('#copyDraftFingerprint')
+    await expect(
+      'document.querySelector("#fingerprintFeedback").textContent==="Fingerprint copied."',
     )
     await fill('#trustedFingerprint', ssh)
     await expect(
-      'document.querySelector("#fingerprintResult").innerText.includes("Full fingerprints match")',
+      'document.querySelector("#fingerprintResult").innerText.includes("Full fingerprints match") && !document.querySelector("#draftFingerprint mark") && !document.querySelector("#fingerprintFeedback").textContent',
     )
     await key('Escape')
     await closed()
@@ -349,6 +361,18 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await expect(
       'document.querySelector("#keyInfo").innerText.includes("40 or 64") && !document.querySelector("[data-action=copyPublicKey]")',
     )
+    await expect(
+      'document.querySelector("[data-signing=compare]").innerText.includes("Find by fingerprint")',
+    )
+    await open('compare')
+    await fill('#trustedFingerprint', grouped)
+    await expect(
+      '!!document.querySelector("#fingerprintChoice button") && !document.querySelector("#draftFingerprint")',
+    )
+    await key('Enter')
+    await key('Escape')
+    await closed()
+    assert.equal(await value('#fingerprint'), '0123')
     await fill('#fingerprint', grouped)
     assert.equal(await value('#localKey'), gpg)
     await open('compare')
@@ -443,9 +467,113 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
   }
 }
 
+async function review({ js, click, fill, waitFor, shot, ids, clipboardText }) {
+  const field = (selector, expression) =>
+    js(`document.querySelector('${selector}')${expression}`)
+  const key = (selector, key, modifiers = {}) =>
+    js(`{
+      const target = document.querySelector('${selector}')
+      target.focus()
+      target.dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({ key, bubbles: true, cancelable: true, ...modifiers })}))
+    }`)
+  const selected = () => field('#reviewList [aria-selected=true]', '.title')
+  const ready = () =>
+    waitFor(() => field('#reviewViewed', '.disabled === false'))
+  const jump = async (position) => {
+    await fill('#reviewPosition', position)
+    await key('#reviewPosition', 'Enter')
+  }
+  await ready()
+  await key('#reviewList', 'v')
+  assert.equal(
+    await field('#reviewProgress', '.textContent'),
+    'Viewed 1 of 52 listed',
+  )
+  assert.equal(
+    await field('#reviewList [aria-selected=true] .review-check', '.hidden'),
+    false,
+  )
+  await click('#reviewHideViewed')
+  assert.equal(await selected(), ids[0])
+  await fill('#reviewQuery', ids[51])
+  assert.match(
+    await field('#reviewDetail', '.innerText'),
+    /All matching commits viewed/,
+  )
+  assert.ok(await field('#copyReviewedId', '.disabled'))
+  await click('#reviewClear')
+  assert.equal(await js('document.activeElement.id'), 'reviewQuery')
+  await jump('53')
+  assert.equal(await selected(), ids[0])
+  assert.match(
+    await field('#reviewFeedback', '.innerText'),
+    /Enter a position from 1 to 52/,
+  )
+  await jump('50')
+  assert.equal(await selected(), ids[49])
+  assert.equal(await js('document.activeElement.id'), 'reviewList')
+  await key('#reviewDetail', 'j')
+  assert.equal(await selected(), ids[50])
+  await key('#reviewList', 'k')
+  assert.equal(await selected(), ids[49])
+  await key(
+    '#reviewList',
+    'c',
+    process.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true },
+  )
+  await waitFor(() => clipboardText() === ids[49])
+
+  const { Workspace } = require('../../desktop/workspace.cjs')
+  const request = Workspace.prototype.request
+  try {
+    Workspace.prototype.request = async function (action, ...args) {
+      if (action === 'detail' && args[0] === ids[48])
+        throw new Error('Temporary <img src=x> failure')
+      return request.call(this, action, ...args)
+    }
+    await jump('49')
+    await waitFor(() => js('!!document.querySelector("#reviewRetry")'))
+    assert.ok(await field('#reviewViewed', '.disabled'))
+    assert.ok(await js('!document.querySelector("#reviewDetail img")'))
+    await key('#reviewList', 'v')
+    assert.equal(
+      await field('#reviewProgress', '.textContent'),
+      'Viewed 1 of 52 listed',
+    )
+  } finally {
+    Workspace.prototype.request = request
+  }
+  await click('#reviewRetry')
+  await ready()
+  assert.equal(await selected(), ids[48])
+  await click('#reviewHideViewed')
+  await click('#reviewViewed')
+  assert.equal(await selected(), ids[49])
+  assert.equal(await field('#reviewCount', '.textContent'), 'of 50')
+  await click('#copyReviewedPage')
+  await waitFor(
+    () =>
+      clipboardText() === ids.filter((_, i) => i !== 48 && i !== 51).join('\n'),
+  )
+  await ready()
+  await shot('signing-checklist')
+  await click('#closeReview')
+  await waitFor(() => field('#signingReview', '.childElementCount === 0'))
+  await click('#plan [data-action=inspectReplacements]')
+  await ready()
+  assert.equal(await selected(), ids[51])
+  assert.equal(
+    await field('#reviewProgress', '.textContent'),
+    'Viewed 2 of 52 listed',
+  )
+  assert.ok(await field('#reviewViewed', '.checked'))
+  await key('#reviewDetail', 'v')
+  assert.equal(await field('#reviewViewed', '.checked'), false)
+}
+
 if (require.main === module)
   require('node:test')(
     'all loaded identities and exact signing fingerprints are searchable',
     checkChoices,
   )
-module.exports = { exercise }
+module.exports = { exercise, review }

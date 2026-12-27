@@ -26,13 +26,24 @@
 #draftPreview .draft-filter input {
   padding-block: 8px;
 }
+#draftPreview .draft-find {
+  gap: 5px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--edge);
+}
+#draftPreview #draftFindCount {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  margin-inline: 5px;
+}
 #draftPreview .draft-pager {
   margin-top: 8px;
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
 #draftPreview #draftSearchHelp {
-  margin: 8px 0;
+  margin: 8px 0 0;
   color: var(--muted);
   font-size: 11px;
   line-height: 1.9;

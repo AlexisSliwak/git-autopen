@@ -136,6 +136,29 @@ function initial() {
   return { format, global: structuredClone(defaults), projects: {} }
 }
 
+function swapShortcuts(shortcuts, action, proposal) {
+  if (!record(proposal)) throw new Error(invalid)
+  const { owner, current, requested } = proposal
+  if (
+    Object.keys(proposal).length !== 3 ||
+    typeof action !== 'string' ||
+    !Object.hasOwn(shortcuts, action) ||
+    typeof owner !== 'string' ||
+    !Object.hasOwn(shortcuts, owner) ||
+    owner === action ||
+    !requested
+  )
+    throw new Error(invalid)
+  // Require the exact pair shown in the conflict. replace() rechecks the
+  // whole preferences file under lock before saving both changes together.
+  if (shortcuts[action] !== current || shortcuts[owner] !== requested)
+    throw new Error(
+      'Shortcuts changed. Review the current bindings and try again.',
+    )
+  shortcuts[action] = requested
+  shortcuts[owner] = current
+}
+
 const saveError =
   'Could not save preferences. Check disk space and access to your application data folder, then retry.'
 const busy =
@@ -264,6 +287,8 @@ class Preferences {
     const next = structuredClone(this.data)
     if (scope === 'shortcut' && Object.hasOwn(defaults.shortcuts, key)) {
       next.global.shortcuts[key] = value
+    } else if (scope === 'swapShortcuts') {
+      swapShortcuts(next.global.shortcuts, key, value)
     } else if (
       scope === 'global' &&
       Object.hasOwn(defaults, key) &&

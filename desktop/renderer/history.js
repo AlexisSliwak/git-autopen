@@ -206,7 +206,7 @@ const historyWorkspace = (() => {
     return !s.editor?.dirty || (await api.discardHistory())
   }
   function savedProfileChanged() {
-    s.review = null
+    historyEditor.endReview(s)
     clearChecks()
     filter()
   }
@@ -290,17 +290,14 @@ const historyWorkspace = (() => {
       escape(value.slice(hit.index + hit[0].length))
     )
   }
-  function filter(state = s) {
-    if (!state.data) return
+  function matchRows(state, rows) {
     const query =
       state.selectionView?.search ??
       (state.searchMode === 'loaded' ? state.search : '')
-    const rows = state.selectionView ? selectedRows(state) : state.data.rows
     const kind = state.selectionView ? 'all' : state.type
     const refine = state.selectionView ? null : state.refine
-    state.dates = model.preferences.effective.dates
     const filtered = kind !== 'all' || !!query.trim() || hasCriteria(refine)
-    state.matches = !filtered
+    const matches = !filtered
       ? null
       : commitGraph.filter(
           rows,
@@ -311,6 +308,14 @@ const historyWorkspace = (() => {
           state.checks,
           { ...refine, utc: state.dates === 'utc' },
         )
+    return { matches, query, refine }
+  }
+  function filter(state = s) {
+    if (!state.data) return
+    const rows = state.selectionView ? selectedRows(state) : state.data.rows
+    state.dates = model.preferences.effective.dates
+    const { matches, query, refine } = matchRows(state, rows)
+    state.matches = matches
     if (!state.matches?.length) state.neighbors = null
     state.visible = state.neighbors ? rows : (state.matches ?? rows)
     state.highlight = highlightPattern(query)
@@ -321,7 +326,7 @@ const historyWorkspace = (() => {
       filtered:
         !!state.selectionView ||
         !!state.query ||
-        (filtered && !state.neighbors),
+        (!!matches && !state.neighbors),
       laneStart: state.laneStart,
     }
     state.layout = commitGraph.layout(state.visible, settings)
@@ -360,6 +365,15 @@ const historyWorkspace = (() => {
       return api.graph(request)
     })
   }
+  function olderMatch(page, added) {
+    // A commit can first qualify as empty when a later page supplies its
+    // parent. Include children on both sides of the old page boundary.
+    const candidates =
+      s.type === 'empty'
+        ? added.concat(page.flatMap((row) => s.children.get(row.id) || []))
+        : page
+    return matchRows(s, candidates).matches.length
+  }
   async function load(
     append = false,
     patch = {},
@@ -378,10 +392,24 @@ const historyWorkspace = (() => {
       snapshot: append ? s.data.snapshot : '',
       ...patch,
     }
-    const saved = direction && direction !== 'refresh' && s[direction].at(-1)
+    const older = direction === 'older'
+    const saved = ['back', 'forward'].includes(direction) && s[direction].at(-1)
     const previous =
       direction === 'refresh' && s.data && !s.editor && bookmark()
-    const data = await api.graph(options)
+    let page = 0
+    const data = append
+      ? await commitGraph.morePages(
+          s.data,
+          options,
+          (request) => {
+            if (older)
+              document.querySelector('.busy-line span').textContent =
+                'Finding older matches · Page ' + ++page + ' of 10'
+            return api.graph(request)
+          },
+          older ? olderMatch : undefined,
+        )
+      : await api.graph(options)
     const restore = saved && (await restorePages(saved, data))
     // Selection undo can name any loaded row. Keep it on a manual refresh
     // only when the snapshot and every previously loaded ID match in order.
@@ -389,7 +417,6 @@ const historyWorkspace = (() => {
       previous &&
       (await restorePages(previous, data)) &&
       data.rows.every((row, i) => row.id === s.data.rows[i].id)
-    if (append) data.rows = [...s.data.rows, ...data.rows]
     // Publish the new graph and navigation stacks only after all reads
     // succeed. A canceled or failed detail read must leave drafts intact.
     const same = s.data?.head === data.head && s.data?.branch === data.branch
@@ -469,10 +496,10 @@ const historyWorkspace = (() => {
       next.issue =
         'Refs or results changed. Showing current history with the old selection cleared.'
     index(next)
+    const hit = older && next.matches.find((row, i) => row !== s.matches[i])
+    const focus = hit?.id || next.focus
     const detail =
-      next.focus && !next.details.has(next.focus)
-        ? await api.detail(next.focus)
-        : null
+      focus && !next.details.has(focus) ? await api.detail(focus) : null
     s = next
     if (detail) retain(detail)
     if (model.repo.branch !== shortBranch(data.branch)) {
@@ -480,6 +507,7 @@ const historyWorkspace = (() => {
       resetPlan()
     }
     changedDraft()
+    return hit?.id
   }
   async function open() {
     if (!model.repo) return
@@ -537,9 +565,7 @@ const historyWorkspace = (() => {
     // Full details can arrive between focus and Copy. Use the same
     // bounded subject the graph shows for both single and batch copies.
     const shown = s.byId.get(row.id) || row
-    return (
-      shown.message.trimStart().split('\n', 1)[0].trimEnd() || '(no subject)'
-    )
+    return commitGraph.subject(shown.message)
   }
   function comparisonPin(row) {
     return { id: row.id, subject: rowSubject(row) }
@@ -549,7 +575,7 @@ const historyWorkspace = (() => {
   ) {
     if (s.editor) {
       s.staleHead = true
-      s.review = null
+      historyEditor.endReview(s)
       s.issue = reason
     } else reset()
   }
@@ -978,6 +1004,42 @@ const historyWorkspace = (() => {
       : 2
     s.scroll = Math.max(0, (index - above) * height())
   }
+  function olderButton() {
+    if (
+      !s.data.more ||
+      !s.matches ||
+      s.selectionView ||
+      s.editor ||
+      ['verified', 'unverified'].includes(s.type) ||
+      (s.type === 'mine' && !model.repo.profile)
+    )
+      return ''
+    return histButton(
+      'findOlder',
+      'Find older matches',
+      'down',
+      'quiet',
+      'title="Load up to 10 more pages and go to the first new match"',
+    )
+  }
+  async function findOlder() {
+    if (!s.data.more || !s.matches || s.selectionView || s.editor) return
+    let hit
+    const start = s.data.rows.length
+    await run('Finding older matches…', async () => {
+      hit = await load(true, {}, 'older')
+    })
+    if (model.error || model.page !== 'history') return
+    if (hit) return focusRow(hit, { center: true })
+    toast(
+      s.data.more
+        ? 'No matches in ' +
+            (s.data.rows.length - start).toLocaleString() +
+            ' more commits. Search again to continue.'
+        : 'No more matches in this history.',
+    )
+    document.getElementById('graphViewport').focus({ preventScroll: true })
+  }
   function matchControls(matched) {
     const bar = document.getElementById('historyMatches')
     const count = s.matches?.length
@@ -1038,7 +1100,7 @@ const historyWorkspace = (() => {
             'title="Add matching loaded commits to the selection"',
           )
     bar.innerHTML = `<span role="status">${label}</span>${navigate}${context}
-      ${s.selectionView ? '' : selection}
+      ${olderButton()}${s.selectionView ? '' : selection}
       <span class="grow"></span>${histButton('clearFilters', s.selectionView ? 'Clear search' : 'Clear filters', 'x', 'quiet')}`
   }
   function moveMatch(direction, focus = true) {
@@ -1153,10 +1215,13 @@ const historyWorkspace = (() => {
   }
   async function copyRows(rows, summaries = false) {
     if (!rows.length) return
+    const summaryId = summaries && commitGraph.summaryIds(s.byId, rows)
     const lines = []
     let length = 0
     for (const row of rows) {
-      const line = summaries ? short(row.id) + ' ' + rowSubject(row) : row.id
+      const line = summaries
+        ? summaryId(row.id) + ' ' + rowSubject(row)
+        : row.id
       length += line.length + (lines.length ? 1 : 0)
       if (length > 2 * 1024 * 1024)
         return toast('Too much text to copy. Select fewer commits.')
@@ -1197,6 +1262,7 @@ const historyWorkspace = (() => {
       if (s.order !== 'first') options.push(['paths', 'All connecting paths'])
     }
     if (hidden) options.push(['shown', 'Deselect hidden commits'])
+    if (!s.selectionView) options.push(['paste', 'Paste commit IDs…'])
     if (count) {
       if (!s.selectionView) options.push(['selection', 'Show selected commits'])
       options.push(
@@ -1249,6 +1315,14 @@ const historyWorkspace = (() => {
     switch (mode) {
       case 'selection':
         return showSelection(true)
+      case 'paste':
+        if (s.selectionView) return
+        return showSelectionPaste(s, (ids) => {
+          s.issue = ''
+          choose(s.selected.union(ids), s.anchor)
+          selectionChanged()
+          announce(ids.size.toLocaleString() + ' added to the selection.')
+        })
       case 'verify':
         return checkSignatures(s.selected.size ? selectedRows() : visible, true)
       case 'selectMatches':
@@ -1389,7 +1463,7 @@ const historyWorkspace = (() => {
       ${count ? histIcon('clear', 'Clear selection', 'x') : ''}
       ${s.undoSelection.length ? histIcon('undoSelection', 'Undo selection · ' + shortcutLabel('Z'), 'undo') : ''}
       ${s.redoSelection.length ? histIcon('redoSelection', 'Redo selection · ' + shortcutLabel('Shift+Z'), 'redo') : ''}
-      ${s.visible.length || count ? tools(count, hidden, signed) : ''}
+      ${s.data.rows.length ? tools(count, hidden, signed) : ''}
       ${s.data.more && !s.selectionView ? histButton('more', 'Load more', 'down', 'quiet') : ''}
       <span class="grow"></span>
       ${count === 2 ? histButton('compare', 'Compare', 'diff', 'quiet') : ''}
@@ -1414,6 +1488,10 @@ const historyWorkspace = (() => {
     if (!n) {
       viewport.removeAttribute('aria-activedescendant')
       const matches = s.data.rows.length || s.query
+      if (!s.selectionView && s.type === 'mine' && !model.repo.profile) {
+        list.innerHTML = `<div class="no-commits">${glyph('key-round')}<h3>Set up your identity</h3><p>My commits uses the name, email and match rule in your saved signing profile.</p>${button('profile', 'Set up signing profile', 'key-round', 'mini')}${histButton('clearFilters', 'Clear filters', 'x', 'quiet')}</div>`
+        return
+      }
       if (
         !s.selectionView &&
         s.refine?.through &&
@@ -1436,7 +1514,8 @@ const historyWorkspace = (() => {
             ? histButton('resolveCommit', 'Look up commit ID', 'commit')
             : histButton('searchMessages', 'Search all messages', 'search')
           : ''
-      list.innerHTML = `<div class="no-commits">${icon('git-branch')}<h3>${matches ? 'No matching commits' : 'No commits here yet'}</h3><p>${s.selectionView ? 'Try another search within the selection.' : search ? 'No matches in the loaded rows.' : matches ? 'Try another search or clear your filters.' : 'Choose another ref or make a first commit with Git.'}</p>${search}${matches ? histButton('clearFilters', 'Clear filters', 'refresh-cw') : ''}</div>`
+      const older = olderButton()
+      list.innerHTML = `<div class="no-commits">${icon('git-branch')}<h3>${matches ? 'No matching commits' : 'No commits here yet'}</h3><p>${s.selectionView ? 'Try another search within the selection.' : search || older ? 'No matches in the loaded rows.' : matches ? 'Try another search or clear your filters.' : 'Choose another ref or make a first commit with Git.'}</p>${older}${search}${matches ? histButton('clearFilters', 'Clear filters', 'refresh-cw') : ''}</div>`
       return
     }
     const start = Math.max(0, Math.floor(viewport.scrollTop / height()) - 7)
@@ -1864,10 +1943,12 @@ const historyWorkspace = (() => {
     }
     return reload({ scope: id, order: 'topo', filter: 'path', query: path })
   }
-  async function finder(tab, positions) {
+  async function finder(tab, positions, location) {
     if (tab !== 'actions' && model.repo && !s.data)
       await run('Reading local history…', open)
-    const row = current()
+    const row = location
+      ? { id: location.id, tree: s.byId.get(location.id)?.tree }
+      : current()
     const inHistory = (callback) => async (value) => {
       if (model.page !== 'history') {
         await actions.history()
@@ -1882,6 +1963,7 @@ const historyWorkspace = (() => {
         loadJump:
           model.repo && !s.data ? (saved) => finder('jump', saved) : null,
         row,
+        location,
         refName,
         date,
         jump: inHistory(jump),
@@ -2108,6 +2190,8 @@ const historyWorkspace = (() => {
         return travel(action)
       case 'more':
         return run('Loading more history…', () => load(true))
+      case 'findOlder':
+        return findOlder()
       case 'selection':
         return showSelection(true)
       case 'resumeGraph':
@@ -2163,6 +2247,8 @@ const historyWorkspace = (() => {
         return openFiles()
       case 'compare':
         return openFiles(true)
+      case 'compareDetails':
+        return commitComparison.compareDetails(s.comparison)
       case 'pin':
         if (!row) return
         s.pin = s.pin?.id === row.id ? null : comparisonPin(row)
@@ -2300,7 +2386,7 @@ const historyWorkspace = (() => {
         )
       }
       case 'backEdit':
-        s.review = null
+        historyEditor.endReview(s)
         inspector()
         document.querySelector('#edit-operation')?.focus()
         break
@@ -2320,7 +2406,7 @@ const historyWorkspace = (() => {
                 () => load(),
               )
             } catch (error) {
-              s.review = null
+              historyEditor.endReview(s)
               adopt(await api.state())
               throw error
             }
@@ -2642,6 +2728,7 @@ const historyWorkspace = (() => {
     reset,
     open,
     finder,
+    pasteSelection: () => select('paste'),
     render: renderWorkspace,
     header,
     sources,
@@ -2666,9 +2753,7 @@ const historyWorkspace = (() => {
     hasEditor: () => !!s.editor,
     hasDraft: () => !!s.editor?.dirty,
     hasReview: () => !!s.review,
-    clearReview: () => {
-      s.review = null
-    },
+    clearReview: () => historyEditor.endReview(s),
     showAt: async (id, name) => {
       await load(false, { scope: id, query: '', filter: '' }, '', name)
     },

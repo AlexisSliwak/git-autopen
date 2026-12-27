@@ -151,12 +151,21 @@
 .diff-search {
   flex: 1 1 150px;
   flex-wrap: wrap;
-  max-width: 500px;
+  max-width: 590px;
   gap: 9px;
 }
 .diff-matches {
   flex-wrap: wrap;
   min-width: 0;
+}
+#diffScope {
+  margin-right: 5px;
+  min-width: 0;
+  width: auto;
+}
+#diffScope:has(option:checked:not([value=''])) {
+  color: var(--accent);
+  border-color: var(--accent-line);
 }
 .diff-matches .button.mini {
   font-size: 11px;
@@ -261,11 +270,28 @@
   }
 }
 @container panel (max-width: 455px) {
-  .diff-tools > .button.mini {
-    padding-inline: 5px;
+  .diff-tools,
+  .compare-bar,
+  .divergence,
+  .patch-title,
+  .diff-file-bar {
+    padding-block: 4px;
+  }
+  .diff-view .icon-button {
+    width: 26px;
+    height: 26px;
+  }
+  .divergence .glyph {
+    margin: 0;
+  }
+  .diff-tools > .button.mini,
+  .divergence .button.mini {
+    padding-inline: 4px;
+    margin-left: auto;
     font-size: 11px;
   }
   .diff-tools > .button .glyph,
+  .divergence .button .glyph,
   .patch-title > span:first-child .glyph {
     display: none;
   }
@@ -274,9 +300,15 @@
   }
   .diff-search {
     flex-basis: 100%;
+    gap: 5px;
   }
   .diff-search #diffFind {
+    flex-basis: 110px;
     max-width: none;
+  }
+  /* Share a line with the scope selector before wrapping the result controls. */
+  .diff-matches:not([hidden]) {
+    display: contents;
   }
   .diff-file-nav {
     order: 1;
@@ -296,6 +328,6 @@
     margin-right: auto;
   }
   .diff-body {
-    min-height: 245px;
+    min-height: 270px;
   }
 }

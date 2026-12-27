@@ -11,6 +11,7 @@
     <link rel="stylesheet" href="icons.css" />
     <link rel="stylesheet" href="style.css" />
     <link rel="stylesheet" href="draft-preview.css" />
+    <link rel="stylesheet" href="commit-comparison.css" />
     <link rel="stylesheet" href="settings.css" />
     <link rel="stylesheet" href="history.css" />
     <link rel="stylesheet" href="editor.css" />
@@ -23,11 +24,13 @@
     <script src="signing-review.js" defer></script>
     <script src="graph.js" defer></script>
     <script src="diff.js" defer></script>
+    <script src="commit-comparison.js" defer></script>
     <script src="editor.js" defer></script>
     <script src="finder.js" defer></script>
     <script src="commit-menu.js" defer></script>
     <script src="history.js" defer></script>
     <script src="navigation.js" defer></script>
+    <script src="tracked-files.js" defer></script>
     <script src="backups.js" defer></script>
     <script src="draft-preview.js" defer></script>
     <script src="guide.js" defer></script>
@@ -59,7 +62,10 @@
       </div>
       <div class="rail-bottom">
         <nav aria-label="Help">
-          <button data-page="guide" title="History guide">
+          <button
+            data-page="guide"
+            title="History guide · F1 for help with this view"
+          >
             <i class="icon i-book-open"></i><span>History guide</span>
           </button>
           <button data-page="settings" title="Settings">
@@ -101,6 +107,66 @@
     </div>
     <div id="live" class="sr-only" role="status" aria-live="polite"></div>
     <div id="toast" role="status" hidden></div>
+    <dialog id="contextHelp" aria-labelledby="helpTitle" closedby="any">
+      <div class="modal-head">
+        <h2 id="helpTitle">Quick help</h2>
+        <button
+          type="button"
+          class="icon-button"
+          aria-label="Close help"
+          id="helpClose"
+        >
+          <i class="icon i-x" aria-hidden="true"></i>
+        </button>
+      </div>
+      <select id="helpTopic" aria-label="Help topic" autofocus></select>
+      <div
+        id="helpText"
+        role="region"
+        aria-label="Instructions"
+        tabindex="0"
+      ></div>
+      <div class="actions">
+        <button class="button" type="button" id="helpGuide">
+          Open in History guide
+        </button>
+        <button class="button primary" type="button" id="helpReturn">
+          Return to work
+        </button>
+      </div>
+    </dialog>
+    <div id="folderDrop" hidden>
+      <div>
+        <i class="icon i-folder-open" aria-hidden="true"></i>Drop one repository
+        folder to open
+      </div>
+    </div>
+    <dialog id="folderLocation" aria-labelledby="locationTitle">
+      <form id="locationForm">
+        <h2 id="locationTitle">Open by path</h2>
+        <p>
+          Enter the full path to a trusted folder. You’ll confirm it before Git
+          reads the repository.
+        </p>
+        <label for="locationPath">Folder path</label>
+        <input
+          id="locationPath"
+          required
+          maxlength="32767"
+          spellcheck="false"
+          autocomplete="off"
+          aria-describedby="locationError"
+          autofocus
+        />
+        <p id="locationError" class="modal-error" role="alert"></p>
+        <div class="actions">
+          <button type="button" class="button" data-action="cancelLocation">
+            Cancel
+          </button>
+          <button type="submit" class="button primary">Continue</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="releaseNotes" aria-labelledby="notesTitle" closedby="any">
       <div class="modal-head">
         <h2 id="notesTitle">What’s New</h2>
@@ -112,10 +178,47 @@
           <i class="icon i-x"></i>
         </button>
       </div>
-      <h3></h3>
-      <p></p>
+      <div class="notes-version">
+        <h3 id="notesVersion"></h3>
+        <button type="button" class="link" id="switchNotes" hidden></button>
+      </div>
+      <div class="notes-tools">
+        <input
+          type="search"
+          id="notesFind"
+          placeholder="Find in release notes"
+          aria-label="Find in release notes"
+          aria-controls="notesText"
+          autocomplete="off"
+          spellcheck="false"
+          maxlength="256"
+        />
+        <span id="notesCount" role="status"></span>
+        <button
+          type="button"
+          class="button mini quiet"
+          data-notes-step="-1"
+          title="Previous match (Shift+Enter)"
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          class="button mini quiet"
+          data-notes-step="1"
+          title="Next match (Enter)"
+        >
+          Next
+        </button>
+      </div>
+      <p id="notesText" tabindex="0" aria-labelledby="notesVersion"></p>
     </dialog>
     <dialog id="repositories" closedby="any" aria-label="Repositories"></dialog>
+    <dialog
+      id="trackedFiles"
+      aria-labelledby="trackedHeading"
+      closedby="any"
+    ></dialog>
     <dialog id="labelDialog" aria-labelledby="labelTitle">
       <form id="labelForm">
         <h2 id="labelTitle">Label repository</h2>

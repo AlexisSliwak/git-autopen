@@ -45,8 +45,9 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
 
 - Keep folder selection, confirmation, process execution and the reviewed plan in
   the Electron main process. Expose narrow operations through the sandboxed
-  preload. Keep the public workflow in the desktop app. The historical command
-  driver under `tests/support/driver/` exists for regression tests only.
+  preload. Confirm typed and dropped folder paths in a native prompt before
+  inspecting them. Keep the public workflow in the desktop app. The historical
+  command driver under `tests/support/driver/` exists for regression tests only.
 - Revalidate the repository binding before reusing an `autopen-engine serve`
   reader. Keep desktop writes in fresh processes and retire read workers after writes.
 - Recent folder labels are display text only. Check the actual folder and
@@ -55,8 +56,9 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   separate from saved work and pending Git transactions. Capture live edits
   before closing or switching folders. Preserve them on cancellation or failure.
   Recheck the branch, tip and selection before recovering edits. Never restore
-  approval of a rewrite. Imported profiles are drafts. A path in a file cannot
-  authorize running a program.
+  approval of a rewrite. Retire a selective review in the main process when
+  editing resumes. Filtering or marking entries viewed never changes the plan.
+  Imported profiles are drafts. A path in a file cannot authorize running a program.
 - Keep global preferences separate from repository profiles and recovery data.
   Resetting preferences must preserve both. Record only known action and outcome
   codes with timestamps in diagnostics. Never log IPC values or tool output.
@@ -86,6 +88,9 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   original commit ID, including entries beyond the display limit. Keep setup
   repository-local. Leave other branches, tags, remotes, and future
   commit-signing behavior alone.
+- Keep Tracked changes read-only. Its bounded display and the short refusal
+  share a status parser. Any tracked changes block a rewrite even if the
+  display is filtered, clipped or unreadable.
 - Preserve commit bytes outside reviewed fields and required parent and signature
   updates. Keep unknown headers, non-UTF-8 content and native paths lossless.
   For [selective edits](docs/history.md), bind the exact request and affected

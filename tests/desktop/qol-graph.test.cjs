@@ -34,6 +34,121 @@ const find = (filters, query = '', kind = 'all', data = rows) =>
     ...filters,
   })
 
+test('pasted IDs and copied summaries resolve only against the loaded graph', () => {
+  const a = 'abcd1234' + '0'.repeat(32)
+  const b = 'abcd1235' + '1'.repeat(32)
+  const c = 'fffffff' + '2'.repeat(33)
+  const parse = graph.selectionParser(
+    new Map([b, c, a].map((oid) => [oid, {}])),
+  )
+  assert.deepEqual(parse('   \n'), new Set())
+  assert.deepEqual(
+    parse(
+      ' ABCD1234  ignored [subject] \r\n' + b + '\n\n' + a + '\nfffffff\t<tag>',
+    ),
+    new Set([a, b, c]),
+  )
+  for (const [line, error] of [
+    ['abcd123', /Line 3.*more than one/],
+    ['abcd1233', /Line 3.*loaded/],
+    ['ffffffff', /Line 3.*loaded/],
+    ['abcd12', /Line 3.*ID/],
+    ['<b>abcd1234</b>', /Line 3.*ID/],
+    ['abcd1234g', /Line 3.*ID/],
+    ['f'.repeat(65), /Line 3.*ID/],
+  ])
+    assert.throws(() => parse(a + '\n\n' + line), error)
+  const long = 'f'.repeat(64)
+  const sha256 = graph.selectionParser(new Map([[long, {}]]))
+  assert.deepEqual(
+    sha256(long.toUpperCase() + '\n' + long.slice(0, 62)),
+    new Set([long]),
+  )
+})
+
+test('copied summaries remain reusable when a hidden row shares the prefix', () => {
+  for (const size of [40, 64]) {
+    const first = 'a'.repeat(size)
+    const peer = first.slice(0, -1) + 'b'
+    const unique = 'b'.repeat(size)
+    const rows = new Map([unique, first, peer].map((id) => [id, {}]))
+    const summarize = graph.summaryIds(rows, [{ id: first }, { id: unique }])
+    assert.equal(summarize(unique), unique.slice(0, 8))
+    const text = summarize(first) + ' a\n' + summarize(unique) + ' b'
+    assert.deepEqual(
+      graph.selectionParser(rows)(text),
+      new Set([first, unique]),
+    )
+  }
+})
+
+test('a copied subject cannot supply another ID when pasted as a selection', () => {
+  const ids = ['a', 'b', 'c'].map((digit) => digit.repeat(40))
+  const parse = graph.selectionParser(new Map(ids.map((oid) => [oid, {}])))
+  const title = graph.subject('  Title\rbbbbbbbb extra\r' + ids[2] + '\r\nBody')
+  const line = ids[0].slice(0, 8) + ' ' + title
+  assert.deepEqual(parse(line), new Set([ids[0]]))
+  assert.deepEqual(parse(line + '\r\n' + ids[2]), new Set([ids[0], ids[2]]))
+  assert.equal(title, 'Title bbbbbbbb extra ' + ids[2])
+  assert.equal(graph.subject(' \r\n '), '(no subject)')
+})
+
+test('pasted selections bound input before matching without silently truncating IDs', () => {
+  const oid = 'a'.repeat(40)
+  const parse = graph.selectionParser(new Map([[oid, {}]]))
+  const lines = 'aaaaaaa\n'.repeat(10000)
+  assert.deepEqual(parse(lines), new Set([oid]))
+  assert.throws(() => parse(lines + oid), /10,000/)
+  const limit = (oid + ' ').padEnd(2 * 1024 * 1024, 'z')
+  assert.deepEqual(parse(limit), new Set([oid]))
+  assert.throws(() => parse(limit + 'x'), /too long/i)
+})
+
+test('finding older matches stops on the first matching page and keeps the original graph intact', async () => {
+  const request = { scope: 'all', order: 'topo', filter: 'path', query: 'file' }
+  const data = { snapshot: id(99), rows: rows.slice(0, 1), more: true }
+  const read = async (options) => {
+    const { offset } = options
+    assert.deepEqual(options, { ...request, offset, snapshot: data.snapshot })
+    return { ...data, rows: [rows[offset]], more: offset < 3 }
+  }
+  assert.deepEqual(
+    (await graph.morePages(data, request, read)).rows,
+    rows.slice(0, 2),
+  )
+  const result = await graph.morePages(data, request, read, (page) =>
+    page.some((row) => row.signature),
+  )
+  assert.deepEqual(result.rows, rows.slice(0, 3))
+  assert.equal(result.more, true)
+  const end = await graph.morePages(result, request, read, () => false)
+  assert.deepEqual(end.rows, rows)
+  assert.equal(end.more, false)
+  assert.deepEqual(data.rows, rows.slice(0, 1))
+  assert.deepEqual(result.rows, rows.slice(0, 3))
+})
+
+test('older searches bound each request and discard partial results on a failed or stale page', async () => {
+  const data = { snapshot: id(99), rows: [rows[0]], more: true }
+  const read = async ({ offset }) => ({ ...data, rows: [{ id: id(offset) }] })
+  const result = await graph.morePages(data, {}, read, () => false)
+  assert.equal(result.rows.length, 11)
+  assert.equal(result.more, true)
+  for (const broken of [{ snapshot: id(0) }, { rows: [] }, null]) {
+    const fail = async (request) => {
+      if (request.offset < 3) return read(request)
+      if (!broken) throw new Error('Read canceled.')
+      return { ...data, ...broken }
+    }
+    await assert.rejects(
+      graph.morePages(data, {}, fail, () => false),
+      broken ? /History changed/ : /Read canceled/,
+    )
+    assert.deepEqual(data.rows, [rows[0]])
+    assert.equal(data.more, true)
+  }
+})
+
 test('loaded searches match literal IDs, metadata and even the last ref on shared tips', () => {
   const hit = {
     ...rows[2],

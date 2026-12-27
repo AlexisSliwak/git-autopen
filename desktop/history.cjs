@@ -37,6 +37,33 @@ function chunks(fields, width, parse) {
     result.push(parse(fields.slice(i, i + width)))
   return result
 }
+async function trackedFiles(workspace) {
+  const [more, ...fields] = await workspace.request('tracked-files')
+  if (more === 'bare' && !fields.length)
+    return { bare: true, more: false, rows: [] }
+  const clipped = flag(more)
+  const invalidReport =
+    'Git returned incomplete tracked changes. Refresh and try again.'
+  if (
+    fields.length > 3000 ||
+    (clipped && fields.length !== 3000) ||
+    fields.length % 3
+  )
+    throw new Error(invalidReport)
+  const rows = chunks(fields, 3, ([scope, label, paths]) => {
+    if (
+      !['staged', 'unstaged', 'both', 'conflict'].includes(scope) ||
+      !label ||
+      !paths ||
+      /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(
+        requireText(label, 96) + requireText(paths, 8192),
+      )
+    )
+      throw new Error(invalidReport)
+    return { scope, label, paths }
+  })
+  return { more: clipped, rows }
+}
 function commit(fields) {
   if (fields.length !== 13) throw new Error('The commit detail is incomplete.')
   const [
@@ -128,6 +155,15 @@ async function graph(workspace, options) {
 }
 async function detail(workspace, oid) {
   return commit(await workspace.request('detail', id(oid)))
+}
+// Keep a comparison on the cancelable foreground reader. Single-commit
+// navigation can still supersede its own detail reads independently.
+async function compareDetails(workspace, left, right) {
+  const fields = await workspace.request('compare-details', id(left), id(right))
+  const pair = chunks(fields, 13, commit)
+  if (pair.length !== 2 || pair[0].id !== left || pair[1].id !== right)
+    throw new Error('Unexpected commits. Open the comparison again.')
+  return pair
 }
 // Keep the command line bounded even for SHA-256 repositories on Windows.
 // Check the fingerprint before displaying any badge from this batch.
@@ -441,8 +477,10 @@ async function discover(workspace, mode, path) {
 }
 module.exports = {
   graph,
+  trackedFiles,
   graphQuery,
   detail,
+  compareDetails,
   verify,
   diff,
   resolve,

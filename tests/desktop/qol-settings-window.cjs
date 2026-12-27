@@ -121,6 +121,13 @@ async function exercise({
   await click('[data-action=copyLog]')
   await settled()
   assert.equal(clipboardText(), shown)
+  await click('[data-action=copySupport]')
+  await expect(
+    'document.querySelector("#toast").innerText.includes("Support summary copied")',
+  )
+  const build = await js('document.querySelector("#supportBuild").textContent')
+  assert.match(build, /^Git Autopen Stable v[\d.]+ · Update channel Nightly$/)
+  assert.equal(clipboardText(), build + '\n\n' + shown)
   await click('[data-action=refreshLog]')
   await settled()
   assert.equal(await js(log), shown)
@@ -160,6 +167,20 @@ async function exercise({
   await expect(
     'document.activeElement.dataset.option === "dates" && document.activeElement.dataset.scope === "project"',
   )
+  await click('#settingsReturn')
+  await expect(
+    'document.querySelector("#settingsQuery").value === "UTC" && document.activeElement.dataset.settingIndex === "1"',
+  )
+  await key('ArrowUp')
+  await js('document.activeElement.click()')
+  await expect(
+    'document.activeElement.matches("select[data-option=dates][data-scope=global]")',
+  )
+  await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+    key:'ArrowLeft', altKey:true, bubbles:true, cancelable:true
+  }))`)
+  await expect('document.activeElement.dataset.settingIndex === "0"')
+  await key('Escape')
   await text('1 override')
   await fits()
   assert.equal(
@@ -247,6 +268,11 @@ async function exercise({
   )
   await text('Using global settings')
   assert.deepEqual((await preferences()).overrides, {})
+  await click('#settingsReturn')
+  await expect(
+    'document.activeElement.id === "settingsQuery" && document.activeElement.value === "customized project" && !document.querySelector("[data-setting-index]")',
+  )
+  await key('Escape')
   assert.ok(
     await js('!document.querySelector("[data-restore-option=density]")'),
   )
@@ -283,6 +309,75 @@ async function exercise({
   assert.match(digest, /^[0-9a-f]{64}$/)
   assert.equal(clipboardText(), digest)
   assert.ok(await js('document.querySelector("#updateStatus details").open'))
+
+  await click('[data-action=offeredNotes]')
+  await expect(
+    'document.querySelector("#releaseNotes").open && document.querySelector("#notesVersion").innerText.includes("Nightly")',
+  )
+  await key('f', true)
+  await expect('document.activeElement.id === "notesFind"')
+  await fill('#notesFind', '<IMG SRC=X>')
+  await expect(
+    'document.querySelector("#notesText mark")?.textContent === "<img src=x>" && !document.querySelector("#notesText img")',
+  )
+  await click('#switchNotes')
+  await expect(
+    'document.querySelector("#notesVersion").textContent.includes("Stable") && document.querySelector("#notesCount").textContent === "No matches"',
+  )
+  await click('#switchNotes')
+  await expect(
+    'document.querySelector("#notesText mark")?.textContent === "<img src=x>" && document.querySelector("#notesCount").textContent === "1 of 1"',
+  )
+  await fill('#notesFind', 'e')
+  await key('Enter')
+  await expect(
+    'document.querySelector("#notesCount").textContent.startsWith("2 of ")',
+  )
+  await key('Enter', false, true)
+  await expect(
+    'document.querySelector("#notesCount").textContent.startsWith("1 of ")',
+  )
+  await screenshot('find-release-notes')
+  await key('Escape')
+  await expect(
+    'document.querySelector("#releaseNotes").open && document.activeElement.value === "" && !document.querySelector("#notesText mark")',
+  )
+  await click('[data-action=closeNotes]')
+  assert.ok(await js('document.querySelector("#updateStatus details").open'))
+
+  // Simulate the other channel withdrawing this offer. The displayed notes
+  // and search result stay readable until the user switches versions.
+  await click('[data-action=offeredNotes]')
+  await key('f', true)
+  await fill('#notesFind', 'e')
+  await key('Enter')
+  await js(`{
+    document.querySelector('[data-notes-step="1"]').focus()
+    getSelection().selectAllChildren(document.querySelector('#notesText'))
+  }`)
+  const reading = () =>
+    js(`[document.querySelector('#notesVersion').textContent,
+      getSelection().toString(), document.querySelector('#notesCount').textContent,
+      document.querySelector('#notesFind').value, document.activeElement.dataset.notesStep]`)
+  const pinned = await reading()
+  assert.match(pinned[0], /Nightly/)
+  assert.match(pinned[1], /Review edits/)
+  assert.match(pinned[2], /^2 of /)
+  await js("window.autopen.preferences('global', 'channel', 'stable')")
+  await expect(
+    'document.querySelector("#notesOffer").textContent.includes("changed")',
+  )
+  assert.deepEqual(await reading(), pinned)
+  await click('#switchNotes')
+  await expect(`document.querySelector('#notesVersion').textContent.includes('Stable') &&
+    !document.querySelector('#notesOffer').textContent &&
+    document.querySelector('#switchNotes').hidden`)
+  await click('[data-action=closeNotes]')
+  await js("window.autopen.preferences('global', 'channel', 'nightly')")
+  await expect(
+    'document.querySelector("[data-channel=nightly]").ariaPressed === "true"',
+  )
+  assert.deepEqual(await preferences(), before)
 
   const primary = process.platform === 'darwin' ? 'Cmd+' : 'Ctrl+'
   await find('find by key')
@@ -323,6 +418,9 @@ async function exercise({
   await listen()
   await key('p', true)
   await expect('document.activeElement.dataset.builtin === "P"')
+  await listen()
+  await key('l', true)
+  await expect('document.activeElement.dataset.builtin === "L"')
   await listen()
   await key('k', true)
   await expect(
@@ -395,6 +493,24 @@ async function exercise({
   await expect(
     'document.activeElement.dataset.binding === "settings" && !document.querySelector(".shortcut-conflict:not(:empty)")',
   )
+  // Nothing changes until a conflict's explicit swap action is selected.
+  await click('[data-binding=settings]')
+  await key('k', true)
+  assert.deepEqual(await preferences(), before)
+  await click('[data-swap-binding=settings]')
+  await expect(
+    'document.activeElement.dataset.binding === "settings" && document.activeElement.ariaPressed === "false"',
+  )
+  assert.deepEqual((await preferences()).global.shortcuts, {
+    ...before.global.shortcuts,
+    settings: 'K',
+    pick: ',',
+  })
+  await click('[data-binding=settings]')
+  await key(',', true)
+  await click('[data-swap-binding=settings]')
+  await settled()
+  assert.deepEqual(await preferences(), before)
   // A single-command reset must not steal a key used by another command.
   await click('[data-binding=settings]')
   await key('o', true)
@@ -426,6 +542,23 @@ async function exercise({
   await select('shortcutFilter', 'unassigned')
   assert.deepEqual(await visibleBindings(), ['pick'])
   await screenshot('unassigned-shortcuts')
+  await click('[data-binding=pick]')
+  await key('1', true)
+  await text('Show overview will become unassigned.')
+  await click('[data-swap-binding=pick]')
+  await settled()
+  assert.deepEqual((await preferences()).global.shortcuts, {
+    ...before.global.shortcuts,
+    pick: '1',
+    workspace: '',
+  })
+  assert.equal(await js('document.querySelector("#shortcutFilter").value'), '')
+  await click('[data-binding=workspace]')
+  await key('1', true)
+  await click('[data-swap-binding=workspace]')
+  await settled()
+  await select('shortcutFilter', 'unassigned')
+  assert.deepEqual(await visibleBindings(), ['pick'])
   await click('[data-restore-binding=pick]')
   await settled()
   await expect('document.activeElement.dataset.binding === "pick"')

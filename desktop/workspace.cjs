@@ -325,7 +325,9 @@ class ReadWorker {
 const reads = new Set([
   'inspect',
   'check-repository',
+  'tracked-files',
   'detail',
+  'compare-details',
   'graph',
   'diff',
   'tree',
@@ -448,6 +450,25 @@ function recoveryPath(storage, dir) {
   const key = process.platform === 'win32' ? dir.toLowerCase() : dir
   const id = createHash('sha256').update(key).digest('hex')
   return path.join(path.dirname(storage), 'pending-' + id)
+}
+
+// A pasted path may come from "Copy as path". Keep actual filename bytes
+// intact and refuse ambiguous input before showing the native confirmation.
+function folderPath(input, platform = process.platform) {
+  const invalid = 'Enter one absolute folder path or use Open repository.'
+  if (typeof input !== 'string' || input.length > 32767)
+    throw new Error(invalid)
+  const quoted = /^(['"])(.*)\1$/u.exec(input)
+  const dir = quoted?.[2] ?? input
+  if (
+    !dir.isWellFormed() ||
+    /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(dir) ||
+    (platform === 'win32'
+      ? !/^(?:[a-z]:[\\/]|\\\\(?![?.]\\)[^\\/]+\\[^\\/]+)/i.test(dir)
+      : !dir.startsWith('/'))
+  )
+    throw new Error(invalid)
+  return dir
 }
 
 // Node exposes the filesystem's file ID on Windows as well as Unix. Check
@@ -876,14 +897,32 @@ class Workspace {
       this.cleanupPending = true
     }
   }
+  endEditReview() {
+    if (this.review?.input) this.review = null
+  }
+  async confirmReview(review, confirm) {
+    // The editor or workspace can invalidate a review while a prompt is open.
+    const requireCurrent = () => {
+      if (this.review !== review)
+        throw new Error(
+          review.input
+            ? 'Run a fresh edit preview before rewriting history.'
+            : 'Run a fresh preview before signing.',
+        )
+    }
+    requireCurrent()
+    if (!(await confirm(review.summary))) return false
+    requireCurrent()
+    this.review = null
+    return true
+  }
   async apply(confirm) {
     const review = this.review
     if (!review || review.input || !review.summary.toSign)
       throw new Error('Run a fresh preview before signing.')
     if (this.pending || (this.pending = await readRecovery(this.receipt)))
       throw new Error('Inspect the previous outcome before signing again.')
-    if (!(await confirm(review.summary))) return null
-    this.review = null
+    if (!(await this.confirmReview(review, confirm))) return null
     let fields
     try {
       fields = await this.request('apply', review.token, this.receipt)
@@ -932,8 +971,7 @@ class Workspace {
       throw new Error('Run a fresh edit preview before rewriting history.')
     if (this.pending || (this.pending = await readRecovery(this.receipt)))
       throw new Error('Inspect the previous outcome before editing again.')
-    if (!(await confirm(review.summary))) return null
-    this.review = null
+    if (!(await this.confirmReview(review, confirm))) return null
     let fields
     try {
       fields = await this.request(
@@ -1136,4 +1174,4 @@ function summaryFrom(fields, published = false) {
   }
 }
 
-module.exports = { Workspace, nativeEngine, engineEnvironment }
+module.exports = { Workspace, nativeEngine, engineEnvironment, folderPath }

@@ -2,6 +2,19 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const diff = require('../../desktop/renderer/diff.js')
 
+test('blank context with or without a leading space advances both blame line numbers', () => {
+  for (const blank of ['', ' ']) {
+    const patch = ['@@ -4,3 +9,3 @@', ' same', blank, '-old', '+new', ''].join(
+      '\n',
+    )
+    assert.deepEqual(diff.lines(patch).slice(2), [
+      { kind: 'context', left: 5, right: 10, text: '' },
+      { kind: 'del', left: 6, right: '', text: 'old' },
+      { kind: 'add', left: '', right: 11, text: 'new' },
+    ])
+  }
+})
+
 test('inline line separators cannot shift the next file onto the wrong patch', () => {
   for (const separator of ['\r', '\u2028', '\u2029']) {
     const first = `diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+text${separator}diff --git a/inside b/inside\n`
@@ -399,6 +412,68 @@ test('searching patches counts matching displayed rows, including context only o
   assert.equal(diff.searchFiles([], 'anything').size, 0)
 })
 
+test('search can isolate additions, deletions or both without matching context and headers', () => {
+  const parts = [
+    '@@ -1,2 +1,2 @@ needle\n needle\n-NEEDLE\n+needle\n',
+    '@@ -0,0 +1,1 @@\n+needle\n',
+    '@@ -1,1 +0,0 @@\n-needle\n',
+    '@@ -1,1 +1,1 @@\n needle\n',
+    '@@ -0,0 +1,1 @@\n+' + 'x'.repeat(8000) + 'needle\n',
+  ]
+  const counts = (scope) =>
+    [...diff.searchFiles(parts, 'needle', scope)].map(([index, hit]) => [
+      index,
+      hit.count,
+    ])
+  assert.deepEqual(counts('add'), [
+    [0, 1],
+    [1, 1],
+  ])
+  assert.deepEqual(counts('del'), [
+    [0, 1],
+    [2, 1],
+  ])
+  assert.deepEqual(counts('changes'), [
+    [0, 2],
+    [1, 1],
+    [2, 1],
+  ])
+  assert.deepEqual(counts(''), [
+    [0, 4],
+    [1, 1],
+    [2, 1],
+    [3, 1],
+  ])
+  const patch = parts[0] + ' needle\n'.repeat(2000) + '+needle\n'
+  const seek = (scope, boundary, earlier = false) =>
+    diff.findBeyond(patch, 'needle', boundary, earlier, [], scope)
+  assert.equal(seek('add', 0), 3)
+  assert.equal(seek('del', 0), 2)
+  assert.equal(seek('changes', 4), 2004)
+  assert.equal(seek('del', 4), -1)
+  assert.equal(seek('changes', 2004, true), 3)
+  assert.equal(seek('del', 2004, true), 2)
+})
+
+test('hunk jumps count patch rows across windows, including type changes and inline separators', () => {
+  const first =
+    'diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/x\n' +
+    '@@ -1 +1 @@\n-old\n+new\r@@ -1 +1 @@\n' +
+    ' text\u2028@@ -1 +1 @@\n'.repeat(5000)
+  const second =
+    '@@ -8000 +9000 @@\n-before\n+after\n' +
+    'diff --git a/x b/x\nnew file mode 100755\n--- /dev/null\n+++ b/x\n' +
+    '@@ -0,0 +1 @@\n+fresh\n@@ -8'
+  const pages = []
+  const patch = first + second
+  const rows = diff.hunkRows(patch, pages)
+  assert.deepEqual(rows, [0, 5003, 5007])
+  for (const row of rows)
+    assert.equal(diff.lines(patch, 1, row, pages)[0].kind, 'hunk')
+  assert.deepEqual(diff.hunkRows('Binary files differ\n', []), [])
+  assert.deepEqual(diff.hunkRows('', []), [])
+})
+
 test('file search skips empty batches in both directions and wraps through listed files', () => {
   const parts = [
     '@@ -0,0 +1,6001 @@\n+needle\n' +
@@ -445,6 +520,28 @@ test('patch locations follow the correct side of a rename and refuse ambiguous d
     assert.equal(diff.linePath({ path }, 'new'), '')
     assert.equal(diff.linePath({ path, from: file.from }, 'old'), file.from)
   }
+})
+
+test('opening a patch line uses its exact side, including renamed and colon-suffixed files', () => {
+  const d = {
+    index: 0,
+    base: 'a'.repeat(64),
+    target: 'b'.repeat(64),
+    files: [{ from: 'before:5', path: 'sub/after:123' }],
+  }
+  assert.deepEqual(diff.snapshotLocation(d, 'old', '500'), {
+    id: d.base,
+    path: 'before:5',
+    line: '500',
+  })
+  assert.deepEqual(diff.snapshotLocation(d, 'new', '7'), {
+    id: d.target,
+    path: 'sub/after:123',
+    line: '7',
+  })
+  assert.equal(diff.snapshotLocation({ ...d, base: '' }, 'old', '1'), undefined)
+  d.files[0].path = 'lossy�'
+  assert.equal(diff.snapshotLocation(d, 'new', '7'), undefined)
 })
 
 test('split pages never pair a partial deletion block with the first additions', () => {

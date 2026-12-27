@@ -5,6 +5,11 @@ const diffViewer = (() => {
   const maxLine = 8000
   const pageSize = 200
   const mounted = new WeakMap()
+  const searchKinds = {
+    changes: ['add', 'del'],
+    add: ['add'],
+    del: ['del'],
+  }
 
   function sections(patch) {
     if (!patch) return []
@@ -52,7 +57,8 @@ const diffViewer = (() => {
         pages[index / batchSize] ??= { pos, left, right }
       const next = section.indexOf('\n', pos)
       const end = next < 0 ? section.length : next
-      const marker = section[pos]
+      // diff.suppressBlankEmpty omits the prefix of empty context lines.
+      const marker = pos === end ? ' ' : section[pos]
       if (
         left !== null &&
         (marker === '+' || marker === '-' || marker === ' ')
@@ -99,6 +105,23 @@ const diffViewer = (() => {
     })
     return result
   }
+  // Retain just the row numbers of the headers. In particular, a large
+  // addition with one hunk needs no scan of its individual content lines.
+  function hunkRows(section, pages) {
+    const rows = []
+    const last = section.lastIndexOf('\n@@ -') + 1
+    const end = section.indexOf('\n', last)
+    visitRows(
+      end < 0 ? section : section.slice(0, end),
+      0,
+      pages,
+      (index, _, kind) => {
+        if (kind === 'hunk') rows.push(index)
+        return true
+      },
+    )
+    return rows
+  }
   function displayedText(text) {
     if (text.length <= maxLine) return text
     const end = /[\uD800-\uDBFF]/.test(text[maxLine - 1])
@@ -108,13 +131,23 @@ const diffViewer = (() => {
   }
   // Only scan beyond the visible window on an explicit request, never while
   // the user types. Keep just the closest match outside that window.
-  function findBeyond(section, query, boundary, earlier = false, pages = []) {
+  function findBeyond(
+    section,
+    query,
+    boundary,
+    earlier = false,
+    pages = [],
+    scope = '',
+  ) {
     const term = query.trim().toLowerCase()
     if (!term) return -1
     let found = -1
-    visitRows(section, earlier ? 0 : boundary, pages, (index, text) => {
+    visitRows(section, earlier ? 0 : boundary, pages, (index, text, kind) => {
       if (earlier && index >= boundary) return false
-      if (displayedText(text).toLowerCase().includes(term)) {
+      if (
+        (!scope || searchKinds[scope].includes(kind)) &&
+        displayedText(text).toLowerCase().includes(term)
+      ) {
         found = index
         return earlier
       }
@@ -124,17 +157,20 @@ const diffViewer = (() => {
   }
   // An explicit search indexes the available patch once. A million hits
   // need only one count and two jump targets per batch, never a DOM per file.
-  function searchFiles(parts, query) {
+  function searchFiles(parts, query, scope = '') {
     const term = query.trim().toLowerCase()
     const hits = new Map()
     if (!term) return hits
     parts.forEach((section, index) => {
       const pages = []
       let count = 0
-      visitRows(section, 0, pages, (row, text) => {
+      visitRows(section, 0, pages, (row, text, kind) => {
         const page = pages[Math.floor(row / batchSize)]
         if (row % batchSize === 0) page.before = count
-        if (displayedText(text).toLowerCase().includes(term)) {
+        if (
+          (!scope || searchKinds[scope].includes(kind)) &&
+          displayedText(text).toLowerCase().includes(term)
+        ) {
           page.first ??= row
           page.last = row
           count++
@@ -328,6 +364,7 @@ const diffViewer = (() => {
       context,
       split,
       search: current?.search || '',
+      scope: current?.scope || '',
       match: 0,
       fileFilter,
       viewed,
@@ -356,6 +393,15 @@ const diffViewer = (() => {
   function linePath(file, side) {
     const path = (side === 'old' && file.from) || file.path
     return /[\r\n�]/.test(path) ? '' : path
+  }
+  function snapshotLocation(d, side, line) {
+    const id = side === 'old' ? d.base : d.target
+    const path = linePath(d.files[d.index], side)
+    if (id && path) return { id, path, line }
+  }
+  function openSnapshot(d, number) {
+    const target = snapshotLocation(d, number.dataset.side, number.textContent)
+    if (target) return historyWorkspace.finder('tree', undefined, target)
   }
   function lineText({ text, span }) {
     if (!span || span[0] === span[1]) return escape(displayedText(text))
@@ -417,7 +463,7 @@ const diffViewer = (() => {
       if (!number || !paths[side]) return `<span>${number ?? ''}</span>`
       const tab = firstNumber ? 0 : -1
       firstNumber = false
-      return `<button data-h="diff-location" data-side="${side}" tabindex="${tab}" title="Copy ${side} path:line" aria-label="Copy ${side} path and line ${number}">${number}</button>`
+      return `<button data-h="diff-location" data-side="${side}" tabindex="${tab}" title="Copy ${side} path:line · Shift+click to open in Files" aria-label="Copy ${side} path and line ${number}. Shift+Enter to open in Files" aria-keyshortcuts="Shift+Enter">${number}</button>`
     }
     const line = (row, side) => {
       if (!row) return '<div class="code-line blank"></div>'
@@ -441,13 +487,17 @@ const diffViewer = (() => {
       more ||
       clipped ||
       rows.some((row) => row.text.length > maxLine)
-    const hunkCount = rows.filter((row) => row.kind === 'hunk').length
+    diff.hunks ??=
+      start || more
+        ? hunkRows(part || '', diff.pages)
+        : rows.filter((row) => row.kind === 'hunk').map((row) => row.index)
+    const hunkCount = diff.hunks.length
     const hunks =
       hunkCount > 1
-        ? `<div class="diff-hunks" role="group" aria-label="Displayed hunks">
-        <span role="status">Hunk <span id="diffHunk">1</span> / ${hunkCount}${more || clipped ? '+' : ''}</span>
-        ${histIcon('diff-hunk-prev', 'Previous displayed hunk ([)', 'up')}
-        ${histIcon('diff-hunk-next', 'Next displayed hunk (])', 'down')}
+        ? `<div class="diff-hunks" role="group" aria-label="Hunks in the available patch">
+        <span role="status">Hunk <span id="diffHunk">1</span> / ${hunkCount}${clipped ? '+' : ''}</span>
+        ${histIcon('diff-hunk-prev', 'Previous hunk ([)', 'up')}
+        ${histIcon('diff-hunk-next', 'Next hunk (])', 'down')}
       </div>`
         : ''
     const missing = clipped
@@ -481,7 +531,16 @@ const diffViewer = (() => {
             : bases.includes(d.target)
               ? 'Right is an ancestor'
               : `<select id="diffAncestor" aria-label="Compare from a common ancestor">${htmlOptions([['', 'Compare from merge base…'], ...bases.map((id) => [id, id.slice(0, 12)])], '')}</select>`
-    return `<div class="divergence">${label(d.base, behind)}${glyph('merge')}${label(d.target, ahead)}<div class="grow"></div>${common}</div>`
+    const details =
+      d.base !== d.target
+        ? histButton(
+            'compareDetails',
+            'Compare commit details',
+            'commit',
+            'quiet',
+          )
+        : ''
+    return `<div class="divergence">${label(d.base, behind)}${glyph('merge')}${label(d.target, ahead)}<div class="grow"></div>${common}${details}</div>`
   }
   function view(s) {
     const d = s.comparison
@@ -509,6 +568,15 @@ const diffViewer = (() => {
         <div class="diff-search">
           <input type="search" id="diffFind" maxlength="4096" placeholder="Find in file" aria-label="Find in displayed patch" title="Enter for next match, Shift+Enter for previous" value="${escape(d.search)}">
           <div class="diff-matches" hidden>
+            <select id="diffScope" aria-label="Search patch lines" title="Limit matches in this patch or across files">${htmlOptions(
+              [
+                ['', 'All lines'],
+                ['changes', 'Changed lines'],
+                ['add', 'Additions'],
+                ['del', 'Deletions'],
+              ],
+              d.scope,
+            )}</select>
             <span role="status" id="diffMatches" hidden></span>
             ${histIcon('diff-previous', 'Previous matching line (Shift+Enter)', 'up')}${histIcon('diff-next', 'Next matching line (Enter)', 'down')}
             ${histButton('diff-search-files', 'Search files', '', 'quiet', 'aria-keyshortcuts="Alt+Enter"')}
@@ -539,6 +607,8 @@ const diffViewer = (() => {
   }
   function find(d) {
     // Editing the query returns to the quick search over mounted lines.
+    if (!d.search.trim())
+      d.scope = document.querySelector('#diffScope').value = ''
     if (d.hits) {
       d.hits = null
       filterFiles(d, d.fileFilter)
@@ -550,6 +620,8 @@ const diffViewer = (() => {
     document.querySelectorAll('.patch .code-line').forEach((line) => {
       const hit =
         !!term &&
+        (!d.scope ||
+          searchKinds[d.scope].some((kind) => line.classList.contains(kind))) &&
         line.querySelector('code')?.textContent.toLowerCase().includes(term)
       line.classList.toggle('hit', !!hit)
     })
@@ -795,30 +867,46 @@ const diffViewer = (() => {
       row,
       offset: patch.scrollTop - top.offsetTop,
       search: d.search,
+      scope: d.scope,
       hit: patch.querySelector('.current-hit')?.dataset.row,
+      hunks: d.hunks,
       hunk: d.hunk,
     })
   }
-  function showHunk(d, headers, index) {
-    headers[d.hunk]?.classList.remove('active-hunk')
+  function showHunk(d, patch, index) {
+    patch.querySelector('.active-hunk')?.classList.remove('active-hunk')
     d.hunk = index
-    headers[index].classList.add('active-hunk')
+    const header = patch.querySelector(`.hunk[data-row="${d.hunks[index]}"]`)
+    header?.classList.add('active-hunk')
     document.querySelector('#diffHunk').textContent = String(index + 1)
+    return header
   }
   function moveHunk(d, step) {
-    const patch = document.querySelector('.patch')
+    let patch = document.querySelector('.patch')
     if (!patch || !document.querySelector('#diffHunk')) return
-    const headers = patch.querySelectorAll('.hunk')
-    const index = (d.hunk + step + headers.length) % headers.length
-    showHunk(d, headers, index)
-    patch.scrollTop = headers[index].offsetTop
+    const index = (d.hunk + step + d.hunks.length) % d.hunks.length
+    const row = d.hunks[index]
+    if (row < d.start || row >= d.start + d.limit) {
+      const active = document.activeElement
+      showBatch(d, row, false)
+      replacePatch(d)
+      patch = document.querySelector('.patch')
+      if (!active.isConnected) {
+        const focus = active.closest('.diff-hunks')
+          ? document.querySelector(`[data-h="${active.dataset.h}"]`)
+          : patch
+        focus.focus({ preventScroll: true })
+      }
+    }
+    patch.scrollTop = showHunk(d, patch, index).offsetTop
     // The final few hunks may share the same bottom-clamped scroll position.
     d.scrollTop = patch.scrollTop
   }
   function mountPatch(d, revealRow) {
     const patch = document.querySelector('.patch')
     const saved = d.positions.get(d.index)
-    const resume = !!patch && saved?.search === d.search
+    const resume =
+      !!patch && saved?.search === d.search && saved.scope === d.scope
     if (d.search || !document.querySelector('#diffMatches').hidden)
       markMatches(d, !resume, resume ? saved.hit : revealRow)
     if (!patch) return
@@ -836,6 +924,14 @@ const diffViewer = (() => {
     const headers = document.querySelector('#diffHunk')
       ? patch.querySelectorAll('.hunk')
       : null
+    // The first mounted lines may belong to an earlier, unmounted hunk.
+    const skipped = headers
+      ? d.hunks.findLastIndex((row) => row < d.start) + 1
+      : 0
+    const currentHunk = () =>
+      headers.length && headers[0].offsetTop <= patch.scrollTop
+        ? skipped + atTop(headers, patch.scrollTop)
+        : Math.max(0, skipped - 1)
     if (headers) {
       const selected =
         resume && saved.start === d.start
@@ -843,27 +939,25 @@ const diffViewer = (() => {
           : d.scrollTop === patch.scrollTop
             ? d.hunk
             : undefined
-      showHunk(
-        d,
-        headers,
-        headers[selected] ? selected : atTop(headers, patch.scrollTop),
-      )
+      showHunk(d, patch, selected ?? currentHunk())
     }
     d.scrollTop = patch.scrollTop
     patch.addEventListener('scroll', () => {
       if (!patch.isConnected || d.scrollTop === patch.scrollTop) return
       d.scrollTop = patch.scrollTop
       if (!headers) return
-      const index = atTop(headers, patch.scrollTop)
-      if (index !== d.hunk) showHunk(d, headers, index)
+      const index = currentHunk()
+      if (index !== d.hunk) showHunk(d, patch, index)
     })
   }
   function replacePatch(d, revealRow) {
     document.querySelector('#patchView').innerHTML = body(d)
     mountPatch(d, revealRow)
   }
-  function showBatch(d, row) {
-    d.start = Math.max(0, Math.floor(row / batchSize) - 1) * batchSize
+  function showBatch(d, row, includePrevious = true) {
+    d.start =
+      Math.max(0, Math.floor(row / batchSize) - (includePrevious ? 1 : 0)) *
+      batchSize
     d.limit = 2 * batchSize
     d.scrollTop = undefined
   }
@@ -878,7 +972,7 @@ const diffViewer = (() => {
       document.querySelector('.patch')
     ) {
       if (filtering) renderFiles(d, true)
-      return moveMatch(d, 0, true, String(row))
+      return markMatches(d, true, String(row))
     }
     const changed =
       row !== undefined ||
@@ -896,6 +990,7 @@ const diffViewer = (() => {
       d.limit = saved?.limit ?? batchSize
       d.scrollTop = undefined
       d.match = 0
+      d.hunks = saved?.hunks
       d.hunk = 0
       if (hits && d.visibleFiles.length) {
         row ??= pageMatch(hits.pages, 1)
@@ -950,7 +1045,7 @@ const diffViewer = (() => {
   function toggleFileSearch(d) {
     if (!d.search.trim()) return
     const current = document.querySelector('.patch .current-hit')?.dataset.row
-    d.hits = d.hits ? null : searchFiles(d.parts, d.search)
+    d.hits = d.hits ? null : searchFiles(d.parts, d.search, d.scope)
     filterFiles(d, d.fileFilter, { jump: !!d.hits })
     if (!d.hits) moveMatch(d, 0, false, current)
     document.querySelector('#diffFind').focus({ preventScroll: true })
@@ -1050,6 +1145,12 @@ const diffViewer = (() => {
     const location = target.matches('[data-h=diff-location]')
     const reading =
       !event.shiftKey && (file || location || target.matches('.patch'))
+    if (location && event.shiftKey && key === 'Enter') {
+      event.preventDefault()
+      event.stopPropagation()
+      if (!event.repeat) openSnapshot(d, target)
+      return
+    }
     if (!event.shiftKey && location && moveNumber(target, key)) {
       event.preventDefault()
       event.stopPropagation()
@@ -1089,10 +1190,24 @@ const diffViewer = (() => {
     })
     const view = document.querySelector('.diff-view')
     view.addEventListener('keydown', (event) => key(d, event))
+    view.addEventListener('click', (event) => {
+      if (!event.shiftKey || !event.target.matches('[data-h=diff-location]'))
+        return
+      event.stopPropagation()
+      if (!model.busy) openSnapshot(d, event.target)
+    })
     view.addEventListener('focusin', ({ target }) => {
       if (target.matches('[data-h=diff-location]')) selectNumber(target)
     })
     view.addEventListener('change', ({ target }) => {
+      if (target.id === 'diffScope') {
+        d.scope = target.value
+        d.match = 0
+        if (d.hits) {
+          d.hits = searchFiles(d.parts, d.search, d.scope)
+          filterFiles(d, d.fileFilter, { jump: true })
+        } else markMatches(d)
+      }
       if (target.id === 'diffViewed') markViewed(d, target.checked)
       if (target.id === 'diffHideViewed') {
         d.hideViewed = target.checked
@@ -1107,6 +1222,7 @@ const diffViewer = (() => {
       earlier ? d.start : d.start + d.limit,
       earlier,
       d.pages,
+      d.scope,
     )
     if (row < 0) {
       toast(
@@ -1177,8 +1293,10 @@ const diffViewer = (() => {
     view,
     load,
     lines,
+    hunkRows,
     findBeyond,
     searchFiles,
+    snapshotLocation,
     otherMatch,
     linePath,
     pairs,

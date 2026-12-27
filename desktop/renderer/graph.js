@@ -91,6 +91,27 @@ const commitGraph = (() => {
       [...saved.position.selected].every((id) => present.has(id))
     )
   }
+  // Stage every page before publishing. A failed or canceled search leaves
+  // the original snapshot, loaded rows and selection together.
+  async function morePages(data, request, read, find) {
+    let page = data
+    const added = []
+    const limit = find ? 10 : 1
+    for (let i = 0; i < limit && page.more; i++) {
+      page = await read({
+        ...request,
+        offset: data.rows.length + added.length,
+        snapshot: data.snapshot,
+      })
+      if (!page.rows.length || page.snapshot !== data.snapshot)
+        throw new Error(
+          'History changed while loading more commits. Refresh the graph.',
+        )
+      added.push(...page.rows)
+      if (find?.(page.rows, added)) break
+    }
+    return { ...page, rows: data.rows.concat(added) }
+  }
   function layout(
     rows,
     {
@@ -279,6 +300,67 @@ const commitGraph = (() => {
     stack.push(state)
   }
 
+  function subject(message) {
+    // Git splits subjects on LF. A bare CR would start a new ID on paste.
+    const line = message.trimStart().split('\n', 1)[0].trimEnd()
+    return line.replaceAll('\r', ' ') || '(no subject)'
+  }
+
+  // Copy compact IDs unless another loaded commit, even a hidden one,
+  // would make the summary ambiguous when pasted back.
+  function summaryIds(byId, rows) {
+    const short = new Map(rows.map(({ id }) => [id.slice(0, 8), id]))
+    for (const id of byId.keys()) {
+      const prefix = id.slice(0, 8)
+      if (short.get(prefix) !== id) short.delete(prefix)
+      if (!short.size) break
+    }
+    return (id) => (short.has(id.slice(0, 8)) ? id.slice(0, 8) : id)
+  }
+  // Full IDs use the graph index directly. Only sort once, and only if the
+  // user pastes abbreviated IDs. Prefix matches are adjacent in hex order.
+  function selectionParser(byId) {
+    let sorted
+    return (text) => {
+      if (text.length > 2 * 1024 * 1024)
+        throw new Error('This list is too long. Paste a smaller batch.')
+      const lines = text.trimEnd().split(/\r\n?|\n/, 10001)
+      if (lines.length > 10000)
+        throw new Error('Paste at most 10,000 lines at a time.')
+      const ids = new Set()
+      for (const [i, line] of lines.entries()) {
+        const token = line.trimStart().split(/[ \t]/, 1)[0].toLowerCase()
+        if (!token) continue
+        const at = 'Line ' + (i + 1)
+        if (!/^[a-f0-9]{7,64}$/.test(token))
+          throw new Error(at + ' needs a commit ID of at least 7 hex digits.')
+        if (byId.has(token)) {
+          ids.add(token)
+          continue
+        }
+        sorted ??= [...byId.keys()].sort()
+        let lo = 0,
+          hi = sorted.length
+        while (lo < hi) {
+          const mid = Math.floor((lo + hi) / 2)
+          if (sorted[mid] < token) lo = mid + 1
+          else hi = mid
+        }
+        if (!sorted[lo]?.startsWith(token))
+          throw new Error(
+            at +
+              ' is outside the loaded commits. Load more history or check the ID.',
+          )
+        if (sorted[lo + 1]?.startsWith(token))
+          throw new Error(
+            at + ' matches more than one loaded commit. Use a longer ID.',
+          )
+        ids.add(sorted[lo])
+      }
+      return ids
+    }
+  }
+
   function toggle(selection, rows, id, anchor, range = false) {
     const result = new Set(selection)
     const a = rows.findIndex((row) => row.id === anchor),
@@ -370,6 +452,9 @@ const commitGraph = (() => {
     filter,
     matchNavigation,
     rememberSelection,
+    subject,
+    summaryIds,
+    selectionParser,
     toggle,
     ancestry,
     timestamp,
@@ -379,6 +464,7 @@ const commitGraph = (() => {
     gitDate,
     bookmark,
     restorePages,
+    morePages,
   }
 })()
 if (typeof module !== 'undefined') module.exports = commitGraph

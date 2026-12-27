@@ -260,6 +260,14 @@ module.exports = async function checkDiff({
     await expect(`document.querySelector('#diffMatches').innerText === '1 of 1 in 1 file' &&
       document.querySelector('#diffFile').selectedOptions[0].text === 'timeline.ts · 1 matching line'`)
     await patchFits()
+    assert.ok(
+      await js(`(() => {
+        const search = document.querySelector('#diffFind').getBoundingClientRect()
+        const scope = document.querySelector('#diffScope').getBoundingClientRect()
+        return scope.width > 0 && scope.left >= search.right && scope.top < search.bottom
+      })()`),
+      'The search and line filter must share a row in the narrow inspector',
+    )
     // Leave room for at least four source lines beside the graph.
     assert.ok(await js('document.querySelector(".patch").clientHeight >= 84'))
     await shot('diff-search-small')
@@ -289,8 +297,58 @@ module.exports = async function checkDiff({
     `document.querySelector('#toast').textContent === 'Path and line copied.'`,
   )
   assert.equal(clipboardText(), 'timeline.ts:1')
+  const closeSnapshot = async () => {
+    await click('#finderClose')
+    await expect('!document.querySelector("#finder").childElementCount')
+  }
+  const endpoints = await js(
+    `[...document.querySelectorAll('.compare-bar > code')].map(node => node.textContent)`,
+  )
+  const checkSnapshot = async (side) => {
+    await expect(`document.querySelector('#blobLine')?.value === '1' &&
+      document.querySelector('#finder').ariaBusy === 'false'`)
+    assert.equal(
+      await js(`document.querySelector('.path-crumbs button').textContent`),
+      endpoints[side],
+    )
+    assert.equal(
+      await js(
+        `document.querySelector('.blob-view pre:last-child').textContent.includes('step = 1')`,
+      ),
+      side === 1,
+    )
+    assert.equal(clipboardText(), 'timeline.ts:1')
+  }
+  // Opening the left side must not silently use the focused commit's tree.
+  assert.ok(await key(number, 'Enter', { shiftKey: true }))
+  await checkSnapshot(0)
+  await closeSnapshot()
+  await expect(`document.activeElement.matches('${number}')`)
   assert.ok(await key(number, 'ArrowDown'))
   await expect(`${oneStop} && document.activeElement.dataset.side === 'new'`)
+  await js(`document.querySelector('${number}').dispatchEvent(
+    new MouseEvent('click', { shiftKey: true, bubbles: true }))`)
+  await checkSnapshot(1)
+  await click('#blameFile')
+  await expect(`document.querySelector('#originBlock')?.textContent === 'Block 1 / 4' &&
+    document.querySelector('.origin-summary').textContent.includes('Snap timeline')`)
+  await shot('diff-line-blame')
+  await closeSnapshot()
+  // A new folder query supersedes a pending jump, even after clearing it.
+  await js(`(() => {
+    document.querySelector('${number}').dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }))
+    const query = document.querySelector('#jumpQuery')
+    for (const text of ['time', '']) {
+      query.value = text
+      query.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  })()`)
+  await expect(`document.querySelector('#finder').ariaBusy === 'false' &&
+    document.activeElement.id === 'jumpQuery' && !!document.querySelector('.jump-item') &&
+    !document.querySelector('.blob-view') && !document.querySelector('#finderError').textContent`)
+  await closeSnapshot()
+  assert.equal(await name(), 'timeline.ts')
   assert.ok(await key(number, 'ArrowDown'))
   await expect(
     `document.activeElement.closest('.code-line').classList.contains('context')`,
@@ -312,12 +370,34 @@ module.exports = async function checkDiff({
   const status = () => js('document.querySelector("#diffMatches").innerText')
   const searchFiles = () => key('#diffFind', 'Enter', { altKey: true })
   const previous = () => key('#diffFind', 'Enter', { shiftKey: true })
+  const scope = (value) => changed('#diffScope', value)
+  await fill('#diffFind', 'values')
+  await scope('changes')
+  assert.equal(await status(), '1 of 1')
+  await expect(`document.querySelector('.current-hit').classList.contains('add') &&
+    !document.querySelector('.hit.context')`)
+  await scope('del')
+  assert.equal(await status(), 'No matches')
+  await fill('#diffFind', '')
+  assert.equal(await js('document.querySelector("#diffScope").value'), '')
   await fill('#diffFind', 'TiCkS(')
   assert.ok(await searchFiles())
   assert.equal(await status(), '2 of 3 in 2 files')
   await expect(`document.querySelectorAll('.diff-hit-count').length === 2 &&
     document.querySelector('.current-hit').classList.contains('del')`)
   await shot('diff-search')
+  await scope('add')
+  assert.equal(await status(), '2 of 2 in 2 files')
+  await expect(`document.querySelector('.current-hit').classList.contains('add') &&
+    !document.querySelector('.hit.del')`)
+  await scope('del')
+  assert.equal(await status(), '1 of 1 in 1 file')
+  assert.equal(await name(), 'timeline.ts')
+  await expect(
+    `document.querySelector('.current-hit').classList.contains('del')`,
+  )
+  await scope('')
+  assert.equal(await status(), '2 of 3 in 2 files')
   assert.ok(await previous())
   assert.equal(await name(), 'timeline.test.ts')
   assert.equal(await status(), '1 of 3 in 2 files')
@@ -346,6 +426,11 @@ module.exports = async function checkDiff({
   await fill('#diffFind', 'qol-')
   assert.equal(await status(), 'No matches')
   assert.ok(await searchFiles())
+  await scope('del')
+  await expect(
+    `!document.querySelector('.patch') && !!document.querySelector('[data-h=diff-end-search]')`,
+  )
+  await scope('add')
   assert.equal(await name(), 'timeline.test.ts')
   assert.equal(await status(), '1 of 2 in 1 file')
   await expect(tailVisible)
@@ -379,6 +464,42 @@ module.exports = async function checkDiff({
   await expect(`document.activeElement.id === 'diffFind' &&
     document.querySelectorAll('.patch-files button').length === 2`)
   await fill('#diffFind', '')
+  await changed('#diffFile', source)
+  assert.equal(await name(), 'timeline.ts')
+
+  // Exercise a patch whose next hunk is several display windows away.
+  // The normal fixture has only one hunk in its long file.
+  const { Workspace } = require('../../desktop/workspace.cjs')
+  const request = Workspace.prototype.request
+  try {
+    Workspace.prototype.request = async function (action, ...args) {
+      if (action !== 'diff') return request.call(this, action, ...args)
+      const patch =
+        'diff --git a/long b/long\n@@ -0,0 +1,3201 @@\n' +
+        '+line\n'.repeat(3201) +
+        '@@ -4000 +7202 @@\n-old\n+last change\n'
+      return ['0', patch, '3202', '1', '', 'long']
+    }
+    await context('30')
+    await expect(`document.querySelector('#diffHunk')?.textContent === '1' &&
+      !document.querySelector('.patch').innerText.includes('last change')`)
+    await click(button('diff-more'))
+    await click(button('diff-more'))
+    await expect(`!document.querySelector('.patch .hunk') &&
+      document.querySelector('#diffHunk').textContent === '1'`)
+    assert.ok(await key('.patch', ']'))
+    await expect(`document.activeElement.matches('.patch') &&
+      document.querySelector('#diffHunk').textContent === '2' &&
+      document.querySelector('.active-hunk code').innerText.includes('+7202')`)
+    await js(`document.querySelector('[data-h=diff-hunk-prev]').focus()`)
+    await click(button('diff-hunk-prev'))
+    await expect(`document.activeElement.matches('[data-h=diff-hunk-prev]') &&
+      document.querySelector('#diffHunk').textContent === '1' &&
+      document.querySelectorAll('.patch .code-line').length <= 1600`)
+  } finally {
+    Workspace.prototype.request = request
+  }
+  await context('3')
   await changed('#diffFile', source)
   assert.equal(await name(), 'timeline.ts')
 }

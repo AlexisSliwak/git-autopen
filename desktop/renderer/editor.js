@@ -158,8 +158,10 @@ const historyEditor = (() => {
   const active = (d) =>
     d.scope === 'all' ? d.common : d.overrides.get(d.scope) || d.inspected
   function beginOverride(d) {
-    if (d.scope !== 'all' && !d.overrides.has(d.scope))
+    if (d.scope !== 'all' && !d.overrides.has(d.scope)) {
+      if (d.lastReset?.id === d.scope) d.lastReset = null
       d.overrides.set(d.scope, d.inspected)
+    }
   }
   const target = (d) =>
     d.rows.length === 1 ? d.rows[0] : d.details.get(d.scope)
@@ -512,7 +514,8 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       ${here && !hasEdits(d.overrides.get(d.scope)) ? '<p class="edit-note">No direct edits. A change to a parent can still change this commit’s ID.</p>' : ''}
       ${n > Number(here) ? histButton('nextOverride', 'Next override', 'arrow', 'quiet') : ''}
       ${skip ? histButton('skipGroup', 'Skip group edits', '', 'quiet') : ''}
-      ${here ? histButton('removeOverride', 'Reset this override', 'refresh-cw', 'quiet') : ''}`
+      ${here ? histButton('removeOverride', 'Reset this override', 'refresh-cw', 'quiet') : ''}
+      ${d.scope === 'all' && d.lastReset ? histButton('undoReset', 'Undo reset · ' + d.lastReset.id.slice(0, 8), 'undo', 'quiet') : ''}`
   }
   const nativeLimit = 128
   const scopePageSize = 8
@@ -529,6 +532,24 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     const skipped = forRow(row, { reword: false })
     return Object.keys(fields).every((key) => fields[key] === skipped[key])
   }
+  function groupAction(d, row) {
+    if (!d.overrides.has(row.id)) return 'skip'
+    if ((row.id !== d.scope || target(d)) && canRejoin(d, row)) return 'rejoin'
+  }
+  function setGroupAction(d, row, action) {
+    if (action === 'rejoin') {
+      if (d.scope === row.id) d.inspected = inherited(target(d), d.common)
+      d.overrides.delete(row.id)
+    } else {
+      if (d.lastReset?.id === row.id) d.lastReset = null
+      d.overrides.set(row.id, forRow(row, { reword: false }))
+    }
+    d.dirty = true
+  }
+  const scopePeople = (row) => [
+    `${row.author} <${row.email}>`,
+    `${row.committer} <${row.committerEmail}>`,
+  ]
   function scopePage(d, query, offset = 0, kind = 'all') {
     const term = query.trim().toLowerCase()
     const position = /^#(\d+)$/.exec(term)
@@ -545,7 +566,10 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       total = indices.length
     } else {
       // Only index the selection when the user actually searches it.
-      if (term) d.scopeTerms ??= d.rows.map((row) => subject(row).toLowerCase())
+      if (term)
+        d.scopeTerms ??= d.rows.map((row) =>
+          [subject(row), ...scopePeople(row)].join('\0').toLowerCase(),
+        )
       for (let i = 0; i < d.rows.length; i++) {
         if (!accepts(d.rows[i])) continue
         if (
@@ -565,11 +589,31 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       next: offset + scopePageSize < total ? offset + scopePageSize : null,
     }
   }
-  function scopeSubject(row) {
-    const text = subject(row)
+  function scopeLabel(text) {
     return text.length > 180
       ? text.slice(0, 180).replace(/[\uD800-\uDBFF]$/, '') + '…'
       : text
+  }
+  const scopeSubject = (row) => scopeLabel(subject(row))
+  function matchedPerson(row, term) {
+    if (!term || /^#\d+$/.test(term)) return ''
+    const [author, committer] = scopePeople(row)
+    const a = author.toLowerCase().includes(term)
+    const c = committer.toLowerCase().includes(term)
+    if (!a && !c) return ''
+    const label = (role, person) =>
+      `<small>${role} · ${escape(scopeLabel(person))}</small>`
+    if (
+      a &&
+      c &&
+      row.author === row.committer &&
+      row.email === row.committerEmail
+    )
+      return label('Both', author)
+    return (
+      (a ? label('Author', author) : '') +
+      (c ? label('Committer', committer) : '')
+    )
   }
   function scopeResults(d) {
     if (!d.scopeSearch) return ''
@@ -583,7 +627,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       return scopeResults(d)
     }
     if (!total)
-      return '<p class="edit-note" role="status">No matches. Change the filter or search by subject, ID or position like #42.</p>'
+      return '<p class="edit-note" role="status">No matches. Search by subject, ID, person or position like #42.</p>'
     const nav = (page, label, graphic) =>
       histIcon(
         'scopePage',
@@ -599,28 +643,37 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       ${nav(next, 'Next selected commits (Page Down)', 'arrow')}
     </div>`
         : `<span class="sr-only" role="status">${total} matching ${total === 1 ? 'commit' : 'commits'}</span>`
+    const term = query.trim().toLowerCase()
+    const actions = indices.map((i) => groupAction(d, d.rows[i]))
+    const bulk = (verb, label) => {
+      const count = actions.filter((action) => action === verb).length
+      return count > 1
+        ? histButton(verb + 'Shown', `${label} shown (${count})`, '', 'quiet')
+        : ''
+    }
+    const controls = bulk('skip', 'Skip') + bulk('rejoin', 'Rejoin')
     return (
       pages +
+      (controls ? `<div class="scope-actions">${controls}</div>` : '') +
       indices
-        .map((i) => {
+        .map((i, n) => {
           const row = d.rows[i]
           const status = scopeKind(d, row)
           const short = row.id.slice(0, 8)
           const title = escape(scopeSubject(row))
-          const skip = status === 'group'
-          const action =
-            skip || (status === 'skipped' && canRejoin(d, row))
-              ? histButton(
-                  'toggleSkip',
-                  skip ? 'Skip' : 'Rejoin',
-                  '',
-                  'quiet',
-                  `data-index="${i}" aria-label="${skip ? 'Skip group edits for' : 'Rejoin the group with'} ${short}"`,
-                )
-              : `<span class="scope-override">${status === 'skipped' ? 'Skipped' : 'Override'}</span>`
+          const skip = actions[n] === 'skip'
+          const action = actions[n]
+            ? histButton(
+                'toggleSkip',
+                skip ? 'Skip' : 'Rejoin',
+                '',
+                'quiet',
+                `data-index="${i}" aria-label="${skip ? 'Skip group edits for' : 'Rejoin the group with'} ${short}"`,
+              )
+            : `<span class="scope-override">${status === 'skipped' ? 'Skipped' : 'Override'}</span>`
           return `<div class="scope-row">
           <button type="button" data-h="chooseScope" data-index="${i}" aria-pressed="${row.id === d.scope}">
-          <span>#${i + 1}</span><code>${short}</code><bdi title="${title}">${title}</bdi>
+          <span>#${i + 1}</span><code>${short}</code><bdi title="${title}">${title}${matchedPerson(row, term)}</bdi>
           </button>${action}</div>`
         })
         .join('')
@@ -644,7 +697,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     const extra = `aria-expanded="${!!d.scopeSearch}" aria-controls="scopeResults"`
     return `<div class="scope-picker">
       <div class="scope-query">
-        <input type="search" id="scopeFind" maxlength="4096" aria-label="Find a selected commit by ID, subject or position" placeholder="ID, subject or #position" value="${escape(d.scopeSearch?.query)}" aria-controls="scopeResults" ${large || d.scopeSearch ? '' : 'hidden'}>
+        <input type="search" id="scopeFind" maxlength="4096" aria-label="Find a selected commit by ID, subject, author, committer or position" placeholder="ID, subject, person or #position" value="${escape(d.scopeSearch?.query)}" aria-controls="scopeResults" ${large || d.scopeSearch ? '' : 'hidden'}>
         ${large ? histIcon('browseScope', 'Browse selected commits', 'fold', extra) : histButton('browseScope', 'Manage group', 'fold', 'quiet', extra)}
       </div>
       <select id="scopeKind" aria-label="Filter selected commits" aria-controls="scopeResults" ${d.scopeSearch ? '' : 'hidden'}>${htmlOptions(
@@ -808,6 +861,50 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
   }
   const fileLabel = (file) =>
     escape(file.from ? file.from + ' → ' + file.path : file.path)
+  // A single selection can split or a group can reorder, never both.
+  // Keep only their immutable path sets or row arrays, not message drafts.
+  function setStructure(d, key, value) {
+    d.undoStructure ??= []
+    if (d.undoStructure.length === 20) d.undoStructure.shift()
+    d.undoStructure.push(d[key])
+    d.redoStructure = []
+    d[key] = value
+    d.dirty = true
+  }
+  function structureSteps(d) {
+    const what = d.operation === 'split' ? 'file selection' : 'order change'
+    return (
+      histIcon(
+        'undoStructure',
+        'Undo ' + what,
+        'undo',
+        disabled(!d.undoStructure?.length),
+      ) +
+      histIcon(
+        'redoStructure',
+        'Redo ' + what,
+        'redo',
+        disabled(!d.redoStructure?.length),
+      )
+    )
+  }
+  function stepStructure(d, action, refresh) {
+    if (d.operation !== 'reorder' && d.operation !== 'split') return
+    const redo = action === 'redoStructure'
+    const reverse = redo ? 'undoStructure' : 'redoStructure'
+    if (!d[action]?.length) return
+    const split = d.operation === 'split'
+    const key = split ? 'paths' : 'order'
+    d[reverse].push(d[key])
+    d[key] = d[action].pop()
+    d.moveFrom = null
+    d.dirty = true
+    redraw(refresh, `[data-h="${d[action].length ? action : reverse}"]`)
+    announce(
+      (redo ? 'Redid ' : 'Undid ') +
+        (split ? 'file selection.' : 'order change.'),
+    )
+  }
   function selectPaths(d, boxes, action) {
     const paths = new Set(d.paths)
     let issue = ''
@@ -834,7 +931,11 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     if (paths.size > 4096)
       issue = 'Choose at most 4,096 paths. Renames count as two paths.'
     if (issue) toast(issue)
-    else d.paths = paths
+    else if (
+      paths.size !== d.paths.size ||
+      [...paths].some((path) => !d.paths.has(path))
+    )
+      setStructure(d, 'paths', paths)
     for (const box of boxes) {
       box.checked = d.paths.has(d.files[Number(box.dataset.pathIndex)].path)
     }
@@ -880,6 +981,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         ${first ? '' : histButton('includePaths', second ? 'Move shown to first' : 'Select shown', 'check', 'quiet', disabled(!shown))}
         ${second ? '' : histButton('excludePaths', first ? 'Move shown to second' : 'Clear shown', 'x', 'quiet', disabled(!shown))}
         ${first || second ? '' : histButton('invertPaths', 'Invert shown', '', 'quiet', disabled(!shown))}
+        <div class="structure-steps">${structureSteps(d)}</div>
       </div>
       <div class="split-count" role="status">${splitSummary(d)}</div>
       ${
@@ -926,6 +1028,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     if (!form) return
     if (!d.splitPart || d.splitPart === 'all') {
       form.querySelector('.split-count').innerHTML = splitSummary(d)
+      form.querySelector('.structure-steps').innerHTML = structureSteps(d)
       return
     }
     const list = form.querySelector('#splitResults')
@@ -1007,7 +1110,18 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     return `<p class="edit-note">${explanation[d.operation]} Only unsigned commits on one uninterrupted line can be changed this way.</p>
       ${structureIssue(d, byId)}
       ${split || d.operation === 'squash' ? area('groupMessage', split ? 'First commit message' : 'Combined message (optional)', d.groupMessage, split ? 'Describe these files' : 'Leave blank to join the existing messages', 3) : ''}
-      ${split ? splitList(d) : `<div class="order-tools"><h3>Oldest to newest</h3>${reorder ? histButton('resetOrder', 'Reset order', 'refresh-cw', 'quiet', disabled(d.order.every((row, i) => row.id === d.rows.at(-i - 1).id))) : ''}</div>${orderList(d)}`}`
+      ${
+        split
+          ? splitList(d)
+          : `<div class="order-tools"><h3>Oldest to newest</h3>
+        ${
+          reorder
+            ? `<div class="structure-steps">${structureSteps(d)}
+          ${histButton('resetOrder', 'Reset order', 'refresh-cw', 'quiet', disabled(d.order.every((row, i) => row.id === d.rows.at(-i - 1).id)))}</div>`
+            : ''
+        }
+      </div>${orderList(d)}`
+      }`
   }
   function identityLabel(value) {
     const stamp = value.match(/ · (\d+) ([+-]\d{4})$/)
@@ -1078,6 +1192,11 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     const row = s.byId.get(item.id)
     const adjust = editableImpact(s, item)
     const override = adjust && s.editor.overrides.has(item.id)
+    const viewed =
+      s.review.impacts.length > 1
+        ? `<label class="edit-checkbox" title="Toggle viewed (V)">
+          <input type="checkbox" data-view-impact="${item.id}" aria-label="Viewed commit ${item.id.slice(0, 10)}" aria-keyshortcuts="V" ${reviewFilters.get(s.review).viewed.has(item.id) ? 'checked' : ''}>Viewed</label>`
+        : ''
     const label = override
       ? 'Override'
       : skippedImpact(item, s)
@@ -1085,6 +1204,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
         : escape(role || item.role)
     return `<article tabindex="-1"><header>${glyph('commit')}<code title="${item.id}">${item.id.slice(0, 10)}</code>
       <span>${label}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}
+      ${viewed}
       ${adjust ? histButton('editImpact', 'Edit', 'edit', 'quiet', `data-id="${item.id}" aria-label="Edit commit ${item.id.slice(0, 10)} in this group"`) : ''}</header>
       ${item.newMessage && op === 'edit' ? beforeAfter(item.oldMessage, item.newMessage, 'Message') : `<p><bdi>${escape(row?.message || item.subject)}</bdi></p>`}
       ${beforeAfter(identityLabel(item.oldAuthor), identityLabel(item.author), 'Author')}
@@ -1205,6 +1325,10 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     ],
     removals: ['Signature removals', (item) => item.signature === 'remove'],
   }
+  function reviewProgress(review) {
+    const count = reviewFilters.get(review).viewed.size
+    return `Viewed ${count.toLocaleString()} of ${review.impacts.length.toLocaleString()} listed`
+  }
   function reviewTools(s) {
     const r = s.review
     const filters = reviewFilters.get(r)
@@ -1221,6 +1345,11 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     return `<div class="impact-tools">
       <input type="search" id="impactFind" aria-label="Search affected commits" placeholder="Find ID, message or identity" maxlength="4096" value="${escape(query)}">
       <select id="impactKind" aria-label="Filter affected commits">${htmlOptions([['all', 'All changes'], ...filters.choices], kind)}</select>
+    </div>
+    <div class="impact-progress edit-note">
+      <span id="impactProgress" role="status">${reviewProgress(r)}</span>
+      <label class="edit-checkbox"><input type="checkbox" id="impactHideViewed" aria-controls="impactResults" ${filters.hideViewed ? 'checked' : ''}>Hide viewed</label>
+      <span>J/K to move · V to mark</span>
     </div>`
   }
   const impactTerms = new WeakMap()
@@ -1272,15 +1401,18 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     }
     return index
   }
-  function impactPage(s, { query = '', kind = 'all', offset = 0 } = {}) {
+  function impactPage(
+    s,
+    { query = '', kind = 'all', offset = 0, hideViewed, viewed } = {},
+  ) {
     const { impacts } = s.review
     const needle = query.trim().toLowerCase()
     const terms = needle ? indexImpacts(s) : null
     const match = kind === 'all' ? null : categories[kind][1]
-    const filtered = !!terms || !!match
+    const filtered = !!(terms || match || hideViewed)
     let total = 0
     const items = []
-    if (!filtered) {
+    if (!terms && !match && !(hideViewed && viewed?.size)) {
       total = impacts.length
       items.push(...impacts.slice(offset, offset + pageSize))
     } else {
@@ -1289,6 +1421,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       const size = textOnly ? terms.withText.length : impacts.length
       for (let n = 0; n < size; n++) {
         const i = textOnly ? terms.withText[n] : n
+        if (hideViewed && viewed?.has(impacts[i].id)) continue
         if (match && !match(impacts[i], s)) continue
         if (
           terms &&
@@ -1300,6 +1433,12 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
           continue
         if (total >= offset && items.length < pageSize) items.push(impacts[i])
         total++
+        // Only listed IDs can be marked. With no other filter we already
+        // know the total, so marking a row need not scan the remaining pages.
+        if (!terms && !match && items.length === pageSize) {
+          total = impacts.length - viewed.size
+          break
+        }
       }
     }
     return {
@@ -1315,6 +1454,14 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     const filters = reviewFilters.get(r)
     const { offset } = filters
     const { items, total, previous, next, filtered } = impactPage(s, filters)
+    if (offset && offset >= total) {
+      filters.offset = Math.max(
+        0,
+        Math.floor((total - 1) / pageSize) * pageSize,
+      )
+      return impactResults(s)
+    }
+    filters.page = items
     const nav = (index, label, graphic) =>
       histButton(
         'pageImpacts',
@@ -1330,7 +1477,9 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       ${nav(next, 'Next', 'arrow')}</div>`
         : ''
     const count = !total
-      ? 'No matching commits.'
+      ? filters.hideViewed && filters.viewed.size === r.impacts.length
+        ? 'All listed commits viewed.'
+        : 'No matching commits.'
       : !pages
         ? `${total.toLocaleString()} ${filtered ? (total === 1 ? 'match' : 'matches') : 'commits'}.`
         : `Showing ${(offset + 1).toLocaleString()}–${(offset + items.length).toLocaleString()} of ${total.toLocaleString()}${filtered ? ' matches' : ''}.`
@@ -1348,10 +1497,12 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       ${pages}`
   }
   function applyButton(review) {
-    const { query, kind } = reviewFilters.get(review)
+    const { query, kind, hideViewed } = reviewFilters.get(review)
     return histButton(
       'applyEdit',
-      query.trim() || kind !== 'all' ? 'Apply all edits…' : 'Apply edits…',
+      query.trim() || kind !== 'all' || hideViewed
+        ? 'Apply all edits…'
+        : 'Apply edits…',
       'check',
       'primary',
     )
@@ -1393,7 +1544,13 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
   function review(s) {
     const r = s.review
     if (!reviewFilters.has(r))
-      reviewFilters.set(r, { query: '', kind: 'all', offset: 0 })
+      reviewFilters.set(r, {
+        query: '',
+        kind: 'all',
+        offset: 0,
+        viewed: new Set(),
+        hideViewed: false,
+      })
     const canApply = r.affected && !model.pending
     const tools = r.impacts.length > 1 ? reviewTools(s) : ''
     const show = (kind) =>
@@ -1447,14 +1604,40 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     <div class="edit-footer">${histButton('discardEdit', 'Cancel', '', 'quiet')}<span class="grow"></span>
       <button type="submit" class="button primary mini" id="previewEdits" title="Review changes (${mac ? '⌘' : 'Ctrl+'}Enter)" aria-keyshortcuts="${mac ? 'Meta' : 'Control'}+Enter" ${disabled(d.operation !== 'edit' && d.rows.length > 128)}>${icon('scan-line')}Review changes</button></div></form>`
   }
+  function viewImpact(s, id, checked) {
+    const filters = reviewFilters.get(s.review)
+    const index = filters.page.findIndex((item) => item.id === id)
+    if (index < 0) return
+    if (checked) filters.viewed.add(id)
+    else filters.viewed.delete(id)
+    document.querySelector('#impactProgress').textContent = reviewProgress(
+      s.review,
+    )
+    // Keep the original card and scroll position unless it just left the list.
+    if (!filters.hideViewed) return
+    const offset = filters.offset
+    updateImpacts(s)
+    const last = filters.page.length - 1
+    const next = filters.offset === offset ? Math.min(index, last) : last
+    refocus(
+      next < 0
+        ? '#impactHideViewed'
+        : `.impact-list article:nth-child(${next + 1}) [data-view-impact]`,
+    )
+  }
   function input(s, el) {
     const d = s.editor,
       key = el.dataset.field
     if (!d) return false
     if (s.review) {
-      if (el.id === 'impactFind' || el.id === 'impactKind') {
+      if (el.dataset.viewImpact)
+        viewImpact(s, el.dataset.viewImpact, el.checked)
+      else if (
+        ['impactFind', 'impactKind', 'impactHideViewed'].includes(el.id)
+      ) {
         const filters = reviewFilters.get(s.review)
         if (el.id === 'impactFind') filters.query = el.value
+        else if (el.id === 'impactHideViewed') filters.hideViewed = el.checked
         else filters.kind = el.value
         filters.offset = 0
         updateImpacts(s)
@@ -1574,6 +1757,11 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     if (page) page.scrollTop = top
     refocus(selector)
   }
+  function endReview(s) {
+    if (!s.review) return
+    s.review = null
+    api.endEditReview()
+  }
   async function showScope(s, id, refresh, action) {
     const d = s.editor
     const set = (row) => {
@@ -1582,7 +1770,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       d.scope = id
       d.scopeSearch = null
       // Leave a review only after the requested commit is ready to inspect.
-      s.review = null
+      endReview(s)
     }
     if (id === 'all' || d.details.has(id)) {
       set(d.details.get(id))
@@ -1605,8 +1793,9 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     if (!d.order[i] || !d.order[next]) return
     d.moveFrom = null
     if (i !== next) {
-      d.order.splice(next, 0, ...d.order.splice(i, 1))
-      d.dirty = true
+      const order = [...d.order]
+      order.splice(next, 0, ...order.splice(i, 1))
+      setStructure(d, 'order', order)
       announce(
         `Moved ${d.order[next].id.slice(0, 8)} to position ${next + 1} of ${d.order.length}.`,
       )
@@ -1656,7 +1845,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       if (!combined?.complete) return
       s.editor.groupMessage = combined.text
       s.editor.dirty = true
-      s.review = null
+      endReview(s)
       refresh()
       return refocus('#edit-groupMessage')
     }
@@ -1680,9 +1869,14 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       list.innerHTML = reviewFilePage(group)
       refocus(`.review-file-page[data-part="${list.dataset.part}"] code`)
     } else if (action === 'pageImpacts') {
+      const previous = filters.offset
       filters.offset = Number(button.dataset.index)
       updateImpacts(s)
-      refocus('.impact-list article')
+      refocus(
+        filters.offset < previous
+          ? '.impact-list article:last-child'
+          : '.impact-list article',
+      )
     } else if (action === 'clearImpacts' || action === 'filterImpacts') {
       const kind = action === 'clearImpacts' ? 'all' : button.dataset.kind
       if (kind !== 'all' && !filters.choices?.some(([key]) => key === kind))
@@ -1690,6 +1884,9 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       filters.query = ''
       filters.kind = kind
       filters.offset = 0
+      filters.hideViewed = false
+      const hide = document.querySelector('#impactHideViewed')
+      if (hide) hide.checked = false
       document.querySelector('#impactFind').value = ''
       document.querySelector('#impactKind').value = kind
       updateImpacts(s)
@@ -1730,20 +1927,30 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       if (row) return showScope(s, row.id, refresh)
       return
     }
+    if (action === 'skipShown' || action === 'rejoinShown') {
+      if (d.operation !== 'edit' || !d.scopeSearch || d.rows.length < 2) return
+      const { query, offset, kind } = d.scopeSearch
+      // Take one page before changing it. A filter may otherwise pull the
+      // next page into the list as soon as the first commit leaves it.
+      const verb = action === 'skipShown' ? 'skip' : 'rejoin'
+      const rows = scopePage(d, query, offset, kind)
+        .indices.map((i) => d.rows[i])
+        .filter((row) => groupAction(d, row) === verb)
+      if (rows.length < 2) return
+      for (const row of rows) setGroupAction(d, row, verb)
+      redraw(refresh, '#scopeKind')
+      announce(
+        `${rows.length} commits ${verb === 'skip' ? 'skip' : 'use'} group edits.`,
+      )
+      return
+    }
     if (action === 'toggleSkip') {
       const index = Number(button.dataset.index)
       const row = d.rows[index]
       if (!row || d.operation !== 'edit' || d.rows.length < 2) return
-      const rejoin = d.overrides.has(row.id)
-      if (rejoin) {
-        if (!canRejoin(d, row)) return
-        if (d.scope === row.id) {
-          if (!target(d)) return
-          d.inspected = inherited(target(d), d.common)
-        }
-        d.overrides.delete(row.id)
-      } else d.overrides.set(row.id, forRow(row, { reword: false }))
-      d.dirty = true
+      const verb = groupAction(d, row)
+      if (!verb) return
+      setGroupAction(d, row, verb)
       const selector = `[data-h="toggleSkip"][data-index="${index}"]`
       redraw(refresh, selector)
       if (
@@ -1757,7 +1964,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       )
         refocus('#scopeKind')
       announce(
-        `${row.id.slice(0, 8)} ${rejoin ? 'uses' : 'skips'} group edits.`,
+        `${row.id.slice(0, 8)} ${verb === 'rejoin' ? 'uses' : 'skips'} group edits.`,
       )
       return
     }
@@ -1784,6 +1991,8 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       button.form.querySelector('#splitResults').innerHTML = splitResults(d)
       return refocus('#splitResults [data-path-index]')
     }
+    if (action === 'undoStructure' || action === 'redoStructure')
+      return stepStructure(d, action, refresh)
     if (['includePaths', 'excludePaths', 'invertPaths'].includes(action)) {
       const boxes = button.form.querySelectorAll('[data-path-index]')
       if (!selectPaths(d, boxes, action)) return
@@ -1810,15 +2019,33 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
         !target(d)
       )
         return
-      d.overrides.set(d.scope, forRow(target(d), { reword: false }))
+      setGroupAction(d, target(d), 'skip')
       selector = '[data-h="removeOverride"]'
     } else if (action === 'removeOverride') {
+      if (d.operation !== 'edit' || !d.overrides.has(d.scope)) return
+      d.lastReset = { id: d.scope, fields: d.overrides.get(d.scope) }
       d.overrides.delete(d.scope)
       d.scope = 'all'
       d.scopeSearch = null
       selector = scopeControl(d)
+    } else if (action === 'undoReset') {
+      if (
+        d.operation !== 'edit' ||
+        d.scope !== 'all' ||
+        !d.lastReset ||
+        d.overrides.has(d.lastReset.id)
+      )
+        return
+      d.overrides.set(d.lastReset.id, d.lastReset.fields)
+      d.lastReset = null
+      selector = '[data-h="nextOverride"]'
     } else if (action === 'resetOrder') {
-      d.order = [...d.rows].reverse()
+      if (
+        d.operation !== 'reorder' ||
+        d.order.every((row, i) => row.id === d.rows.at(-i - 1).id)
+      )
+        return
+      setStructure(d, 'order', [...d.rows].reverse())
       d.moveFrom = null
       selector = '.edit-order [data-h="moveTo"]'
       announce('Restored the original order.')
@@ -1877,8 +2104,64 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     else choices[search ? 0 : i + (key === 'ArrowDown' ? 1 : -1)]?.focus()
     return true
   }
+  function impactKey(event) {
+    const { target, key } = event
+    if (target.id === 'impactFind' && key === 'Enter') {
+      refocus('.impact-list article')
+      return true
+    }
+    if (!/^[jkv]$/i.test(key)) return false
+    const card = target.closest?.('.impact-list article')
+    if (
+      !card ||
+      target.closest(
+        'input:not([type="checkbox"]),select,textarea,[contenteditable]',
+      )
+    )
+      return false
+    if (key.toLowerCase() === 'v') {
+      const checkbox = card.querySelector('[data-view-impact]')
+      if (!checkbox) return false
+      if (!event.repeat) checkbox.click()
+      return true
+    }
+    const next = key.toLowerCase() === 'j'
+    const neighbor = next
+      ? card.nextElementSibling
+      : card.previousElementSibling
+    if (neighbor) neighbor.focus()
+    else {
+      const edge = next ? 'last-child' : 'first-child'
+      card
+        .closest('#impactResults')
+        .querySelector(`[data-h="pageImpacts"]:${edge}`)
+        ?.click()
+    }
+    return true
+  }
   function key(event) {
-    if (event.shiftKey || event.altKey || event.isComposing) return false
+    if (event.altKey || event.isComposing) return false
+    if ((event.ctrlKey || event.metaKey) && /^[zy]$/i.test(event.key)) {
+      const binding = shortcutCombination(event)
+      if (
+        !['Z', 'Shift+Z', 'Y'].includes(binding) ||
+        shortcutOwner(binding) ||
+        !event.target.closest?.('.split-paths,.edit-order,.order-tools') ||
+        event.target.closest(
+          'input:not([type="checkbox"]),select,textarea,[contenteditable]',
+        )
+      )
+        return false
+      const action = binding === 'Z' ? 'undoStructure' : 'redoStructure'
+      const control = event.target
+        .closest('#editForm')
+        ?.querySelector(`[data-h="${action}"]`)
+      if (!control) return false
+      if (!event.repeat && !control.disabled) control.click()
+      return true
+    }
+    if (event.shiftKey) return false
+    if (!event.ctrlKey && !event.metaKey && impactKey(event)) return true
     if (
       event.key.toLowerCase() === 'f' &&
       (mac
@@ -1925,6 +2208,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     key,
     change,
     prepare,
+    endReview,
     request,
     command,
     snapshot,

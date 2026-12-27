@@ -324,18 +324,10 @@ impl Git {
         }
 
         if !state.is_bare {
-            let status = self.capture(&[
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=no",
-                "--ignore-submodules=untracked",
-            ])?;
-            check_status(&status, "could not inspect the worktree")?;
-            if !status.stdout.is_empty() {
+            let status = self.tracked_status()?;
+            if !status.is_empty() {
                 // The status bytes alone block rewriting, even if the details are malformed.
-                let details = tracked_changes(&status.stdout)
+                let details = tracked_changes(&status)
                     .unwrap_or_else(|| "Check git status for details.".into());
                 return Err(format!(
                     "refusing to rewrite with tracked worktree or index changes; commit or stash \
@@ -361,6 +353,29 @@ impl Git {
         check_status(&head, "the current branch has no commit history")?;
         let head = parse_oid_output(head.stdout)?;
         Ok((branch, head))
+    }
+
+    fn tracked_status(&self) -> Result<Vec<u8>, String> {
+        let status = self.capture(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=untracked",
+        ])?;
+        check_status(&status, "could not inspect the worktree")?;
+        Ok(status.stdout)
+    }
+
+    /// A display-only snapshot. It cannot substitute for a rewrite safety check.
+    pub fn tracked_files(&self) -> Result<Vec<String>, String> {
+        if self.repository.as_ref().is_some_and(|repo| repo.bare) {
+            return Ok(vec!["bare".into()]);
+        }
+        tracked_file_fields(&self.tracked_status()?).ok_or_else(|| {
+            "Git returned unreadable file status. Check git status for details.".into()
+        })
     }
 
     pub fn reader<'a>(
@@ -462,8 +477,46 @@ impl Git {
 }
 
 fn tracked_changes(output: &[u8]) -> Option<String> {
-    const MAX_CHANGES: usize = 6;
+    let (rows, more) = status_rows(output, 6, |path| quoted_status_path(path, 32))?;
+    let mut lines: Vec<_> = rows
+        .into_iter()
+        .map(|entry| format!("{} · {}", entry.label, entry.paths))
+        .collect();
+    if more {
+        lines.push("More tracked changes omitted. See git status for the full list.".into());
+    }
+    Some(lines.join("\n"))
+}
 
+fn tracked_file_fields(output: &[u8]) -> Option<Vec<String>> {
+    // Keep names searchable in their own alphabet. For invalid UTF-8 and
+    // unusually long names, use the byte escapes from the short refusal.
+    let (rows, more) = status_rows(output, 1000, |path| {
+        if path.len() <= 512 {
+            if let Ok(text) = std::str::from_utf8(path) {
+                return format!("{text:?}");
+            }
+        }
+        quoted_status_path(path, 256)
+    })?;
+    let mut fields = vec![if more { "1" } else { "0" }.to_owned()];
+    for entry in rows {
+        fields.extend([entry.scope.into(), entry.label, entry.paths]);
+    }
+    Some(fields)
+}
+
+struct StatusRow {
+    scope: &'static str,
+    label: String,
+    paths: String,
+}
+
+fn status_rows(
+    output: &[u8],
+    limit: usize,
+    quote: impl Fn(&[u8]) -> String,
+) -> Option<(Vec<StatusRow>, bool)> {
     fn kind(code: u8) -> Option<&'static str> {
         match code {
             b'M' => Some("modification"),
@@ -476,57 +529,65 @@ fn tracked_changes(output: &[u8]) -> Option<String> {
         }
     }
 
+    let mut rows = Vec::new();
+    if output.is_empty() {
+        return Some((rows, false));
+    }
     let mut fields = output.strip_suffix(b"\0")?.split(|byte| *byte == 0);
-    let mut lines = Vec::new();
     while let Some(record) = fields.next() {
-        if lines.len() == MAX_CHANGES {
-            lines.push("More tracked changes omitted. See git status for the full list.".into());
-            break;
+        if rows.len() == limit {
+            return Some((rows, true));
         }
         let (code, path) = record.split_first_chunk::<2>()?;
-        let label = match code {
-            b"DD" => "Unmerged (both deleted)".into(),
-            b"AU" => "Unmerged (added by us)".into(),
-            b"UD" => "Unmerged (deleted by them)".into(),
-            b"UA" => "Unmerged (added by them)".into(),
-            b"DU" => "Unmerged (deleted by us)".into(),
-            b"AA" => "Unmerged (both added)".into(),
-            b"UU" => "Unmerged (both modified)".into(),
-            b"MM" => "Staged and unstaged modifications".into(),
-            [b' ', y] => format!("Unstaged {}", kind(*y)?),
-            [x, b' '] => format!("Staged {}", kind(*x)?),
-            [x, y] => format!("Staged {}, unstaged {}", kind(*x)?, kind(*y)?),
+        let (scope, label) = match code {
+            b"DD" => ("conflict", "Unmerged (both deleted)".into()),
+            b"AU" => ("conflict", "Unmerged (added by us)".into()),
+            b"UD" => ("conflict", "Unmerged (deleted by them)".into()),
+            b"UA" => ("conflict", "Unmerged (added by them)".into()),
+            b"DU" => ("conflict", "Unmerged (deleted by us)".into()),
+            b"AA" => ("conflict", "Unmerged (both added)".into()),
+            b"UU" => ("conflict", "Unmerged (both modified)".into()),
+            b"MM" => ("both", "Staged and unstaged modifications".into()),
+            [b' ', y] => ("unstaged", format!("Unstaged {}", kind(*y)?)),
+            [x, b' '] => ("staged", format!("Staged {}", kind(*x)?)),
+            [x, y] => (
+                "both",
+                format!("Staged {}, unstaged {}", kind(*x)?, kind(*y)?),
+            ),
         };
-        let path = quoted_status_path(path.strip_prefix(b" ")?)?;
+        let path = quote(path.strip_prefix(b" ").filter(|p| !p.is_empty())?);
         // Porcelain v1 -z puts the destination first, with a separate source field.
         let paths = if code.contains(&b'R') || code.contains(&b'C') {
-            format!("{} → {path}", quoted_status_path(fields.next()?)?)
+            format!(
+                "{} → {path}",
+                quote(fields.next().filter(|p| !p.is_empty())?)
+            )
         } else {
             path
         };
-        lines.push(format!("{label} · {paths}"));
+        rows.push(StatusRow {
+            scope,
+            label,
+            paths,
+        });
     }
-    Some(lines.join("\n"))
+    Some((rows, false))
 }
 
-fn quoted_status_path(path: &[u8]) -> Option<String> {
+fn quoted_status_path(path: &[u8], edge: usize) -> String {
     // Escape raw bytes so controls, invalid UTF-8 and bidi text cannot mimic
     // another entry. Keep both ends of long names, including the extension.
-    const EDGE: usize = 32;
-    if path.is_empty() {
-        return None;
-    }
-    let quoted = if path.len() > 2 * EDGE {
+    let quoted = if path.len() > 2 * edge {
         format!(
             "\"{}…{}\" (shortened)",
-            path[..EDGE].escape_ascii(),
-            path[path.len() - EDGE..].escape_ascii()
+            path[..edge].escape_ascii(),
+            path[path.len() - edge..].escape_ascii()
         )
     } else {
         format!("\"{}\"", path.escape_ascii())
     };
     // History notices collapse repeated spaces, which can hide a different file.
-    Some(quoted.replace("  ", r"\x20\x20"))
+    quoted.replace("  ", r"\x20\x20")
 }
 
 struct RepositoryState {
@@ -814,6 +875,28 @@ mod tests {
     }
 
     #[test]
+    fn tracked_file_fields_bound_rows_and_keep_names_on_one_line() {
+        let files = " M γ.txt\0UU conflict\n\u{202e}name\0";
+        let list = tracked_file_fields(files.as_bytes()).unwrap();
+        assert_eq!(
+            &list[..4],
+            ["0", "unstaged", "Unstaged modification", "\"γ.txt\""]
+        );
+        assert_eq!(list[4], "conflict");
+        assert!(!list[6].contains(['\n', '\u{202e}']));
+        let invalid_utf8 = tracked_file_fields(b" D path\xff\0").unwrap();
+        assert_eq!(invalid_utf8[3], r#""path\xff""#);
+        let many = format!("R  new\0old{}.txt\0", "x".repeat(1024)).repeat(1000);
+        let fields = tracked_file_fields(many.as_bytes()).unwrap();
+        assert_eq!(fields[0], "0");
+        assert_eq!(fields.len(), 3001);
+        assert!(fields[3].contains(".txt\" (shortened) → \"new\""));
+        let clipped = tracked_file_fields((many + " D last\0").as_bytes()).unwrap();
+        assert_eq!(clipped[0], "1");
+        assert_eq!(clipped[1..], fields[1..]);
+    }
+
+    #[test]
     fn tracked_changes_do_not_echo_malformed_porcelain() {
         for invalid in [
             b" M unterminated".as_slice(),
@@ -827,6 +910,7 @@ mod tests {
             b"C  empty-source\0\0",
         ] {
             assert!(tracked_changes(invalid).is_none(), "{invalid:?}");
+            assert!(tracked_file_fields(invalid).is_none(), "{invalid:?}");
         }
     }
 

@@ -134,3 +134,74 @@ function showCommitMenu(viewport, state, point, range, choose) {
     Math.max(6, Math.min(point.y, innerHeight - rect.height - 6)) + 'px'
   buttons[0].focus()
 }
+
+// Resolve text locally and preview the graph's own subjects. Pasted labels
+// have no authority to choose commits or change an existing selection.
+function showSelectionPaste(state, accept) {
+  const dialog = document.createElement('dialog')
+  dialog.id = 'pasteSelection'
+  dialog.setAttribute('aria-labelledby', 'pasteTitle')
+  dialog.innerHTML = `<h2 id="pasteTitle">Paste commit IDs</h2>
+    <p id="pasteHint">Use one ID per line, with at least 7 hex digits. Copied summaries work too. IDs must be unique among the ${state.byId.size.toLocaleString()} loaded commits, including hidden rows.</p>
+    <textarea id="pasteIds" aria-label="Commit IDs" aria-describedby="pasteHint pasteStatus" rows="5" placeholder="One ID or summary per line" spellcheck="false" autocomplete="off" autofocus></textarea>
+    <p id="pasteStatus" role="status"></p>
+    <ul aria-label="New selections"></ul>
+    <div class="actions"><button type="button" class="button">Cancel</button>
+      <button type="button" class="button primary" disabled>Add to selection</button></div>`
+  const input = dialog.querySelector('textarea')
+  const status = dialog.querySelector('#pasteStatus')
+  const preview = dialog.querySelector('ul')
+  const add = dialog.querySelector('.primary')
+  const parse = commitGraph.selectionParser(state.byId)
+  let additions
+  input.addEventListener('input', () => {
+    additions = null
+    add.disabled = true
+    preview.replaceChildren()
+    let ids
+    try {
+      ids = parse(input.value)
+    } catch (error) {
+      input.setAttribute('aria-invalid', 'true')
+      status.textContent = error.message
+      return
+    }
+    input.removeAttribute('aria-invalid')
+    additions = ids.difference(state.selected)
+    const listed = [...additions]
+    const hidden = listed.filter((id) => !state.entries.has(id)).length
+    const existing = ids.size - additions.size
+    status.textContent = !ids.size
+      ? ''
+      : [
+          additions.size.toLocaleString() + ' new',
+          hidden && hidden.toLocaleString() + ' hidden by filters',
+          existing && existing.toLocaleString() + ' already selected',
+        ]
+          .filter(Boolean)
+          .join(' · ')
+    add.disabled = !additions.size
+    const first = listed.slice(0, 4)
+    preview.innerHTML =
+      first
+        .map((id) => {
+          const subject = state.byId.get(id).message || '(no subject)'
+          return `<li><code>${id.slice(0, 12)}</code><bdi>${escape(subject.slice(0, 200))}</bdi></li>`
+        })
+        .join('') +
+      (additions.size > first.length
+        ? '<li>And ' +
+          (additions.size - first.length).toLocaleString() +
+          ' more</li>'
+        : '')
+  })
+  dialog.querySelector('button').addEventListener('click', () => dialog.close())
+  add.addEventListener('click', () => {
+    if (!dialog.open || model.busy || !additions?.size) return
+    dialog.close()
+    accept(additions)
+  })
+  dialog.addEventListener('close', () => dialog.remove(), { once: true })
+  document.getElementById('historySplit').append(dialog)
+  dialog.showModal()
+}

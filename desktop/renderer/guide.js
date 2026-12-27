@@ -3,41 +3,45 @@
 const guideTopics = [
   {
     title: 'Before you begin',
+    key: 'start',
     target: 'checkRepository',
     copy: [
-      'Open a trusted local repository with Git 2.45 or newer. Selecting a subfolder opens its containing worktree. Git may use local configuration and hooks. Browsing and unsigned edits need no signing key.',
+      'Open a trusted local repository with Git 2.45 or newer. Choose Open by path with Ctrl/Cmd+L or drop one folder into the app. Confirm the full path before inspection. Selecting a subfolder opens its containing worktree. Git may use local configuration and hooks. Browsing and unsigned edits need no signing key.',
       'If a folder moves, select it again. Set GIT_AUTOPEN_GIT to the absolute path to Git or leave it unset for automatic discovery.',
     ],
     expanded: true,
   },
   {
     title: 'Find a page or action',
+    key: 'navigation',
     target: 'findActions',
     copy: [
-      'Open Go to with Ctrl/Cmd+P. Choose Actions or press Ctrl/Cmd+K. Filter by category or search for a task like comparing commits or resuming a draft. Ctrl+Tab and Ctrl+Shift+Tab switch finder tabs and keep your place. Use ↑ and ↓ to move, Enter to choose and Escape to close.',
+      'Press F1 on a workspace page for help with the current task. Choose another topic or press Escape to return to your work. Open Go to with Ctrl/Cmd+P. Choose Actions or press Ctrl/Cmd+K. Filter by category or search for a task like comparing commits or resuming a draft. Ctrl+Tab and Ctrl+Shift+Tab switch finder tabs and keep your place. Use ↑ and ↓ to move, Enter to choose and Escape to close.',
       'Use Ctrl/Cmd+F to filter recent folders on the opening screen, the guide, backups, settings or history. Custom shortcuts take priority. In this guide, press Enter to focus the first matching topic, ↑ or ↓ to move between topics and Escape to return to search. Your search and open topics stay here while you work in this folder.',
     ],
     expanded: true,
   },
   {
     title: 'Follow a branch or file',
+    key: 'history',
     target: 'history',
     copy: [
       'Use Browse refs in the sidebar or the source menu above the graph to explore branches, tags and backups without switching checkouts. The menu stays available in narrow windows. Diamonds are merges. Dashed edges leave the visible graph.',
       'Search loaded rows or select a field and press Enter to search Git. Code changes finds additions or removals of exact, case-sensitive text. With renames follows one path across detected renames. Back and Forward restore selections only when the history snapshot still matches.',
       'Choose Filters to narrow loaded rows by name, email or date. Pick Author or Committer to change both the person and date columns. From and Through include both days in the displayed time zone. Use the filter beside a person in Details to see their commits. In Name or email, use ↑ and ↓ to inspect matches and Enter to focus the graph.',
-      'Show context puts matches back among the surrounding commits. F3 and Shift+F3 move between matches. Select matches and Deselect matches keep other selections intact. Press Escape in the graph to return to Matches only. Refresh keeps your place if the Git snapshot and rows still match.',
+      'Find older matches loads up to ten more pages, stopping at the first page with a new match. Show context puts matches back among the surrounding commits. F3 and Shift+F3 move between matches. Select matches and Deselect matches keep other selections intact. Press Escape in the graph to return to Matches only. Refresh keeps your place if the Git snapshot and rows still match.',
       'Go to finds commits, refs, stashes and the local HEAD reflog. In Refs, filter by type or copy a full ref name. Press Shift+Enter on a result that offers comparison to compare it with HEAD.',
     ],
   },
   {
     title: 'Inspect a commit',
+    key: 'diff',
     target: 'history',
     copy: [
       'Drag the divider between the graph and inspector, or focus it and press ← or →. Double-click or press Enter to reset the width. Expand inspector hides the graph and filters. Show graph brings them back.',
-      'Changes compares the commit with a parent. For merges, choose a parent. Filter files matches either name of a rename. Use ↑ and ↓ in the filter to change files. Focus the patch and press [ or ] to move between hunks.',
-      'In Find in file, press Enter or Shift+Enter to move between matching lines. Context lines count once in Split view. Find earlier and Find later reach beyond the displayed lines within the available patch. Show more lines and Show earlier lines move through a long patch.',
-      'Choose Search files or press Alt+Enter in Find in file to search all listed patches. File filters and Hide viewed narrow the search. Enter and Shift+Enter move between results across files. Search skips clipped text. Click an old or new line number to copy its path and line.',
+      'Changes compares the commit with a parent. For merges, choose a parent. Filter files matches either name of a rename. Use ↑ and ↓ in the filter to change files. Focus the patch and press [ or ] to reach hunks beyond the visible lines.',
+      'In Find in file, search all lines, changed lines, additions or deletions. Press Enter or Shift+Enter to move between matching lines. Context lines count once in Split view. Find earlier and Find later reach beyond the displayed lines within the available patch. Show more lines and Show earlier lines move through a long patch.',
+      'Choose Search files or press Alt+Enter in Find in file to search all listed patches. File filters and Hide viewed narrow the search. Enter and Shift+Enter move between results across files. Search skips clipped text. Click an old or new line number to copy its path and line. Shift-click it or press Shift+Enter to open that side in Files with Blame.',
       'Press J or K in the patch or file list to move between files. Mark a file Viewed with V. Hide viewed narrows the list to files left to review. Changing the compared commits or Ignore spaces resets these marks.',
     ],
   },
@@ -47,55 +51,60 @@ const guideTopics = [
     copy: [
       'Open Files in Details or Go to. Filter the current folder or enter an exact path from the snapshot root using slashes and press Enter. For more than 32 levels, open folders one at a time. Escape or Alt+Left goes up a level. Paste a location like src/main.rs:42-48 in Go to or Files. An exact filename takes priority.',
       'In a text preview, Ctrl/Cmd+F finds text and Enter or Shift+Enter moves by line. Ctrl/Cmd+G accepts one line or a range like 42-48. Shift-click or hold Shift with ↑ and ↓ to extend a selection, even across Blame pages. Copy the selected lines or their location. Copy preview includes only the displayed part of a clipped file.',
-      'Alt+↑ and Alt+↓ switch files in the folder. Blame shows up to 400 lines at a time. Search covers the whole text preview. Press Enter or Shift+Enter to move to a match and load its page. Copy a line’s originating commit ID or jump to that commit.',
+      'Alt+↑ and Alt+↓ switch files in the folder. Blame shows up to 400 lines at a time. Use [ and ] to move between blocks of lines from the same commit on this page. Search covers the whole text preview. Press Enter or Shift+Enter to move to a match and load its page. Copy a line’s originating commit ID or jump to that commit.',
     ],
   },
   {
     title: 'Choose commits',
+    key: 'selection',
     target: 'history',
     copy: [
       'Click a row to inspect it. Toggle checkboxes or Shift-click for a range. The header checkbox affects only visible commits. Click the selected count or press S in the graph to inspect all selections, including hidden ones. Press S or Escape to return.',
-      'Select… can match an author, committer or your unsigned commits. With two endpoints, follow a first-parent range or all connecting paths, or choose Compare. Right-click or press Shift+F10 for more actions. Pin for comparison keeps a starting point while you change views.',
+      'Select… can match an author, committer or your unsigned commits. Use Paste commit IDs to add loaded commits, including hidden ones. Enter one ID or copied summary per line. Use at least seven hex digits and enough to identify one loaded commit. With two endpoints, follow a first-parent range or all connecting paths, or choose Compare. Compare commit details shows both messages, identities, dates, parents and trees side by side. Right-click or press Shift+F10 for more actions. Pin for comparison keeps a starting point while you change views.',
       'With graph focus, press H to jump to HEAD or Shift+D to compare the focused commit with HEAD. Use Page Up and Page Down to move by a screenful. Ctrl/Cmd+C copies the selected IDs or the focused ID. Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z step back and forward through selection changes. These shortcuts leave Git history untouched.',
     ],
   },
   {
     title: 'Edit messages, people and dates',
+    key: 'edit',
     target: 'history',
     copy: [
       'Choose Edit commit or Edit selection. Add a trailer, reword a message, replace text or change names, emails and timestamps. Use an explicit UTC offset for a new date. Copy author and Copy author date fill the committer fields.',
-      'In Apply to, changing a field for one commit overrides group settings for that commit. Use Next override to check exceptions. Choose Manage group or press Ctrl/Cmd+F to find a commit by ID, subject or position such as #42. Above 128 commits, use the search box directly.',
-      'Filter the group by Using group settings, Individual edits or Skipped edits. Skip leaves a commit’s fields alone. Its ID can still change if a parent is rewritten. Choose Rejoin to include it again, or inspect an individual edit before choosing Reset this override.',
+      'In Apply to, changing a field for one commit overrides group settings for that commit. Use Next override to check exceptions. Choose Manage group or press Ctrl/Cmd+F to find a commit by ID, subject, author, committer or position such as #42. Above 128 commits, use the search box directly.',
+      'Filter the group by Using group settings, Individual edits or Skipped edits. Skip leaves a commit’s fields alone. Its ID can still change if a parent is rewritten. Skip shown and Rejoin shown affect only eligible rows on this page. Undo reset restores the last individual override you reset.',
     ],
   },
   {
     title: 'Review selected changes',
+    key: 'review',
     target: 'history',
     copy: [
       'Choose Review changes or press Ctrl/Cmd+Enter in the editor. A preview checks your selection and affected descendants on the current branch without writing Git objects or refs.',
-      'Check Affected commits. Filter by text or change type and page through up to 150 items at a time. Applying still covers the entire plan. Branch impact shows the reviewed tip, additional descendants, new commit count and signature actions. Back to edit returns to your draft.',
-      'Use Individual overrides to check exceptions and Skipped · parent changed to find skipped commits with a new parent ID. Inspect signature replacements and removals separately. Choose Edit on a selected commit to adjust it, then preview again. Ctrl/Cmd+F finds entries in the review or split file list.',
+      'Check Affected commits. Filter by text or change type and page through up to 150 items at a time. Applying still covers the entire plan. Branch impact shows the reviewed tip, additional descendants, new commit count and signature actions. Back to edit returns to your draft and requires a new preview.',
+      'Press Enter in review search to focus a result. Use J or K to move through cards and V to mark one viewed. Hide viewed narrows the list for this preview only. Use Individual overrides to check exceptions and Skipped · parent changed to find skipped commits with a new parent ID. Inspect signature replacements and removals separately. Choose Edit on a selected commit to adjust it, then preview again. Ctrl/Cmd+F finds entries in the review or split file list.',
       'Select up to 10,000 commits for metadata edits or 128 for structural changes. Keep each message within 1 MiB of UTF-8 text. If the encoded request exceeds 8 MiB, split your work into smaller batches.',
     ],
   },
   {
     title: 'Reorganize a series',
+    key: 'structure',
     target: 'history',
     copy: [
       'Select consecutive unsigned commits without merges or dependent side children. Squash joins messages. Fix up keeps the oldest message. Reorder independent changes by moving a commit to a numbered position, or reset the order. You can also remove empty commits after the root.',
       'Leave the squash message empty to preview the originals joined in order. Edit combined message starts a new draft from the complete text if it fits within 128 KiB. Review again after editing.',
       'To split a commit, filter by either path of a rename. First commit only and Second commit only let you check each side and move paths between them. Moving, selecting, clearing or inverting shown paths affects only this page of up to 200 files. A rename counts as two of the 4,096 paths allowed in the first commit.',
-      'Run structural operations separately from signing. The final file tree stays identical.',
+      'Use Undo and Redo to revisit up to 20 changes to the split paths or commit order. Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z work in these lists. Run structural operations separately from signing. The final file tree stays identical.',
     ],
   },
   {
     title: 'Choose a signing identity',
+    key: 'profile',
     target: 'profile',
     copy: [
-      'Open Signing profile. Fill identity from… offers Git settings, history and OpenPGP user IDs. Both name and email must match the same author or committer. Counts reflect the match rule and loaded history.',
-      'Inspect matches groups examples by author only, committer only and both roles. Use this rule updates the draft. If no match appears, Compare similar identities can reveal a different spelling or capitalization.',
+      'Open Signing profile. Fill identity from… offers Git settings, history and OpenPGP user IDs. Search by name, email and source in any order. Both name and email must match the same author or committer. Counts reflect the match rule and loaded history.',
+      'Inspect matches groups examples by author only, committer only and both roles. Use this rule updates the draft. Compare similar identities can reveal a different spelling or capitalization even when some commits already match.',
       'Compare Author, Committer and Either counts before choosing a rule. Either counts a matching commit once. Trim extra whitespace removes spaces around a name or email. Review identity edits compares a new profile with its starting values. Review profile edits lets you restore saved fields. Restoring the key also restores its saved source. Test the signer again after edits.',
-      'Search keys by fingerprint, user ID, SSH comment or source. Filter across both signing methods by availability, source, Git default or email on an OpenPGP key. Compare fingerprint accepts spaced OpenPGP digits. SSH fingerprints are case-sensitive. Select a matching local key explicitly. Switching methods remembers each choice for this draft. Test signing signs and verifies a fixed message locally.',
+      'Search keys by fingerprint, user ID, SSH comment or source. Filter across both signing methods by availability, source, Git default or email on an OpenPGP key. Use Find by fingerprint before choosing a key or Compare fingerprint to highlight differences. You can copy the full public fingerprint. OpenPGP digits can include spaces. SSH fingerprints are case-sensitive. Select a matching local key explicitly. Switching methods remembers each choice for this draft. Test signing signs and verifies a fixed message locally.',
       'Save signing profile updates this repository only. Worktrees and app channels share the profile. If it changes elsewhere, compare the saved values with your draft. Choose Keep my edits to continue or Reload profile to replace the draft. Check your local signer again.',
     ],
   },
@@ -126,11 +135,12 @@ const guideTopics = [
   },
   {
     title: 'Review signatures',
+    key: 'signatures',
     target: 'workspace',
     copy: [
       'Use Select… to verify visible or selected signatures. Verified shows matches. Needs review shows checked signatures that did not verify with the saved key. Use Sign on a commit or choose a signature action in the editor.',
       'To sign the entire current branch, finish profile changes and close the selective editor. Choose Preview history signing. Review the saved identity, fingerprint, replacements and renewals. Copy summary includes the identity and fingerprint.',
-      'Inspect commits lists original IDs by first signature, replacement, re-signing or parent change alone. Inspect replacements goes straight to signatures at risk. Find an ID by prefix, inspect a row or copy a page of IDs. The list shows up to 10,000 IDs per action. Totals and the check at Apply cover all commits.',
+      'Inspect commits lists original IDs by first signature, replacement, re-signing or parent change alone. Inspect replacements goes straight to signatures at risk. Find an ID by prefix, inspect a row or copy a page of IDs. Enter a match number to jump to it. With the list focused, use J and K to move and V to mark a loaded entry Viewed. Hide viewed keeps your place in this preview. The list shows up to 10,000 IDs per action. Totals and the check at Apply cover all commits.',
       'A signature from a different key may still be valid. Leave the plan unapplied to preserve it. Removing a signature requires a matching identity and verification with the saved key.',
     ],
   },
@@ -143,26 +153,28 @@ const guideTopics = [
   },
   {
     title: 'When a preview is blocked',
-    blocked: true,
+    key: 'blocked',
     target: 'checkRepository',
     copy: [
-      'Use Check repository on Overview before you start an edit. It checks the current branch, tracked changes, Git operations and repository state without requiring a signing profile. It reports the first blocker. For tracked changes, check the first six entries for staged, unstaged or conflicted paths. Long names may be shortened. Copy error can include private paths. Fix the issue in Git and choose Check again. A preview still checks your specific changes.',
+      'Use Check repository on Overview before you start an edit. It checks the current branch, tracked changes, Git operations and repository state without requiring a signing profile. It reports the first blocker. For tracked changes, check the first six entries for staged, unstaged or conflicted paths. For more detail, open Tracked changes. Filter the first 1,000 paths by name or status, copy a page or refresh the list. Long names may be shortened. The list and copied errors can include private paths. Fix the issue in Git and choose Check again. A preview still checks your specific changes.',
       'Finish pending Git operations, commit or stash tracked changes and use a complete branch checkout. Signed nonmatching descendants, affected signed merge tags, replacement objects and grafts can prevent safe rewriting.',
     ],
   },
   {
     title: 'Recover an original tip',
+    key: 'backups',
     target: 'backups',
     copy: [
       'In Backups, filter by branch, ref, commit ID or date. Compare with HEAD checks a saved tip against the current commit and keeps an open draft or review intact. Identical files can have different histories. Browse shows the old commits.',
       'Latest per branch shows the newest matching dated backup on each branch. Date filters include both days and skip undated backups. Show backup, Show source and Show pin locate the exact entry. Use ↑ and ↓ to move between rows, Enter on Details to inspect a tip and Escape to return to search.',
-      'Use Details to read a saved tip’s author, date and message. Choose Pin for comparison, then Compare with pin on another backup. The pin stays available across filters and pages until you clear it, the backup changes or you switch folders.',
+      'In Details, Compare previous tip finds the nearest distinct older tip on the same branch if the dates are clear. Compare commit details shows differences even when the files match. Signature headers alone cannot prove validity. Choose Pin for comparison, then Compare with pin on another backup. The pin stays available across filters and pages until you clear it, the backup changes or you switch folders.',
       'Undo rewrite and Redo rewrite work on the last confirmed rewrite until you leave the repository. Both require an unchanged branch tip and file tree, verify the source backup and save another backup.',
       'Choose Create recovery branch to keep an older tip under a new name without changing your checkout. If the reply is interrupted, the app checks the requested branch. Use Refresh if the backup list is unavailable.',
     ],
   },
   {
     title: 'Inspect an interrupted rewrite',
+    key: 'pending',
     target: 'backups',
     copy: [
       'Git may already have finished. Reopen the same folder in the same app channel and choose Inspect outcome before retrying. Copy refs and tips puts both ref names and expected commit IDs on the clipboard. Compare them with the branch and backup.',
@@ -180,18 +192,20 @@ const guideTopics = [
   },
   {
     title: 'Recover unfinished edits',
+    key: 'draft',
     target: 'workspace',
     copy: [
       'Choose Keep draft when closing or switching repositories. Overview and the History guide show save status and offer Import draft and Export draft. If saving fails, keep the app open and retry or export a private copy.',
       'View draft shows the saved branch, tip, selected IDs, edits and any signing profile. Unused text comes from a message mode you left. You can look through individual overrides or copy saved text even when the checkout has changed. View current draft inspects your unsaved work.',
       'Press Ctrl/Cmd+F to find individual overrides by ID or text, including unused messages. Enter and Shift+Enter move between matches. Escape clears the search. Group settings returns to the shared fields. View inactive edits reveals metadata excluded from a structural operation.',
-      'A match opens the relevant part of a long field. Copy takes the full value unless it exceeds the clipboard limit. For larger fields, copy a part at a time or export the draft. Viewing a draft leaves the recovery copy intact.',
+      'Press Ctrl/Cmd+Shift+F to find text in the current entry, including long fields, paths and profile details. If there are no overrides, Ctrl/Cmd+F works too. Enter or Shift+Enter opens the relevant part of a long field. Copy takes the full value unless it exceeds the clipboard limit. For larger fields, copy a part at a time or export the draft. Viewing a draft leaves the recovery copy intact.',
       'Reopen the worktree in the same channel and choose Recover draft. Check any interrupted rewrite first. Recovery checks the branch, tip and commits. If the branch moved, export the draft to keep your text. For a combined draft, save a complete copy to recover just the profile. Always review a fresh preview.',
       'Discarding a draft leaves the saved profile and Git history intact. If the app cannot remove the recovery copy when closing, it may appear again.',
     ],
   },
   {
     title: 'Locate an unreadable draft',
+    key: 'unreadable',
     copy: [
       'Choose Show in folder and save a private copy before making changes. Restore access or use the version that saved the draft. Check again reads the same worktree’s copy. A missing, damaged or mismatched copy stays protected from autosave.',
       'After a successful check, choose Recover draft and review the edits. Discard permanently removes the local copy after confirmation.',
@@ -205,20 +219,22 @@ const guideTopics = [
   },
   {
     title: 'Customize the app',
+    key: 'settings',
     target: 'general',
     copy: [
       'The workspace follows your system’s light or dark appearance. Set spacing, the time zone for commits and backups, and defaults for new profiles globally or for this worktree. Choose Use global to remove an override.',
-      'Search Settings by task or shortcut and press Enter to focus a control. Customized shows global changes, changed shortcuts and explicit worktree overrides. Search for “customized global” or “customized project” to narrow the list. In General you can restore one global choice at a time.',
-      'In Shortcuts, choose Find by key and press a shortcut to locate its command. The command and its binding stay unchanged. Escape cancels lookup. Filter by Unassigned to find commands without keys. Use ↑, ↓, Home or End to navigate. If keys conflict, Show command takes you to the current binding. Clear or Restore affects one command. Restore shortcuts resets all bindings.',
+      'Search Settings by task or shortcut and press Enter to focus a control. Choose Back to results or press Alt+Left to return to your search. Customized shows global changes, changed shortcuts and explicit worktree overrides. Search for “customized global” or “customized project” to narrow the list. In General you can restore one global choice at a time.',
+      'In Shortcuts, choose Find by key and press a shortcut to locate its command. The command and its binding stay unchanged. Escape cancels lookup. Filter by Unassigned to find commands without keys. Use ↑, ↓, Home or End to navigate. If keys conflict, Show command takes you to the current binding. Swap shortcuts exchanges two keys. Move shortcut here leaves the previous command unassigned. Clear or Restore affects one command. Restore shortcuts resets all bindings.',
       'Both channels share the new preferences format. Settings are copied once from older builds. Version 0.4.0 keeps its own settings and update permissions. If another window changed them, reopen Settings before retrying. Export or import them in General. Restore defaults keeps recent folders, signing profiles, Git history and recovery records.',
     ],
   },
   {
     title: 'Get updates',
+    key: 'updates',
     target: 'updates',
     copy: [
       'Choose manual checks or allow GitHub checks at startup and every six hours. Stable is the default. Select View update or open Settings → Updates for What’s New, channel selection and manual checks.',
-      'Notifications and background downloads have separate switches. Importing preferences asks separately before enabling new automatic checks or downloads. Turn off automatic checks or downloads to stop an automatic transfer. Keep your build if compatibility is uncertain.',
+      'In What’s New, switch between running and offered notes. Use Ctrl/Cmd+F and Enter or Shift+Enter to find text. A background check leaves open notes in place. Notifications and background downloads have separate switches. Importing preferences asks separately before enabling new automatic checks or downloads. Turn off automatic checks or downloads to stop an automatic transfer. Keep your build if compatibility is uncertain.',
     ],
   },
   {
@@ -232,10 +248,11 @@ const guideTopics = [
   },
   {
     title: 'Get help',
+    key: 'support',
     target: 'support',
     copy: [
       'Use Settings → Support to report a bug or suggest an improvement on GitHub. The local diagnostic log contains only times, actions and outcomes for the last 80 events.',
-      'Filter the log by action or outcome. Latest failure shows all failures for the most recent failed action. This launch limits events to the current session. Follow a failed update to Support and choose Show all outcomes to check for a later success. Review the result before sharing. Copy includes only the visible rows. Nothing is attached automatically.',
+      'Filter the log by action or outcome. Latest failure shows all failures for the most recent failed action. This launch limits events to the current session. Follow a failed update to Support and choose Show all outcomes to check for a later success. Review the result before sharing. Copy support summary includes the version, channels and visible events. Nothing is attached automatically.',
     ],
   },
 ].map((topic) => ({ ...topic, keywords: guideKeywords(topic.copy.join(' ')) }))
@@ -250,6 +267,63 @@ function guideKeywords(copy) {
       '⌘' + key.replace('Shift+', '⇧'),
     ].join(' '),
   )
+}
+
+function helpTopic() {
+  if (model.error && model.checkFailed) return 'blocked'
+  if (model.pending) return 'pending'
+  if (model.recoveryDraft)
+    return model.recoveryDraft.unreadable ? 'unreadable' : 'draft'
+  if (model.page === 'settings')
+    return ['updates', 'support'].includes(model.section)
+      ? model.section
+      : 'settings'
+  if (model.page === 'workspace') {
+    if (model.review || model.result) return 'signatures'
+    return hasDraft() ? 'draft' : 'start'
+  }
+  if (model.page === 'history') {
+    if (content.querySelector('.edit-review')) return 'review'
+    const operation = content.querySelector('#edit-operation')
+    if (operation) return operation.value === 'edit' ? 'edit' : 'structure'
+    if (content.querySelector('#patchView')) return 'diff'
+    if (
+      document.activeElement?.matches(
+        '#selectionTools, [data-h=selection], [data-h=toggleVisible]',
+      )
+    )
+      return 'selection'
+  }
+  return model.page === 'guide' ? 'navigation' : model.page
+}
+
+// Reuse the guide without navigating away from the editor or rebuilding the page.
+function showContextHelp() {
+  const dialog = document.querySelector('#contextHelp')
+  const select = dialog.querySelector('#helpTopic')
+  const body = dialog.querySelector('#helpText')
+  const topic = helpTopic()
+  select.innerHTML = guideTopics
+    .map(
+      ({ title, key }, index) =>
+        `<option value="${index}" ${key === topic ? 'selected' : ''}>${escape(title)}</option>`,
+    )
+    .join('')
+  select.onchange = () => {
+    body.innerHTML = guideTopics[select.selectedIndex].copy
+      .map((paragraph) => `<p>${escape(paragraph)}</p>`)
+      .join('')
+    body.scrollTop = 0
+  }
+  select.onchange()
+  dialog.querySelector('#helpClose').onclick = dialog.querySelector(
+    '#helpReturn',
+  ).onclick = () => dialog.close()
+  dialog.querySelector('#helpGuide').onclick = () => {
+    dialog.close()
+    openGuideTopic(select.selectedIndex)
+  }
+  dialog.showModal()
 }
 
 async function openGuideTopic(index) {

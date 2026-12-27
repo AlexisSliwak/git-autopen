@@ -31,6 +31,12 @@ fn navigator_reads_only_local_snapshot_files_and_head_movements() {
         assert_eq!(log[3], tip);
         fs::write(dir.join("first file.txt"), "uncommitted").unwrap();
         let objects = c.all_objects();
+        let pair = fields(engine(&c, &["compare-details", &next, &tip]));
+        assert_eq!(&pair[..13], fields(engine(&c, &["detail", &next])));
+        assert_eq!(&pair[13..], fields(engine(&c, &["detail", &tip])));
+        let invalid = engine(&c, &["compare-details", &tip, "HEAD~1"]);
+        assert_refused(&invalid, "invalid object ID");
+        assert!(invalid.stdout.is_empty());
         assert_eq!(
             fields(engine(&c, &["resolve", &tip[..8].to_ascii_uppercase()])),
             [tip.as_str()]
@@ -516,6 +522,8 @@ fn serve_reuses_the_bound_reader_recovers_from_errors_and_releases_the_folder() 
     );
     for args in [
         vec!["detail", &tip],
+        vec!["compare-details", &base, &tip],
+        vec!["tracked-files"],
         vec!["graph", "head", "topo", "", "", "0", ""],
         vec!["blob", &blob],
         vec!["tree", &tree],

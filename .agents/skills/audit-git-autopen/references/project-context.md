@@ -59,6 +59,15 @@ Trace desktop/renderer/history.js, graph.js, commit-menu.js, finder.js, diff.js 
 
 Exercise tests/desktop/qol-*.test.cjs and the matching window workflows. Check hidden selection counts, selection undo, stale snapshot results, both paths of renames and clipping in patch and blame views. Page and filter a large edit, override one commit and split by file. Verify that review filters never narrow the approved plan and oversized selections leave the recoverable draft intact. Test inclusive author and committer dates around midnight in local time and UTC. Jump across a Blame page and a long patch, then change endpoints and check that viewed marks clear. Return from a review to one override and require a fresh preview. Try Skip and Rejoin with unused text, edit a joined squash message and move a filtered split page. Search across listed patches without matching clipped tails or notices. Select a range across Blame pages and compare the copied line endings with the source.
 
+Cancel Find older matches and move a ref during paging. Paste copied summaries
+with hidden rows, ambiguous prefixes and a carriage return in a subject.
+Check that one bad ID leaves the selection intact. Shift-click both sides of
+a rename after blank context lines and verify the Blame revision, path and
+line. Undo and redo split and reorder changes. After Back to edit, try Apply
+through the preload in an isolated fixture with confirmation stubbed to cancel.
+It must require a fresh preview without prompting. A canceled confirmation
+while the review stays open should keep the plan.
+
 Trace the request and review digest through src/history/edit/request.rs and
 src/history/edit.rs. In src/git/walk.rs check the ancestry path from a single
 selection or the oldest structural member to the tip. For 2–128 selected commits
@@ -130,6 +139,15 @@ check recovery after a writer exits. On Windows, overlap permission reads
 with a save. A temporary reader should allow replacement after closing. A
 lasting lock must leave the previous file intact and release the writer lock.
 Check desktop/renderer/navigation.js, guide.js and backups.js against app.js. Trace Check repository through Workspace.checkRepository to Git::prepare_history_rewrite. Try an unfinished operation with a clean index and a moved branch tip. Check the six-entry status limit, staged and unstaged renames, escaped paths and retry. Verify that a successful check can invalidate a stale preview but never approve one. Search Actions with a custom shortcut, filter topics and compare two backups during an open review. Refresh after moving a pinned backup ref. Check the original plan and focus afterwards. Label, pin and remove recent folders. Give two folders the same label and verify selection still uses their exact paths. Try a failed save and check labels after eviction. Test latest backups with duplicate tips, date filters and a moved ref. Verify the last-opened workspace follows actual opens, independent of pin order.
+In tests/desktop/qol-workspace-window.cjs cancel typed and dropped folder opens
+before any lookup. Compare the first six refusal entries with the separate
+1,000-row report in desktop/renderer/tracked-files.js. Check clipping, raw
+path escaping, a bare repository and an active merge. Closing the report or
+F1 help must preserve the warning and keyboard focus. Exercise
+desktop/renderer/commit-comparison.js with two History commits and with
+previous backup tips. Include tied dates, matching trees, messages differing
+only in line endings and a canceled detail read. Check that the pin survives.
+
 Reopen a moved, replaced or cleared repository. Check desktop/session.cjs against disconnected displays, collapsed
 navigation, resized inspectors and diff layouts. Reopen a filtered, paged
 selection and pin with unchanged refs, then change a tag and repeat. Verify
@@ -142,6 +160,7 @@ the recovered input, saved profile and refs. Move the tip before reopening,
 try malformed exports and verify an unresolved copy survives a failed restore.
 Check that only the active worktree's unreadable regular file can be revealed.
 Restore access and recheck. Autosave stays blocked until explicit recovery or discard. In desktop/renderer/draft-preview.js inspect an obsolete draft, search overrides and switch between a structural operation and retained metadata. Check whole-field copy, part copy above the clipboard limit, unchanged draft data and absence of a restored review.
+Find a match spanning two text parts, copy the field and compare the original.
 Check recovery after a fetch moves the selection past its old page. Reword a
 restored batch override with a multiline body. Confirm profile-only recovery
 keeps the entire draft in a separate file. Close immediately after typing.
@@ -153,6 +172,11 @@ Deny receipt cleanup after a confirmed rewrite and verify the backup and Undo
 after inspection.
 Check that an imported executable hint cannot select a process. Inspect the
 serialized diagnostic log for raw input, paths and tool output. Check shortcut lookup without execution, explicit project overrides equal to global values and restoring a single setting. Match Latest failure and This launch to the copied entries. Follow a failed update to its diagnostic events and check for later success.
+
+Swap two conflicting shortcuts, then race a move against another settings
+writer. Check the bindings together after a restart. Remove an update offer
+while searching its release notes and verify that text and selection stay put.
+Compare the copied support summary with the filtered log and channel names.
 
 Trace startup, six-hour and manual checks from preferences through
 desktop/controls.cjs, desktop/updater.cjs and desktop/releases.cjs to the exact

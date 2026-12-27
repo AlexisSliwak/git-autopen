@@ -11,6 +11,7 @@ const {
   previewText,
   sourceLines,
   findLines,
+  originBlocks,
   blameStart,
   pageStart,
   traceable,
@@ -219,6 +220,17 @@ test('pasted locations resolve only the last component and prefer literal names'
   assert.equal(result.entry, nested)
   assert.equal(result.range, '400-402')
   assert.deepEqual(unopened, [{ id: root.id }])
+})
+
+test('a path from a patch never falls back to a different file and line', async () => {
+  const plain = file(1, 'guide')
+  const colon = file(2, 'guide:42')
+  const root = { entries: [plain] }
+  const open = () =>
+    followPath('guide:42', [root], assert.fail, live, { literal: true })
+  await assert.rejects(open(), /Path not found/)
+  root.entries.push(colon)
+  assert.deepEqual(await open(), { trail: [root], entry: colon })
 })
 
 test('ambiguous or unavailable locations leave the previous snapshot intact', async () => {
@@ -451,4 +463,15 @@ test('matching line navigation crosses blame pages, wraps and handles a single o
     next: 1,
     previous: 262143,
   })
+})
+
+test('Blame groups consecutive lines by exact commit within the current page', () => {
+  const rows = [1, 1, 2, 2, 1, 3].map((n) => ({
+    id: oid(n),
+    author: 'Same author',
+    subject: 'Same subject',
+  }))
+  assert.deepEqual(originBlocks(rows, 401), [401, 403, 405, 406])
+  assert.deepEqual(originBlocks([], 1), [])
+  assert.deepEqual(originBlocks(Array(400).fill(rows[0]), 801), [801])
 })

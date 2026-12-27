@@ -9,6 +9,10 @@ const highlights = {
     'Sign with SSH keys and agents as well as OpenPGP.',
   ],
   nightly: [
+    'Drop a repository folder or open it by path. Inspect tracked changes, and press F1 for help with the current task.',
+    'Find older matches, paste commit IDs and Shift-click a diff line number to trace its history.',
+    'Undo changes to commit order or split paths. Mark commits viewed as you review edits and signing plans.',
+    'Compare saved tips side by side, including changes to messages and identities even when the files match.',
     'Keep unfinished edits when closing or switching repositories. Compare conflicting signing profiles before saving.',
     'Resume a matching history view with your search, selection and comparison pin. Use Go to from any page.',
     'Step through matching lines in a diff. Git Autopen remembers your split or unified layout.',

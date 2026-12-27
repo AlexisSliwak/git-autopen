@@ -8,8 +8,9 @@ const {
   screen,
 } = require('electron')
 const path = require('node:path')
+const { stat } = require('node:fs/promises')
 const { pathToFileURL } = require('node:url')
-const { Workspace, nativeEngine } = require('./workspace.cjs')
+const { Workspace, nativeEngine, folderPath } = require('./workspace.cjs')
 const { Controls, confirm } = require('./controls.cjs')
 const { windowBounds, layout } = require('./session.cjs')
 const history = require('./history.cjs')
@@ -35,9 +36,11 @@ const executable = path.join(
 // Only operations that cannot change a repository may be stopped mid-read.
 const cancelable = new Set([
   'checkRepository',
+  'trackedFiles',
   'preview',
   'previewEdits',
   'graph',
+  'compareDetails',
   'diff',
   'verify',
   'keys',
@@ -220,6 +223,9 @@ function register() {
   ipcMain.on('autopen:cancelRead', (event, id) => {
     if (trusted(event) && read && read.id === id) read.controller.abort()
   })
+  ipcMain.on('autopen:endEditReview', (event) => {
+    if (trusted(event)) workspace.endEditReview()
+  })
   ipcMain.handle('autopen:saveDraft', async (event, key, data) => {
     if (!trusted(event) || closing || key !== workspace.projectKey())
       return { error: 'The workspace changed. Reopen the original folder.' }
@@ -236,7 +242,7 @@ function register() {
       editingHistory = historyEdited === true
       // A selective review belongs to its editor. A whole-branch plan
       // belongs to the clean saved profile and expires on new work.
-      if ((dirty || editingHistory) && !workspace.review?.input)
+      if (workspace.review?.input ? !editingHistory : dirty || editingHistory)
         workspace.review = null
     }
   })
@@ -254,6 +260,27 @@ function register() {
     })
     return canceled ? null : switchRepository(filePaths[0], draft)
   })
+  handle('openFolder', async (input, draft) => {
+    // An IPC value alone never authorizes probing a path or invoking Git.
+    const dir = nativePath(folderPath(input))
+    if (
+      !(await confirm(
+        win,
+        'Open repository',
+        'Open this trusted folder?',
+        dir +
+          '\n\nA subfolder opens its containing worktree. Git may use repository configuration and hooks.',
+        'Open repository',
+      ))
+    )
+      return null
+    const info = await stat(dir).catch(() => null)
+    if (!info?.isDirectory())
+      throw new Error(
+        'Choose an accessible folder containing a Git repository, or a subfolder of one.',
+      )
+    return switchRepository(dir, draft)
+  })
   handle('recent', (dir, draft) => {
     if (!workspace.recent.includes(dir))
       throw new Error('Choose a repository from the folder picker.')
@@ -261,6 +288,7 @@ function register() {
   })
   handle('closeRepository', (draft) => switchRepository(null, draft))
   handle('checkRepository', () => workspace.checkRepository())
+  handle('trackedFiles', () => history.trackedFiles(workspace))
   handle('reloadProfile', () => workspace.reloadProfile())
   handle('forgetRecent', async (dir) => {
     if (!workspace.recent.includes(dir))
@@ -392,6 +420,9 @@ function register() {
     return workspace.save(data, path)
   })
   handle('graph', (options) => history.graph(workspace, options))
+  handle('compareDetails', (left, right) =>
+    history.compareDetails(workspace, left, right),
+  )
   handle('resolve', (prefix) => history.resolve(workspace, prefix))
   handle('reflog', () => history.reflog(workspace))
   handle('stashes', () => history.reflog(workspace, 'stashes'))

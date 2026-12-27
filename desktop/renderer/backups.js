@@ -89,6 +89,26 @@ const backupList = (() => {
   function matches(entry, saved) {
     return !!saved && entry.ref === saved.ref && entry.tip === saved.tip
   }
+  function previousTip(rows, saved) {
+    const selected = rows.find((entry) => matches(entry, saved))
+    if (!selected?.nanos || !selected.branch) return
+    // Undo and redo can save the same tip several times. A date tie alone
+    // cannot establish which save came first.
+    let previous
+    for (const entry of rows) {
+      if (previous && entry.nanos < previous.nanos) break
+      if (
+        entry.branch !== selected.branch ||
+        !entry.nanos ||
+        entry.nanos >= selected.nanos ||
+        entry.tip === selected.tip
+      )
+        continue
+      if (previous && entry.tip !== previous.tip) return
+      previous ??= entry
+    }
+    return previous
+  }
   function pin(index) {
     const entry = model.backups[index]
     pinned = entry && !matches(entry, pinned) ? parse(entry, index) : undefined
@@ -104,18 +124,17 @@ const backupList = (() => {
         : 'Backup unpinned.',
     )
   }
-  function compare(index) {
+  function comparePair(left, right) {
     return run(
       'Comparing saved tips…',
       async () => {
-        if (!model.backups.some((entry) => matches(entry, pinned)))
-          throw new Error(
-            'The pinned backup changed. Refresh and choose it again.',
+        if (
+          ![left, right].every((saved) =>
+            model.backups?.some((entry) => matches(entry, saved)),
           )
-        await historyWorkspace.compareBackup(
-          pinned.tip,
-          model.backups[index].tip,
         )
+          throw new Error('A backup changed. Refresh and choose it again.')
+        await historyWorkspace.compareBackup(left.tip, right.tip)
         await page('history')
       },
       { focusDiff: true },
@@ -167,9 +186,11 @@ const backupList = (() => {
     if (inspected.loading) return '<p>Reading the saved commit…</p>'
     if (inspected.error) return `<p role="alert">${escape(inspected.error)}</p>`
     const { author, email, date, message, clipped } = inspected
+    const previous = previousTip(records, inspected)
     return `<p><bdi>${escape(author)} &lt;${escape(email)}&gt;</bdi>${date ? ' · ' + escape(formatBackupDate(date)) : ''}</p>
       <pre dir="auto">${escape(message || '(no message)')}</pre>
-      ${clipped ? '<p>This preview may be incomplete. Browse the backup for commit details.</p>' : ''}`
+      ${clipped ? '<p>This preview may be incomplete. Browse the backup for commit details.</p>' : ''}
+      ${previous ? `<div class="backup-previous"><span>Previous distinct tip on this branch · <code title="${escape(previous.ref)}">${escape(previous.tip.slice(0, 12))}</code> · ${escape(formatBackupDate(new Date(Number(previous.nanos / 1000000n))))}</span>${button('comparePreviousBackup', 'Compare previous tip', 'history', 'mini')}</div>` : ''}`
   }
   function row({ ref, tip, index, branch, nanos }) {
     const date = nanos
@@ -395,9 +416,12 @@ const backupList = (() => {
     sorted,
     filter,
     pin,
-    compare,
+    compare: (index) => comparePair(pinned, model.backups[index]),
+    comparePrevious: () =>
+      comparePair(previousTip(records, inspected), inspected),
     inspect,
     matches,
+    previousTip,
   }
 })()
 

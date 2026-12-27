@@ -1,8 +1,10 @@
 # Explore and edit Git history
 
-Open a trusted repository. **History** shows the checked-out branch, with HEAD marked on the graph. Browsing another source, viewing a snapshot and comparing commits leave your checkout alone. Start with a disposable clone if you are practicing a rewrite.
+Choose a trusted repository in the folder picker, drop one folder into the window or use **Open by path** (Ctrl+L or ⌘L). Enter an absolute path, optionally enclosed in quotes. Confirm a dropped or typed path in the system dialog before the app reads it. **History** shows the checked-out branch, with HEAD marked on the graph. Browsing another source, viewing a snapshot and comparing commits leave your checkout alone. Start with a disposable clone if you are practicing a rewrite.
 
 ## Find a change
+
+Press F1 on a workspace page to read help for the current task. The topic menu lets you look up another task without leaving an editor or review. Escape returns to the original control. **Open in History guide** takes you to the full guide.
 
 Use **Go to** from any page to search recent folders by name, label or path, jump to Settings or open a workspace page. With a repository open, the same search includes commits and refs. Press Ctrl+P (⌘P on macOS) unless you assigned that shortcut to another command. Click **Actions** or press Ctrl+K to find commands available in the current view. You can also search for a guide topic. In **Refs**, narrow the list by type, search a full ref name or copy it without switching your checkout.
 
@@ -28,7 +30,7 @@ Choose **Filters** to search loaded rows by name or email and an inclusive **Fro
 
 **Show context** brings back nearby loaded commits while highlighting the matches. Press F3 or Shift+F3 to visit the next or previous match. **Select matches** adds them to your selection. **Deselect matches** keeps other selected rows. With the graph focused, Escape returns to **Matches only** before it clears any selection. A search that finds no loaded commit can offer to search messages across history or look up an ID.
 
-The graph reads 240 commits per page. **Load more** keeps the selection. **Refresh** keeps loaded pages, position and selections when Git reports the same snapshot and the original rows still match. If a ref changes between reads, refresh the graph. A detached HEAD or shallow history is browsable. Check out a local branch with complete history before editing. An unborn branch has no commits yet. Fetch missing objects separately with Git.
+The graph reads 240 commits per page. **Load more** keeps the selection. While filtering, **Find older matches** reads up to ten more pages and moves to the first new match. Use it again to keep looking. Canceling or encountering a changed snapshot leaves the previous pages intact. Signature verification filters apply only to commits you checked. **Refresh** keeps loaded pages, position and selections when Git reports the same snapshot and the original rows still match. If a ref changes between reads, refresh the graph. A detached HEAD or shallow history is browsable. Check out a local branch with complete history before editing. An unborn branch has no commits yet. Fetch missing objects separately with Git.
 
 **Back** and **Forward** revisit up to 12 views as you switch sources, change the ordering or search Git history. The app rereads the loaded pages and restores your selection only if the snapshot still matches. A new branch, tag or change to HEAD can clear the old selection. Press `H` in the graph to return to HEAD, or `Shift+D` to compare the focused commit with HEAD. Navigation keeps no approval to rewrite commits.
 
@@ -38,17 +40,17 @@ With **Settings → General → Reopen last workspace** on, the app saves your c
 
 Drag the divider between the graph and the inspector to give either pane more room. Double-click the divider to reset it. **Expand inspector** hides the graph and its filters. **Show graph** brings them back without closing the inspector.
 
-Select **Changes** to see the diff against a parent, or the empty tree for a root. For a merge, choose the parent explicitly. Switch between **Unified** and **Split view**, adjust context or ignore whitespace. **Filter files** matches either name of a rename. Use ↑ and ↓ in the filter to change files. With the patch focused, press `[` or `]` to move between hunks.
+Select **Changes** to see the diff against a parent, or the empty tree for a root. For a merge, choose the parent explicitly. Switch between **Unified** and **Split view**, adjust context or ignore whitespace. **Filter files** matches either name of a rename. Use ↑ and ↓ in the filter to change files. With the patch focused, press `[` or `]` to jump between hunks anywhere in the available patch.
 
-**Show more lines** and **Show earlier lines** move through a long patch. **Find in file** searches the displayed lines. Use **Find earlier** or **Find later** to look beyond them within the available patch. Press Enter or Shift+Enter to move between matching lines. An unchanged line counts once in split view. Changing the layout or context keeps the search text.
+**Show more lines** and **Show earlier lines** move through a long patch. **Find in file** searches the displayed lines. Choose **Changed lines**, **Additions** or **Deletions** to narrow the search here and across files. Use **Find earlier** or **Find later** to look beyond them within the available patch. Press Enter or Shift+Enter to move between matching lines. An unchanged line counts once in split view. Changing the layout or context keeps the search text.
 
 In **Find in file**, choose **Search files** or press Alt+Enter to search the available text of every listed patch. **Filter files** and **Hide viewed** narrow that list. **Search all lines** reaches beyond the visible part of one long patch. Enter and Shift+Enter step through matching lines, changing files or pages as needed. Editing the query, **Exit results** or Escape in the field restores local search. Clipped text is outside the search.
 
-Click an old or new line number to copy `path:line` from that side of the diff. For a rename, the old side uses the previous path. You can also Tab to a line number, navigate with the arrow keys and press Enter.
+Click an old or new line number to copy `path:line` from that side of the diff. For a rename, the old side uses the previous path. You can also Tab to a line number, navigate with the arrow keys and press Enter. Shift-click the number or press Shift+Enter to open **Files** at that revision and line with Blame. This also works on the deleted side of a change.
 
 Press `J` or `K` in the file list or patch to change files and `V` to toggle **Viewed**. **Hide viewed** keeps the remaining files in the list. These marks belong to the current comparison. Changing the endpoints or **Ignore spaces** starts a new checklist. The file list identifies renames and binary changes. **File history** searches the literal path back from the target commit. Choose **Follow renames** to include earlier names that Git detects.
 
-Select two commits and choose **Compare** to see the file changes and how many commits are unique to each side. Reverse the comparison or start from a merge base. Criss-cross merges can have several equally good bases. Unrelated histories can still be compared tree to tree.
+Select two commits and choose **Compare** to see the file changes and how many commits are unique to each side. Use **Compare commit details** for a side-by-side comparison of the two commits, including their messages and identities. Reverse the comparison or start from a merge base. Criss-cross merges can have several equally good bases. Unrelated histories can still be compared tree to tree.
 
 To compare commits that do not appear together, right-click the first one and choose **Pin for comparison**. Switch to another branch, tag, backup or search result, then click the second commit and choose **Compare to**. The pin follows the original ID even if a branch moves. Click the pin bar’s × to clear it. The commit icon beside **Reverse comparison** goes back to the focused commit’s own patch.
 
@@ -56,7 +58,7 @@ To compare commits that do not appear together, right-click the first one and ch
 
 Click a line or use ↑ and ↓. Shift-click or Shift+↑/↓ extends the range, including across Blame pages. **Copy lines** preserves line endings. Ctrl+C copies a native text selection first. **path:line** copies the selected location or range. **Copy preview** includes only the displayed text of a clipped file.
 
-Choose **Blame** to inspect the page containing the selected line. Search covers the entire displayed text preview. Enter or Shift+Enter moves between matching lines and reads a different page of up to 400 lines only when needed. Typing a query alone leaves the current Blame page in place. Copy the originating commit ID or choose a line’s author to visit that commit. Symbolic links show the link target as text. Submodules show the recorded commit ID. Git Autopen does not open a linked file or enter a submodule.
+Choose **Blame** to inspect the page containing the selected line. Search covers the entire displayed text preview. Enter or Shift+Enter moves between matching lines and reads a different page of up to 400 lines only when needed. Typing a query alone leaves the current Blame page in place. Press `[` or `]` to visit the previous or next block of consecutive lines from one commit on this page. Copy the originating commit ID or choose a line’s author to visit that commit. Symbolic links show the link target as text. Submodules show the recorded commit ID. Git Autopen does not open a linked file or enter a submodule.
 
 A signature icon indicates a signature header. **Verify** checks the selected commit against your [saved signing key](signing.md). A different key may still be valid. A local result cannot establish your Git host’s account verification status.
 
@@ -66,15 +68,19 @@ Under **Select…**, choose **Verify visible signatures** or **Verify selected s
 
 Use **Overview → Check repository** to catch a detached or unborn branch, tracked changes, an unfinished Git operation or other blockers before starting an edit. This read-only check needs no signing profile. It reports the first blocker. For tracked changes it lists up to six entries, showing staged, unstaged and conflicted paths. Names longer than 64 bytes show both ends. Unusual bytes and repeated spaces are escaped. **Copy error** can include private paths. Fix the problem in Git and choose **Check again**. A clean result never approves changes or verifies signatures.
 
+**Tracked changes** in Overview, Actions or a blocked check lists up to 1,000 tracked changes. Filter by path or status. A file with both staged and unstaged changes appears in both filters. Renames include both names. **Copy page** takes the visible page of up to 25 entries, including quoted paths. Refresh keeps the filters. Untracked files are ignored. A bare repository has no worktree to inspect. Close the dialog to return to the previous check, or choose **Check repository** to check again.
+
 Right-click a row or press Shift+F10 on the graph for commit actions. Use **Select through here** to extend a range from your previous row. **Edit this commit…** works on the focused commit and leaves your existing selection intact. For a group edit, right-click one of the selected rows and choose the action with the selection count.
 
 Click a row to inspect it. Toggle checkboxes or use Ctrl-click (⌘-click on macOS) for individual commits. Shift-click selects the visible rows between two points, including interleaved branches. **Select…** can match an author or committer, invert the visible selection or select your unsigned commits. With two endpoints, **First-parent range** follows the primary line and **All connecting paths** includes the loaded paths joining them. Clear full-history searches before tracing ancestry.
 
 Select a commit or set of commits, then choose **Edit commit** or **Edit selection**. The selected count includes rows hidden by a local filter. The header checkbox changes only visible rows. Click the count or press S in the graph to inspect all selected commits. Press S again to return. **Deselect hidden commits** removes hidden rows from the selection. Ctrl+Z and Ctrl+Shift+Z step through recent selection changes.
 
+To reuse a list, choose **Select… → Paste commit IDs…** or find it in **Actions**. Paste one full ID, unique prefix of at least seven hexadecimal digits, or copied summary per line, up to 10,000 lines. Only loaded commits are eligible, including hidden ones. Copied summaries use a full ID when eight digits would be ambiguous. Check the new and hidden counts before adding. An ambiguous, unknown or invalid ID stops the entire addition. Ctrl+Z undoes it in one step.
+
 In a group edit, **Apply to** chooses between the group settings and an individual override. Inspecting a commit leaves it in the group. Changing one of its fields creates an override that takes priority for that commit. Choose **Skip group edits** to leave one commit’s fields unchanged. Its ID can still change if its parent changes. **Reset this override** returns it to the group. **Copy author** and **Copy author date** fill the corresponding committer fields. Use **Next override** to check exceptions.
 
-Open **Manage group** or press Ctrl+F in a group edit. With more than 128 commits, use the search box directly. Find a commit by ID, subject or position such as `#42`. Filter for **Using group settings**, **Individual edits** or **Skipped edits**. **Skip** and **Rejoin** let you make exceptions from the list. Open a commit to review an override before resetting it. These filters leave the selection intact.
+Open **Manage group** or press Ctrl+F in a group edit. With more than 128 commits, use the search box directly. Find a commit by ID, subject, author, committer or position such as `#42`. Filter for **Using group settings**, **Individual edits** or **Skipped edits**. **Skip** and **Rejoin** let you make exceptions from the list. **Skip shown** and **Rejoin shown** affect eligible rows on the current page of up to eight, keeping individual edits and unused text. Inspect an override before resetting it. **Undo reset** restores the last override you reset. These filters leave the selection intact.
 
 | Operation | What changes |
 | --- | --- |
@@ -86,15 +92,21 @@ Open **Manage group** or press Ctrl+F in a group edit. With more than 128 commit
 | Split by file | Select the changes for the first commit and write its message. The second commit retains the original message and the remaining changes. Filter by either name of a rename. Filter for **First commit only** or **Second commit only** to review each side and move the shown paths to the other commit. Moving, selecting, clearing or inverting shown paths affects only the current page of up to 200 files. At least one file change must remain in each commit. |
 | Remove empty commits | Remove commits whose tree is identical to the preceding tree. The root cannot be removed. |
 
+In a split or reorder list, use the Undo and Redo buttons, Ctrl+Z or Ctrl+Shift+Z to step through up to 20 recent changes. The history belongs to this open editor. Text fields have their own undo history.
+
 Structural edits operate on one consecutive unsigned line of up to 128 commits. They refuse merges, embedded merge tags and intermediate points with other dependent children on the current branch. A separate branch pointing to an old commit stays where it was. Run structural edits separately from metadata edits or signing. The final tree must match the original.
 
 **Review changes** or Ctrl+Enter in the editor starts a read-only preview. Inspect the proposed values under **Affected commits**. Filter by text or type and page through the results, up to 150 at a time. Filters never reduce what will be applied. Choose **Individual overrides** to inspect exceptions or **Skipped · parent changed** to see commits that gain a new parent despite skipping direct edits. Check signature replacements and removals separately. **Edit** beside a selected commit takes you back to its fields. Preview again after editing. If an entry needs correction, the editor takes you to the affected field.
 
-**Branch impact** identifies the reviewed branch and tip, counts additional descendants and new commits, and shows any signing or removal actions. A replacement can invalidate another key’s valid signature. **Back to edit** returns to the draft without writing anything. **Apply edits…** asks for confirmation of the exact selection, then recomputes the plan. Stale plans must be reviewed again. The engine refuses edits that would turn two distinct surviving commits into one identical Git object.
+In a multi-commit review, press Enter in search to focus a matching card. Use J and K to move across cards and pages. V toggles **Viewed**. **Hide viewed** removes checked cards from the list until you show them again. A new preview starts with no viewed marks. These are reading aids and never change the set of commits to apply.
+
+**Branch impact** identifies the reviewed branch and tip, counts additional descendants and new commits, and shows any signing or removal actions. A replacement can invalidate another key’s valid signature. **Back to edit** returns to the draft without writing anything. Returning to edit retires the preview. Canceling the confirmation keeps it available. **Apply edits…** asks for confirmation of the exact selection, then recomputes the plan. Stale plans must be reviewed again. The engine refuses edits that would turn two distinct surviving commits into one identical Git object.
 
 After a rewrite, check **Backups**. Choose **Current branch** or filter by branch, ref, tip or date. Both date bounds include the whole day in your chosen time zone. **Latest per branch** keeps the newest matching dated backup for each branch. A date filter or **Latest per branch** excludes undated backups. Copy an ID or ref, **Browse** the old history or **Compare with HEAD** without closing an open review. Identical files can have different histories.
 
 Use ↑ and ↓ to move between backups, even across pages. Press Enter on **Details** to inspect the author, date and message, or Escape in a row to return to search. **Show backup**, **Show source** and **Show pin** locate the exact backup and clear filters if needed. Select **Pin for comparison** on one backup, then **Compare with pin** on another. This pin is independent of the graph pin. It survives filters and pages until you clear it, switch repositories or refresh a changed or missing backup.
+
+In **Details**, **Compare previous tip** looks across filters for the nearest older, distinct tip on the same branch. Repeated saves of the current tip are skipped. If dates are missing or tied between candidates, use a pin to choose the pair. In the comparison, **Compare commit details** shows different fields side by side, including messages, authors, committers, dates, parents and trees. **Show matching fields** reveals the rest. The signature field shows the header type only. Verify signatures separately.
 
 To keep a tip under a new name, create a recovery branch. If a branch already points to the requested commit, the app reports it without moving the branch. If the app closed during publication or could not clear the local record, follow [the recovery steps](../README.md#scope-and-recovery) before retrying. Coordinate with collaborators before changing shared history. Pushing is a separate operation.
 
@@ -107,6 +119,8 @@ When closing the window, switching folders or choosing **Close repository**, sel
 Reopen the same folder in the same channel. **View draft** lets you inspect the saved branch, tip, selected commits, individual overrides, structural changes and profile before deciding what to recover. You can copy text even if the branch has moved. To check unsaved work, choose **View current draft** in Overview or Actions.
 
 In either viewer, press Ctrl+F to search individual overrides by commit ID or text, including unused messages from other modes. Press Enter or Shift+Enter to move between matches, Escape to clear the search or **Group settings** to return to the shared fields. **View inactive edits** shows metadata edits retained after you switched to a structural operation. They are excluded from that operation.
+
+**Find in this entry** (Ctrl+Shift+F) searches the open entry, including the selected IDs, split paths, saved profile and unused text. When there are no overrides, Ctrl+F opens this search too. Enter and Shift+Enter move between matches. Escape clears this search first.
 
 Long fields are paged. A match opens the relevant part. **Copy** takes the whole field up to the clipboard limit of 2,097,152 UTF-16 code units. For larger fields, copy one part at a time or export the draft.
 
@@ -130,6 +144,8 @@ Finish or discard any open edit first. A new commit, branch change, modified bac
 
 | Shortcut | Action |
 | --- | --- |
+| F1 | Open quick help for the current page |
+| Ctrl+L | Enter a repository folder path |
 | Ctrl+4 | Open History with the default bindings |
 | Ctrl+Shift+O | Switch repositories or manage recent folders |
 | F2 | Edit a focused recent folder’s label |
@@ -137,12 +153,14 @@ Finish or discard any open edit first. A new commit, branch change, modified bac
 | Ctrl+K | Open Actions |
 | Ctrl+Tab / Ctrl+Shift+Tab | Change finder tabs, including on macOS |
 | Ctrl+F | Search recent folders on the opening screen, the graph, patch, file preview, group editor, split paths, review, draft overrides, Settings, Backups or History guide |
+| Ctrl+Shift+F | Find text in the current draft entry |
 | F3 / Shift+F3 | Visit the next or previous match in the graph |
 | Alt+Enter | Search listed patches from Find in file |
 | Ctrl+G | Go to a line or range in a text preview |
 | Alt+↑ / Alt+↓ | Preview the previous or next file in a snapshot |
-| `[` / `]` | Move to the previous or next hunk in the focused patch |
-| K / J / V | In the patch or file list, switch to the previous or next file, or toggle Viewed |
+| `[` / `]` | Move between hunks in the focused patch or between origin blocks on a Blame page |
+| Shift+Enter on a diff line number | Open that side of the diff in Files with Blame |
+| K / J / V | Move to the previous or next file, review card or signing entry, or toggle Viewed |
 | Alt+← / Alt+→ | Go back or forward between graph views |
 | ← / → with the divider focused | Resize the inspector. Home and End set its minimum and maximum width. Enter resets it. |
 | Shift+F10 | Open the focused row’s menu |
@@ -153,7 +171,7 @@ Finish or discard any open edit first. A new commit, branch change, modified bac
 | Space | Toggle the focused row in the graph |
 | S | Show all selected commits or return to the filtered graph |
 | Ctrl+C | Copy selected IDs, including hidden commits, or the focused ID if none are selected |
-| Ctrl+Z / Ctrl+Shift+Z | Undo or redo the last graph selection change. Git history stays untouched |
+| Ctrl+Z / Ctrl+Shift+Z | Undo or redo graph selections, split paths or order changes. Git history stays untouched |
 | Ctrl+Enter | Preview changes from the editor |
 | Shift+↑ / Shift+↓ | Extend the selection of commits or file lines |
 | Ctrl+A | Select all visible rows when the graph has focus |

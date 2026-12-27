@@ -122,7 +122,7 @@ async function exercise({
   const button = (action) => '[data-h="' + action + '"]'
   // Hold only the requested read. The preceding write and its confirmation
   // run normally, so the test can check the real refs after cancellation.
-  async function cancelRead(action, selector, inFinder = false) {
+  async function cancelRead(action, selector, dialog = '') {
     const { Workspace } = require('../../desktop/workspace.cjs')
     const request = Workspace.prototype.request
     let resume, entered, deadline
@@ -155,10 +155,10 @@ async function exercise({
       const visible = await js(`new Promise(resolve => {
         const start = performance.now()
         const check = () => {
-          const el = document.querySelector('${inFinder ? '#finder ' : ''}#cancelRead')
+          const el = document.querySelector('${dialog ? '#' + dialog + ' ' : ''}#cancelRead')
           const r = el?.getBoundingClientRect()
           if (r?.width && !el.disabled && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el) {
-            if (${inFinder}) {
+            if (${!!dialog}) {
               const event = new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true})
               el.dispatchEvent(event)
               resolve(event.defaultPrevented)
@@ -177,16 +177,26 @@ async function exercise({
       Workspace.prototype.request = request
       resume()
     }
-    await expect(
-      inFinder
-        ? 'document.querySelector("#finder").getAttribute("aria-busy")==="false"'
-        : '!!document.querySelector("main [role=alert]")',
-    )
-    return js(
-      inFinder
-        ? 'document.querySelector("#finderError").textContent'
-        : 'document.querySelector("main [role=alert]").innerText',
-    )
+    if (dialog === 'finder') {
+      await expect(
+        'document.querySelector("#finder").getAttribute("aria-busy")==="false"',
+      )
+      return js('document.querySelector("#finderError").textContent')
+    }
+    if (dialog === 'trackedFiles') {
+      await expect(
+        'document.querySelector("#trackedFiles").open && document.querySelector("#trackedRows").ariaBusy==="false"',
+      )
+      return js('document.querySelector("#trackedError").textContent')
+    }
+    if (dialog === 'tipComparison') {
+      await expect(
+        'document.querySelector("#tipComparison[open] section")?.innerText.includes("canceled")',
+      )
+      return js('document.querySelector("#tipComparison section").textContent')
+    }
+    await expect('!!document.querySelector("main [role=alert]")')
+    return js('document.querySelector("main [role=alert]").innerText')
   }
   if (process.env.AUTOPEN_TEST_HISTORY === 'relocate') {
     await text('Open a Git repository')
@@ -356,7 +366,7 @@ async function exercise({
     await fill('#newBranchName', 'review/after-edit')
     const created = await cancelRead('graph', '#newBranch button[type=submit]')
     assert.match(created, /Created review\/after-edit.*Read canceled/s)
-    const canceled = await cancelRead('reflog', button('reflog'), true)
+    const canceled = await cancelRead('reflog', button('reflog'), 'finder')
     assert.match(canceled, /Read canceled/)
     await click('#finderClose')
     return
@@ -493,6 +503,33 @@ async function exercise({
       'Array.from(document.querySelectorAll(".compare-bar code"), el=>el.innerText)',
     ),
     [hash.slice(0, 8), side.slice(0, 8)],
+  )
+  await js('document.querySelector("[data-h=compareDetails]").focus()')
+  assert.match(
+    await cancelRead(
+      'compare-details',
+      button('compareDetails'),
+      'tipComparison',
+    ),
+    /Read canceled/,
+  )
+  await click('#tipComparison [aria-label="Close comparison"]')
+  await expect('!document.querySelector("#tipComparison")')
+  await click(button('compareDetails'))
+  await expect('!!document.querySelector("#tipComparison table")')
+  assert.deepEqual(
+    await js(
+      'Array.from(document.querySelectorAll("#tipComparison thead code"), el=>el.textContent)',
+    ),
+    [hash, side],
+  )
+  await expect(
+    '!document.querySelector("#tipComparison").innerText.includes("HEAD at comparison")',
+  )
+  await shot('compare-commits')
+  await click('#tipComparison [aria-label="Close comparison"]')
+  await expect(
+    '!document.querySelector("#tipComparison") && document.activeElement.dataset.h==="compareDetails"',
   )
   await click(button('ownPatch'))
   await expect(

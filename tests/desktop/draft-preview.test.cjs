@@ -7,6 +7,7 @@ const {
   inactiveMetadata,
   search,
   textParts,
+  findEntry,
 } = require('../../desktop/renderer/draft-preview.js')
 
 function draft(edits) {
@@ -177,4 +178,84 @@ test('search reveals a whole match even across a page boundary after expanding c
   assert.ok(parts[part].includes('a.*[B] 📖'))
   assert.ok(parts.every((text) => text.length <= 4096))
   assert.equal(parts.join(''), message)
+})
+
+test('entry search wraps between literal matches in a field and across fields', async () => {
+  const texts = ['İ\n[.*] <A> and [.*] <a>', '', '[.*] <A>', 'Almost .*']
+  const results = await findEntry(texts, '[.*] <a>')
+  assert.equal(results.count, 3)
+  for (const [cursor, field, start] of [
+    [0, 0, 2],
+    [1, 0, 15],
+    [-1, 2, 0],
+    [3, 0, 2],
+  ]) {
+    const match = results.at(cursor)
+    assert.equal(match.field, field)
+    assert.equal(match.hit.index, start)
+    assert.equal(match.hit[0], texts[field].slice(start, start + 8))
+  }
+  assert.equal(await findEntry(texts, ''), null)
+  assert.equal(await findEntry(texts, 'x'.repeat(257)), null)
+  const absent = await findEntry(texts, 'Almost .*?')
+  assert.equal(absent.count, 0)
+  assert.equal(absent.at(0), null)
+})
+
+test('entry search keeps every cross-part match intact and preserves the original value', async () => {
+  const query = '📖[a].*'
+  const text = ('x'.repeat(4094) + query + '\r\n').repeat(4) + 'tail'
+  const results = await findEntry([text], query.toUpperCase())
+  assert.equal(results.count, 4)
+  for (let i = 0; i < results.count; i++) {
+    const { parts, part, hit } = results.at(i)
+    assert.equal(parts.join(''), text)
+    assert.ok(parts.every((p) => p.length <= 4096 && p.isWellFormed()))
+    assert.ok(parts.every((p) => !p.endsWith('\r')))
+    assert.equal(parts[part].slice(hit.index, hit.index + hit[0].length), query)
+    assert.equal(
+      parts.slice(0, part).join('').length + hit.index,
+      text.indexOf(query, i * (4094 + query.length + 2)),
+    )
+  }
+})
+
+test('entry search works for structural paths, commit lists, inactive edits and group settings', async () => {
+  const history = draft([{}, {}])
+  history.operation = 'reorder'
+  history.common.trailer = 'Only in the group'
+  const texts = (h) => fields(h, 0).map(([, text]) => text)
+  const before = structuredClone(history)
+  const ids = await findEntry(texts(history), history.ids[1])
+  assert.equal(ids.at(0).hit[0], history.ids[1])
+  assert.equal((await findEntry(texts(history), 'group')).count, 0)
+  assert.equal(
+    (await findEntry(texts(inactiveMetadata(history)), 'GROUP')).count,
+    1,
+  )
+  assert.deepEqual(history, before)
+  const split = {
+    ...history,
+    operation: 'split',
+    paths: ['src/[file].test', 'notes.txt'],
+    groupMessage: 'Testing [file].test',
+  }
+  const files = await findEntry(texts(split), '[file].test')
+  assert.equal(files.count, 2)
+  assert.equal(files.at(0).field, 0)
+  assert.equal(files.at(1).field, 1)
+})
+
+test('dense entry searches can be interrupted and resume with an independent query', async (t) => {
+  const texts = ['x'.repeat(1024 * 1024) + '<last>']
+  let now = 0
+  t.mock.method(performance, 'now', () => (now += 100))
+  assert.equal(await findEntry(texts, 'x', async () => false), null)
+  const all = await findEntry(texts, 'x')
+  assert.equal(all.count, 1024 * 1024)
+  assert.equal(all.at(-1).part, 255)
+  assert.equal(all.at(-1).hit.index, 4095)
+  const final = await findEntry(texts, '<last>', async () => true)
+  assert.equal(final.at(0).part, 256)
+  assert.equal(final.at(0).hit[0], '<last>')
 })

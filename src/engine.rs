@@ -102,6 +102,7 @@ fn dispatch(
             let (branch, tip) = git.prepare_history_rewrite()?;
             vec![branch, tip]
         }
+        ("tracked-files", []) => git.tracked_files()?,
         ("inspect", []) => {
             let branch = git.capture(&["symbolic-ref", "--quiet", "HEAD"])?;
             let branch = if branch.status.code() == Some(1) {
@@ -199,6 +200,11 @@ fn dispatch(
             batch,
         )?,
         ("detail", [oid]) => git.detail(text(oid)?, batch)?,
+        ("compare-details", [left, right]) => {
+            let mut pair = git.detail(text(left)?, batch)?;
+            pair.extend(git.detail(text(right)?, batch)?);
+            pair
+        }
         ("resolve", [prefix]) => vec![git.resolve_commit(text(prefix)?, git.reader(batch)?)?],
         ("reflog", []) => git.reflog("HEAD")?,
         ("stashes", []) => git.reflog("refs/stash")?,
@@ -410,7 +416,9 @@ fn framed_request(
         action_name,
         "inspect"
             | "check-repository"
+            | "tracked-files"
             | "detail"
+            | "compare-details"
             | "graph"
             | "diff"
             | "tree"

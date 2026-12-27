@@ -566,14 +566,17 @@ class Workspace {
     }
   }
   restoreRecent(keys, labels) {
-    // Display metadata can only decorate paths already in the recent list.
-    this.pinned = new Set(
-      Array.isArray(keys)
-        ? this.recent
-            .filter((dir) => keys.includes(recentKey(dir)))
-            .slice(0, pinLimit)
-        : [],
-    )
+    // Pin order is independent of the MRU list used for session recovery.
+    // Saved keys can only decorate paths already in that list.
+    const byKey = new Map(this.recent.map((dir) => [recentKey(dir), dir]))
+    this.pinned.clear()
+    if (Array.isArray(keys)) {
+      for (const key of keys) {
+        const dir = byKey.get(key)
+        if (dir) this.pinned.add(dir)
+        if (this.pinned.size === pinLimit) break
+      }
+    }
     this.labels.clear()
     for (const dir of this.recent) {
       const label = labels?.[recentKey(dir)]
@@ -617,6 +620,22 @@ class Workspace {
       next.add(dir)
     } else next.delete(dir)
     return next
+  }
+  movedPins(dir, position) {
+    if (!this.pinned.has(dir) || !this.recent.includes(dir))
+      throw new Error('Choose a pinned repository.')
+    if (
+      !Number.isInteger(position) ||
+      position < 1 ||
+      position > this.pinned.size
+    )
+      throw new Error('Choose a position in the pinned list.')
+    const next = [...this.pinned]
+    const index = next.indexOf(dir)
+    if (index === position - 1) return null
+    next.splice(index, 1)
+    next.splice(position - 1, 0, dir)
+    return new Set(next)
   }
   async remember(recent) {
     try {
@@ -773,6 +792,7 @@ class Workspace {
     return this.state()
   }
   state() {
+    const pins = [...this.pinned]
     return {
       recentWarning: this.recentWarning,
       recent: this.recent.map((dir) => ({
@@ -780,6 +800,10 @@ class Workspace {
         dir,
         ...(this.labels.has(dir) && { label: this.labels.get(dir) }),
         ...(this.pinned.has(dir) && { pinned: true }),
+        ...(pins.length > 1 &&
+          this.pinned.has(dir) && {
+            pinPosition: pins.indexOf(dir) + 1,
+          }),
       })),
       repo: this.repo,
       pending: this.cleanupPending

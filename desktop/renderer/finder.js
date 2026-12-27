@@ -9,6 +9,7 @@ const historyFinder = (() => {
     jump: [
       ['commit', 'Commits'],
       ['ref', 'Refs'],
+      ['file', 'Files'],
       ['recent', 'Folders'],
       ['action', 'Actions'],
       ['Settings', 'Settings'],
@@ -35,6 +36,7 @@ const historyFinder = (() => {
     if (mode === 'refs' && item.kind === 'annotated') return 'tag'
     if (mode !== 'jump') return item.kind
     if (item.ref) return 'ref'
+    if (item.path) return 'file'
     if (item.kind === 'commit' || item.kind === 'ID') return 'commit'
     if (item.kind === 'Recent repository') return 'recent'
     if (item.kind === 'Settings' || item.kind === 'History guide')
@@ -60,6 +62,27 @@ const historyFinder = (() => {
       if (row.id !== rows[i - 1]?.id) blocks.push(start + i)
     })
     return blocks
+  }
+  function findOrigins(rows, start, blocks, query) {
+    const matches = []
+    let lines = 0
+    const term = query.trim().toLowerCase()
+    if (!term) return { matches, lines }
+    // “This commit” must not include reverts that quote its ID in the subject.
+    const fullId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(term)
+    const words = [...new Set(term.split(/\s+/))]
+    blocks.forEach((line, index) => {
+      const { id, author, subject } = rows[line - start]
+      if (fullId) {
+        if (id !== term) return
+      } else {
+        const fields = [id, author, subject].join('\n').toLowerCase()
+        if (!words.every((word) => fields.includes(word))) return
+      }
+      matches.push(line)
+      lines += (blocks[index + 1] ?? start + rows.length) - line
+    })
+    return { matches, lines }
   }
 
   function nearbyFiles(rows, index) {
@@ -103,6 +126,47 @@ const historyFinder = (() => {
     if (split <= path.lastIndexOf('/') + 1) return
     const range = path.slice(split + 1)
     if (rangePattern.test(range)) return { name: path.slice(0, split), range }
+  }
+
+  // No tree lookup while typing. Keep normal results such as origin/main
+  // ahead of a possible path, except for explicit line or folder jumps.
+  function withSnapshotPath(rows, term, mode, group, id) {
+    if (!id || !term) return rows
+    const location = locationSuffix(term)
+    const jump = mode === 'jump'
+    // Search folds case and trims whitespace. Git path lookup does neither.
+    const exact = rows.findIndex((item) =>
+      jump ? item.path === term : !item.lossy && item.name === term,
+    )
+    if (exact !== -1) {
+      if (!exact || (jump && group !== 'file')) return rows
+      return [rows[exact], ...rows.slice(0, exact), ...rows.slice(exact + 1)]
+    }
+    let preferPath = !!location || term.endsWith('/')
+    if (jump) {
+      const offer =
+        location ||
+        group === 'file' ||
+        term.includes('/') ||
+        (!rows.length && term.includes('.'))
+      if (!offer) return rows
+      if (group === 'file') {
+        const normalized = term.trim().toLowerCase()
+        preferPath ||= rows.some(
+          (item) => item.path?.trim().toLowerCase() === normalized,
+        )
+      }
+    } else if (!term.includes('/') && !location) return rows
+    const path = {
+      path: term,
+      label: term,
+      hint: jump
+        ? 'Open in Files at ' + id.slice(0, 8)
+        : 'Open from snapshot root',
+      kind: jump ? 'Files' : 'path',
+      graphic: 'file',
+    }
+    return !jump || preferPath ? [path, ...rows] : [...rows, path]
   }
 
   // Resolve literal components only after an explicit Open. Pass only
@@ -224,14 +288,22 @@ const historyFinder = (() => {
     })
     return { lines, offsets }
   }
-  function findLines(lines, query, start = 1, end = lines.length) {
+  function findLines(
+    lines,
+    query,
+    start = 1,
+    end = lines.length,
+    { matchCase = false, wholeWord = false } = {},
+  ) {
     const matches = []
     if (!query) return { matches }
     // A literal pattern gives original UTF-16 offsets even for characters
     // whose lowercase form expands to multiple code points.
+    const literal = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const word = /[\p{ID_Continue}$\u200c\u200d]/u.source
     const pattern = new RegExp(
-      query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-      'iu',
+      wholeWord ? '(?<!' + word + ')' + literal + '(?!' + word + ')' : literal,
+      matchCase ? 'u' : 'iu',
     )
     for (let n = start; n <= end; n++)
       if (pattern.test(lines[n - 1])) matches.push(n)
@@ -281,12 +353,34 @@ const historyFinder = (() => {
       new TextEncoder().encode(path).length <= 4096
     )
   }
+  // Keep only locations that the bounded path resolver can reopen. Never
+  // retain another blob, tree listing or Blame page with the recent paths.
+  function rememberFile(recent, stack, item) {
+    if (stack.length > 32 || !traceable(stack, item)) return recent
+    const path = snapshotPath(stack, item)
+    const selected = item.text && selectedLines(item)
+    return [
+      {
+        path,
+        line: selected?.range,
+        label: path,
+        hint:
+          'Recent file' + (selected ? ' · ' + selectionLabel(selected) : ''),
+        kind: 'Files',
+        graphic: 'file',
+        recent: true,
+      },
+      ...recent.filter((entry) => entry.path !== path).slice(0, 7),
+    ]
+  }
   if (typeof document === 'undefined')
     return {
       search,
       filterResults,
       matchCursor,
       nearbyFiles,
+      rememberFile,
+      withSnapshotPath,
       followPath,
       lineRange,
       selectedLines,
@@ -294,6 +388,7 @@ const historyFinder = (() => {
       sourceLines,
       findLines,
       originBlocks,
+      findOrigins,
       blameStart,
       pageStart,
       traceable,
@@ -316,36 +411,18 @@ const historyFinder = (() => {
   ]
   let context, mode, stack, events, positions, position, items, hits, file, busy
   const current = () => stack.at(-1)
-  const initial = () => ({ term: '', index: 0, scroll: 0, group: '' })
+  const initial = () => ({
+    term: '',
+    index: 0,
+    scroll: 0,
+    group: '',
+    revision: 0,
+  })
   const targetPath = (item) => snapshotPath(stack, item)
   function go(action, item) {
     const call = context[action]
     dialog.close()
     call(item)
-  }
-  // Chromium refocuses the opener with the caret at zero. Restore the
-  // range synchronously so a selected action sees the original selection.
-  function rememberSelection() {
-    const field = document.activeElement
-    if (field?.selectionStart == null) return
-    const { value, selectionStart, selectionEnd, selectionDirection } = field
-    function restore() {
-      if (dialog.open) return
-      field.removeEventListener('focus', restore)
-      dialog.removeEventListener('close', restore)
-      if (
-        document.activeElement === field &&
-        field.value === value &&
-        field.selectionStart !== null
-      )
-        field.setSelectionRange(
-          selectionStart,
-          selectionEnd,
-          selectionDirection,
-        )
-    }
-    field.addEventListener('focus', restore)
-    dialog.addEventListener('close', restore)
   }
   function open(tab, state, savedPositions) {
     if (dialog.open) return
@@ -360,8 +437,7 @@ const historyFinder = (() => {
       <div class="grow"></div><button class="icon-button" id="finderClose" title="Close" aria-label="Close">${icon('x')}</button></div>
       <div id="finderBody"></div><div class="sr-only" id="finderStatus" role="status"></div>`
     dialog.setAttribute('aria-busy', 'false')
-    rememberSelection()
-    dialog.showModal()
+    showWorkspaceDialog(dialog)
     switchMode(tab)
   }
   function breadcrumbs() {
@@ -400,7 +476,7 @@ const historyFinder = (() => {
     header()
     const labels = {
       jump: context.row?.tree
-        ? 'Search commits, refs, folders and settings, or paste path:line…'
+        ? 'Search commits, refs, folders and settings, or paste a path or path:line…'
         : context.data
           ? 'Search commits, refs, recent folders and settings…'
           : 'Search recent folders, pages and settings…',
@@ -471,6 +547,7 @@ const historyFinder = (() => {
     const available = new Set()
     for (const item of items) available.add(groupOf(item, mode))
     if (mode === 'jump' && context.data) available.add('commit')
+    if (mode === 'jump' && context.row?.tree) available.add('file')
     if (!available.has(position.group)) position.group = ''
     get('.finder-kinds').innerHTML = [['', 'All'], ...groups[mode]]
       .filter(([kind]) => !kind || available.has(kind))
@@ -491,7 +568,15 @@ const historyFinder = (() => {
     input.selectionDirection,
   ]
   function remember() {
-    if (!mode || file) return
+    if (!mode) return
+    if (file) {
+      positions.recentFiles = rememberFile(
+        positions.recentFiles ?? [],
+        stack,
+        file,
+      )
+      return
+    }
     position.scroll = get('#jumpResults').scrollTop
     position.selection = selection(get('#jumpQuery'))
   }
@@ -573,6 +658,7 @@ const historyFinder = (() => {
           keywords: commit.email,
           graphic: commit.parents.length > 1 ? 'merge' : 'commit',
         })),
+        ...(positions.recentFiles ?? []),
       ]
       items =
         model.page === 'history'
@@ -687,7 +773,8 @@ const historyFinder = (() => {
     }
   }
   function back() {
-    if (!file) stack.pop()
+    if (file) remember()
+    else stack.pop()
     showFolder()
   }
   async function openEntry(item, live) {
@@ -696,14 +783,14 @@ const historyFinder = (() => {
       entry = item,
       range
     if (item.path) {
-      // A patch provides the path and line separately. A colon followed by
-      // digits in that path must always remain part of the literal name.
+      // Changes and recent files carry a literal path with an optional line.
+      // Only typed locations may interpret a colon as a line separator.
       const found = await followPath(
         item.path,
         stack.length ? stack : [rootFolder()],
         (id) => api.tree(id),
         live,
-        { literal: !!item.line },
+        { literal: item === context.location || !!item.recent || !!item.line },
       )
       if (!live()) return
       trail = found.trail
@@ -763,9 +850,10 @@ const historyFinder = (() => {
       const focus = document.activeElement
       const step = focus.dataset.fileStep
       const caret = focus.id === 'blobFind' && selection(focus)
+      remember()
       position.index = index
       position.revealSelection = true
-      preview(preparePreview(entry, content), file.query)
+      preview(preparePreview(entry, content), file)
       if (step)
         (
           get(`[data-file-step="${step}"]:enabled`) ||
@@ -792,12 +880,17 @@ const historyFinder = (() => {
       ...selected,
     }
   }
-  function preview(entry, query = '') {
+  function preview(
+    entry,
+    { query = '', matchCase = false, wholeWord = false } = {},
+  ) {
     const { text } = entry
     file = {
       ...entry,
       revision: 0,
       query,
+      matchCase,
+      wholeWord,
       neighbors: entry.kind === 'blob' && nearbyFiles(hits, position.index),
       start: 1,
       matches: [],
@@ -841,13 +934,25 @@ const historyFinder = (() => {
         <div class="blob-search">${glyph('search')}
           <input type="search" id="blobFind" spellcheck="false" autocomplete="off" maxlength="4096" aria-label="Find in preview" placeholder="Find in preview" title="Find in preview (${modifier}F)">
           <span role="status" id="blobMatches"></span>
-          <button id="blobPrevious" class="icon-button" aria-label="Previous matching line" title="Previous matching line (Shift+Enter)" hidden>${glyph('up')}</button>
-          <button id="blobNext" class="icon-button" aria-label="Next matching line" title="Next matching line (Enter)" hidden>${glyph('down')}</button>
+          <button class="blob-option" data-find-option="matchCase" aria-label="Match case" title="Match case" aria-pressed="${matchCase}">Aa</button>
+          <button class="blob-option" data-find-option="wholeWord" aria-label="Whole word" title="Whole word" aria-pressed="${wholeWord}">ab</button>
+          <button id="blobPrevious" class="icon-button" aria-label="Previous matching line" title="Previous matching line (Shift+Enter or Shift+F3)" hidden>${glyph('up')}</button>
+          <button id="blobNext" class="icon-button" aria-label="Next matching line" title="Next matching line (Enter or F3)" hidden>${glyph('down')}</button>
         </div>
         <label for="blobLine">Line</label><input id="blobLine" autocomplete="off" spellcheck="false" maxlength="24" value="1" aria-label="Go to line or range" title="Go to a line or range like 10-15 (${modifier}G)">
         <span>of ${file.lines.length.toLocaleString()}</span>
         <button id="goLine" class="icon-button" title="Go to line (Enter)" aria-label="Go to line">${glyph('arrow')}</button>
         ${trace ? `<button id="copyLocation" class="button mini quiet" aria-label="Copy path and line">${icon('copy')}path:line</button>` : ''}
+      </div>
+      <div class="blob-tools" id="originTools" hidden>
+        <div class="blob-search">${glyph('search')}
+          <input type="search" id="originFind" spellcheck="false" autocomplete="off" maxlength="256" aria-label="Find origins on this page by author, subject or commit ID" placeholder="Author, subject or commit ID on this page">
+          <span role="status" id="originMatches"></span>
+          <button data-origin-step="-1" class="icon-button" aria-label="Previous matching block" title="Previous matching block (Shift+Enter)" hidden>${glyph('up')}</button>
+          <button data-origin-step="1" class="icon-button" aria-label="Next matching block" title="Next matching block (Enter)" hidden>${glyph('down')}</button>
+        </div>
+        <button id="originCurrent" class="button mini quiet" title="Find blocks from the selected line’s commit">This commit</button>
+        <button id="originClose" class="icon-button" title="Close origin search" aria-label="Close origin search">${icon('x')}</button>
       </div>
       <div class="blob-view" tabindex="0" aria-label="Committed file contents. Use up and down arrows to select a line. Hold Shift to extend the range."></div>`
       }`
@@ -874,6 +979,7 @@ const historyFinder = (() => {
       attribution
         ? `<button class="button mini quiet" id="copyOrigin" title="Copy originating commit ID" aria-label="Copy originating commit ID">${icon('copy')}<code></code></button>
          <bdi class="origin-summary"></bdi>${file.clipped ? '<span>Preview limited to 256 KiB</span>' : ''}
+         <button class="button mini quiet" id="findOrigins" aria-controls="originTools" aria-expanded="${!get('#originTools').hidden}" title="Find origins on this page (${mac ? '⌘⇧F' : 'Ctrl+Shift+F'})">${glyph('search')}Find origins</button>
          ${
            blocks.length > 1
              ? `<div class="origin-nav" role="group" aria-label="Blocks of lines from the same commit on this page">
@@ -908,6 +1014,8 @@ const historyFinder = (() => {
         .join('')
       view.innerHTML = `<div class="line-authors" role="group" aria-label="Line origins. Use arrows to navigate and Enter to view a commit.">${labels}</div><pre dir="ltr"></pre>`
     } else {
+      get('#originTools').hidden = true
+      get('#originFind').value = ''
       view.innerHTML =
         '<pre aria-hidden="true" title="Select a line. Shift+click to extend."></pre><pre dir="ltr"></pre>'
       view.firstElementChild.textContent = lines.map((_, i) => i + 1).join('\n')
@@ -919,6 +1027,7 @@ const historyFinder = (() => {
     )
     footer()
     showLine(file.line, true, file.anchor)
+    if (!get('#originTools').hidden) updateOrigins(false)
   }
   function visibleLines() {
     const view = get('.blob-view')
@@ -985,16 +1094,17 @@ const historyFinder = (() => {
     })
   }
 
-  function updateMatches() {
+  function updateMatches(keepLine = false) {
     file.revision++
     file.query = get('#blobFind').value
-    const result = findLines(file.lines, file.query)
+    const result = findLines(file.lines, file.query, 1, file.lines.length, file)
     file.matches = result.matches
     file.pattern = result.pattern
     get('#blobPrevious').hidden = get('#blobNext').hidden = !file.matches.length
     // Only an explicit Next, Previous or Enter may read another blame page.
     const first = matchCursor(file.matches, file.start - 1).next
-    if (first >= file.start && first <= file.end) showLine(first)
+    if (keepLine && matchCursor(file.matches, file.line).index >= 0) markMatch()
+    else if (first >= file.start && first <= file.end) showLine(first)
     else markMatch()
   }
   function markMatch(reveal = true) {
@@ -1081,8 +1191,8 @@ const historyFinder = (() => {
         originButton.focus({ preventScroll: true })
       const origin = file.attribution[line - file.start]
       get('#copyOrigin code').textContent = short(origin.id)
+      file.block = file.blocks.findLastIndex((start) => start <= line)
       if (file.blocks.length > 1) {
-        file.block = file.blocks.findLastIndex((start) => start <= line)
         get('#originBlock').textContent =
           `Block ${file.block + 1} / ${file.blocks.length}`
       }
@@ -1125,26 +1235,15 @@ const historyFinder = (() => {
     const q = term.trim().toLowerCase()
     const path = mode === 'tree' && term.includes('/')
     hits = path ? [] : search(items, term)
-    if (
-      path ||
-      (context.row?.tree &&
-        (mode === 'jump' || mode === 'tree') &&
-        locationSuffix(term) &&
-        !(
-          mode === 'tree' &&
-          hits.some((item) => !item.lossy && item.name === term)
-        ))
-    )
-      hits.unshift({
-        path: term,
-        label: term,
-        hint:
-          mode === 'jump'
-            ? 'Open in Files at ' + short(context.row.id)
-            : 'Open from snapshot root',
-        kind: mode === 'jump' ? 'Files' : 'path',
-        graphic: 'file',
-      })
+    if ((mode === 'jump' || mode === 'tree') && context.row?.tree)
+      hits = withSnapshotPath(hits, term, mode, group, context.row.id)
+    if (mode === 'jump') {
+      const input = get('#jumpQuery')
+      input.placeholder =
+        group === 'file'
+          ? 'Find a recent file or enter an exact path from the snapshot root…'
+          : input.getAttribute('aria-label')
+    }
     if (mode === 'jump' && context.data && /^[a-f0-9]{7,64}$/.test(q))
       hits.unshift({
         label: 'Open local commit ' + q,
@@ -1178,15 +1277,17 @@ const historyFinder = (() => {
       item.id !== context.data.head
     const kind = mode === 'tree' ? item.hint : item.kind
     const copy =
-      mode === 'tree'
-        ? 'Copy path'
-        : item.ref
-          ? 'Copy full ref name'
-          : 'Copy commit ID'
+      item.recent && item.line
+        ? 'Copy path and line'
+        : mode === 'tree' || item.recent
+          ? 'Copy path'
+          : item.ref
+            ? 'Copy full ref name'
+            : 'Copy commit ID'
     const folder = item.kind === 'Recent repository'
     const detail =
       folder ||
-      (item.kind === 'commit' && mode === 'jump') ||
+      ((item.kind === 'commit' || item.path) && mode === 'jump') ||
       ['actions', 'events', 'stashes'].includes(mode)
     const tab = i === index ? 0 : -1
     return `<div class="jump-item ${i === index ? 'chosen' : ''}" id="jump-${i}">
@@ -1196,7 +1297,7 @@ const historyFinder = (() => {
         ${item.ref && item.ref === context.data.branch ? '<span class="finder-head-ref">HEAD</span>' : ''}
         <small>${escape(kind)}</small>
         ${item.id ? `<code>${short(item.id)}</code>` : ''}</button>
-      ${item.id ? `<button data-copy-result="${i}" title="${copy}" aria-label="${copy}" tabindex="${tab}">${icon('copy')}</button>` : ''}
+      ${item.id || item.recent ? `<button data-copy-result="${i}" title="${copy}" aria-label="${copy}" tabindex="${tab}">${icon('copy')}</button>` : ''}
       ${compare ? `<button data-compare="${i}" title="Compare with HEAD" aria-label="Compare ${short(item.id)} with HEAD" tabindex="${tab}">${glyph('diff')}</button>` : mode !== 'tree' && item.id ? '<span></span>' : ''}
     </div>`
   }
@@ -1212,9 +1313,12 @@ const historyFinder = (() => {
       tree: 'No matching files.',
     }
     const count = hits.length
-    const empty = position.group
-      ? 'No matches in this category. <button class="link" id="showAllResults">Search all categories</button>'
-      : blurb[mode]
+    const empty =
+      mode === 'jump' && position.group === 'file'
+        ? 'Enter a path like src/main.rs or src/main.rs:42, or <button class="link" id="browseSnapshot">browse the snapshot</button>.'
+        : position.group
+          ? 'No matches in this category. <button class="link" id="showAllResults">Search all categories</button>'
+          : blurb[mode]
     const first = pageStart(position.index)
     const end = Math.min(count, first + pageSize)
     get('#jumpResults').innerHTML =
@@ -1260,7 +1364,7 @@ const historyFinder = (() => {
     status.textContent = [
       `${position.index + 1} of ${hits.length}. ${name}`,
       item.kind,
-      mode === 'jump' && item.kind === 'commit' && item.hint,
+      mode === 'jump' && (item.kind === 'commit' || item.path) && item.hint,
       item.id && short(item.id),
     ]
       .filter(Boolean)
@@ -1298,8 +1402,14 @@ const historyFinder = (() => {
       return item.open()
     }
     if (position.index !== i) move(i)
+    if (
+      item.recent &&
+      positions.preview &&
+      item.path === targetPath(positions.preview.file)
+    )
+      return switchMode('tree')
     remember()
-    const term = position.term
+    const revision = position.revision
     return task(
       async (live) => {
         if (mode === 'tree' || item.path) return openEntry(item, live)
@@ -1312,7 +1422,10 @@ const historyFinder = (() => {
             id,
           )
       },
-      () => position.term === term && position.index === i && hits[i] === item,
+      () =>
+        position.revision === revision &&
+        position.index === i &&
+        hits[i] === item,
     )
   }
   function copy(value, button, message) {
@@ -1327,8 +1440,10 @@ const historyFinder = (() => {
     })
   }
   function changeQuery(term) {
-    // Typing supersedes a jump from the patch, even if the query is erased.
+    // Retyping the same query can bring the same result object back. The new
+    // input must still supersede a pending jump, including one from Changes.
     context.location = null
+    position.revision++
     position.term = term
     position.index = position.scroll = 0
     if (!items) {
@@ -1352,6 +1467,71 @@ const historyFinder = (() => {
   function stepBlock(step) {
     const { blocks, block } = file
     showLine(blocks[(block + step + blocks.length) % blocks.length])
+  }
+  function setOriginSearch(open) {
+    const toggle = get('#findOrigins')
+    const input = get('#originFind')
+    toggle.setAttribute('aria-expanded', String(open))
+    get('#originTools').hidden = !open
+    if (open) {
+      updateOrigins(false)
+      input.focus()
+      input.select()
+    } else {
+      input.value = ''
+      updateOrigins()
+      toggle.focus({ preventScroll: true })
+    }
+  }
+  // Blame search is local to the displayed page. Keep all source lines and
+  // their gutters aligned, including when no blocks match the query.
+  function updateOrigins(follow = true) {
+    const { attribution, start, blocks, block } = file
+    const query = get('#originFind').value.trim()
+    const { matches, lines } = findOrigins(attribution, start, blocks, query)
+    file.originHits = matches
+    const ids = new Set(matches.map((line) => attribution[line - start].id))
+    dialog.querySelectorAll('.line-authors button').forEach((button) => {
+      button.classList.toggle('origin-match', ids.has(button.dataset.origin))
+    })
+    dialog.querySelectorAll('[data-origin-step]').forEach((button) => {
+      button.hidden = !matches.length
+    })
+    get('#originMatches').textContent = !query
+      ? ''
+      : !matches.length
+        ? 'No matches on this page'
+        : matches.length +
+          (matches.length === 1 ? ' block' : ' blocks') +
+          ' · ' +
+          lines +
+          (lines === 1 ? ' line' : ' lines')
+    if (follow && matches.length && !matches.includes(blocks[block]))
+      showLine(matches[0])
+  }
+  function stepOrigin(step) {
+    if (!file.originHits?.length) return
+    const cursor = matchCursor(file.originHits, file.blocks[file.block])
+    showLine(step > 0 ? cursor.next : cursor.previous)
+  }
+  function focusFind(input) {
+    if (input.id === 'blobFind') {
+      const selected = document.getSelection()
+      const node = get('.blob-view pre:last-child').firstChild
+      if (
+        !selected.isCollapsed &&
+        selected.anchorNode === node &&
+        selected.focusNode === node
+      ) {
+        const text = selected.toString()
+        if (text && text.length <= input.maxLength && !/[\r\n]/.test(text)) {
+          input.value = text
+          updateMatches(true)
+        }
+      }
+    }
+    input.focus()
+    input.select()
   }
   function sourceKey(event) {
     const { key, target, shiftKey, altKey, ctrlKey, metaKey } = event
@@ -1428,6 +1608,7 @@ const historyFinder = (() => {
     const d = button.dataset
     if (d.mode) return switchMode(d.mode)
     if (d.fileStep) return stepFile(d.fileStep)
+    if (button.id === 'browseSnapshot') return switchMode('tree')
     if (button.id === 'showAllResults') return selectGroup('')
     if (button.id === 'finderRetry') return switchMode(mode)
     if (d.finderKind !== undefined) return selectGroup(d.finderKind)
@@ -1437,6 +1618,18 @@ const historyFinder = (() => {
     }
     if (d.start) return showAttribution(Number(d.start), Number(d.start))
     if (d.blockStep) return stepBlock(Number(d.blockStep))
+    if (d.originStep) return stepOrigin(Number(d.originStep))
+    if (button.id === 'findOrigins')
+      return setOriginSearch(get('#originTools').hidden)
+    if (button.id === 'originClose') return setOriginSearch(false)
+    if (button.id === 'originCurrent') {
+      const input = get('#originFind')
+      input.value = file.attribution[file.line - file.start].id
+      updateOrigins()
+      input.focus()
+      input.select()
+      return
+    }
     if (button.id === 'blameFile') return toggleAttribution()
     if (button.id === 'copyOrigin')
       return copy(
@@ -1454,6 +1647,12 @@ const historyFinder = (() => {
     if (d.copyResult !== undefined) {
       const item = hits[Number(d.copyResult)]
       if (mode === 'tree') return copy(targetPath(item), button, 'Path copied')
+      if (item.recent)
+        return copy(
+          item.path + (item.line ? ':' + item.line : ''),
+          button,
+          item.line ? 'Location copied' : 'Path copied',
+        )
       if (item.ref) return copy(item.ref, button, 'Ref name copied')
       return copy(item.id, button, 'Commit ID copied')
     }
@@ -1483,6 +1682,11 @@ const historyFinder = (() => {
       return copy(file.id, button, 'Object ID copied')
     if (button.id === 'copyBlob')
       return copy(file.text, button, 'Preview text copied')
+    if (d.findOption) {
+      file[d.findOption] = !file[d.findOption]
+      button.setAttribute('aria-pressed', String(file[d.findOption]))
+      return updateMatches(true)
+    }
     if (button.id === 'blobPrevious') return stepMatch(-1)
     if (button.id === 'blobNext') return stepMatch(1)
     if (button.id === 'goLine') return goLine()
@@ -1490,6 +1694,10 @@ const historyFinder = (() => {
   dialog.addEventListener('input', (event) => {
     if (event.target.id === 'jumpQuery') changeQuery(event.target.value)
     if (event.target.id === 'blobFind') updateMatches()
+    if (event.target.id === 'originFind') {
+      file.revision++
+      updateOrigins()
+    }
     if (event.target.id === 'blobLine') {
       file.revision++
       event.target.removeAttribute('aria-invalid')
@@ -1507,8 +1715,15 @@ const historyFinder = (() => {
       )
     }
     if (event.ctrlKey || event.metaKey) {
-      if (event.altKey || shiftKey) return
+      if (event.altKey) return
       const command = key.toUpperCase()
+      if (shiftKey) {
+        if (command === 'F' && file?.attribution) {
+          event.preventDefault()
+          setOriginSearch(true)
+        }
+        return
+      }
       if (
         (mac ? event.metaKey : event.ctrlKey) &&
         ['K', 'P'].includes(command) &&
@@ -1541,8 +1756,7 @@ const historyFinder = (() => {
           : key.toLowerCase() === 'g' && get('#blobLine')
       if (input) {
         event.preventDefault()
-        input.focus()
-        input.select()
+        focusFind(input)
       }
       return
     }
@@ -1551,7 +1765,10 @@ const historyFinder = (() => {
       if (target.id === 'jumpQuery') clearQuery()
       else {
         target.value = ''
-        updateMatches()
+        if (target.id === 'originFind') {
+          file.revision++
+          updateOrigins()
+        } else updateMatches()
       }
       return
     }
@@ -1589,6 +1806,20 @@ const historyFinder = (() => {
       return
     }
     if (file) {
+      if (key === 'Escape' && target.closest('#originTools')) {
+        event.preventDefault()
+        return setOriginSearch(false)
+      }
+      if (key === 'F3' && get('#blobFind')) {
+        event.preventDefault()
+        if (target.id === 'originFind') return stepOrigin(shiftKey ? -1 : 1)
+        if (!file.query) return focusFind(get('#blobFind'))
+        return stepMatch(shiftKey ? -1 : 1)
+      }
+      if (key === 'Enter' && target.id === 'originFind') {
+        event.preventDefault()
+        return stepOrigin(shiftKey ? -1 : 1)
+      }
       if (
         file.attribution &&
         file.blocks.length > 1 &&

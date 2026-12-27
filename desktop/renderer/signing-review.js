@@ -23,13 +23,57 @@ const signingReview = (() => {
   // Marks belong only to this in-memory list. They never enter the plan
   // sent to the engine or carry over to a fresh preview.
   const viewedByPlan = new WeakMap()
-  function filter(changes, action, value, hidden) {
+  const listedByPlan = new WeakMap()
+  function filter(changes, action, value, hidden, subjects) {
     const query = value.trim().toLowerCase()
+    if (!action && !query && !hidden?.size && !subjects) return changes
     return changes.filter(
       (row) =>
         (!action || row.action === action) &&
         row.id.startsWith(query) &&
-        !hidden?.has(row.id),
+        !hidden?.has(row.id) &&
+        (!subjects || subjects.has(row.id)),
+    )
+  }
+  // Git returns newest first, including matches that do not change. Advance
+  // by all Git hits, but display only listed originals in the plan's order.
+  async function searchPage(plan, { filter, query }, graph, previous) {
+    const offset = previous?.offset || 0
+    const { rows, snapshot, more } = await graph({
+      scope: plan.tip,
+      order: 'topo',
+      filter,
+      query,
+      offset,
+      snapshot: previous?.snapshot || '',
+    })
+    if ((previous && previous.snapshot !== snapshot) || (more && !rows.length))
+      throw new Error('History changed. Start the search again.')
+    // Reuse just the ID index across searches. Subjects and query text
+    // belong only to the current search in this open dialog.
+    let listed = listedByPlan.get(plan)
+    if (!listed) {
+      listed = new Set(plan.changes.map((row) => row.id))
+      listedByPlan.set(plan, listed)
+    }
+    const subjects = previous?.subjects ?? new Map()
+    for (const { id, message } of rows)
+      if (listed.has(id)) subjects.set(id, message)
+    return { offset: offset + rows.length, snapshot, more, subjects }
+  }
+  function nextUnviewed(rows, viewed, position, step) {
+    for (let distance = 1; distance < rows.length; distance++) {
+      const index = (position + distance * step + rows.length) % rows.length
+      if (!viewed.has(rows[index].id)) return index
+    }
+    return -1
+  }
+  function fitsClipboard(rows) {
+    // Main validates one ID width per plan and accepts 2 MiB of clipboard
+    // text. Full IDs and LF separators each take one byte per character.
+    return (
+      rows.length > 0 &&
+      rows.length * (rows[0].id.length + 1) - 1 <= 2 * 1024 * 1024
     )
   }
   function targetIndex(value, length) {
@@ -39,7 +83,7 @@ const signingReview = (() => {
       ? number - 1
       : -1
   }
-  function detail(commit) {
+  function detail(commit, plan) {
     const fields = [
       commit.author,
       commit.email,
@@ -47,20 +91,36 @@ const signingReview = (() => {
       commit.committerEmail,
       commit.message,
     ]
-    const clipped =
-      fields.some((value) => value.length > 4096) ||
-      commit.flags.some((flag) =>
-        ['legacy', 'lossy', 'truncated', 'malformed'].includes(flag),
-      )
-    const [author, email, committer, committerEmail, message] =
-      fields.map(previewText)
+    const incomplete = commit.flags.some((flag) =>
+      ['legacy', 'lossy', 'truncated', 'malformed'].includes(flag),
+    )
+    const clipped = incomplete || fields.some((value) => value.length > 4096)
+    const message = previewText(commit.message)
     const who = (role, name, address, date) => {
       const instant = commitGraph.timestamp(date)
-      return `<p><strong>${role}</strong> <bdi>${escape(name)} &lt;${escape(address)}&gt;</bdi>${instant ? ' · ' + escape(formatBackupDate(instant)) : ''}</p>`
+      const line = !incomplete && copyableIdentity({ name, email: address })
+      const label = 'Copy ' + role.toLowerCase() + ' identity'
+      const matches =
+        !incomplete &&
+        (plan.match === 'either' || plan.match === role.toLowerCase()) &&
+        name === plan.name &&
+        address === plan.email
+      const copy = line
+        ? `<button class="link" data-person="${escape(line)}" title="${label}" aria-label="${label}">${icon('copy')}</button>`
+        : ''
+      return `<p><strong>${role}</strong>${copy}${matches ? '<span class="review-match">Profile match</span>' : ''} <bdi>${escape(previewText(name))} &lt;${escape(previewText(address))}&gt;</bdi>${instant ? ' · ' + escape(formatBackupDate(instant)) : ''}</p>`
     }
     return (
-      who('Author', author, email, commit.date) +
-      who('Committer', committer, committerEmail, commit.committed) +
+      who('Author', commit.author, commit.email, commit.date) +
+      who(
+        'Committer',
+        commit.committer,
+        commit.committerEmail,
+        commit.committed,
+      ) +
+      (commit.signature
+        ? `<p>Original signature header · ${escape(commit.signature)}</p>`
+        : '') +
       `<pre dir="auto">${escape(message.trimEnd() || '(no message)')}</pre>${clipped ? '<p>This preview may be incomplete. Inspect the original ID in History.</p>' : ''}`
     )
   }
@@ -90,17 +150,24 @@ const signingReview = (() => {
       <button class="icon-button" aria-label="Close" id="closeReview">${icon('x')}</button></div>
       <div class="review-filters">
         <select id="reviewKind" aria-label="Signing action"><option value="">All actions · ${total.toLocaleString()}</option>${choices}</select>
-        <input type="search" id="reviewQuery" autocomplete="off" spellcheck="false" maxlength="64" placeholder="Find original commit ID" aria-label="Find original commit ID" autofocus>
+        <div class="review-search">
+          <select id="reviewField" aria-label="Search originals by"><option value="">Original ID</option><option value="grep">Message</option><option value="author">Author</option><option value="committer">Committer</option></select>
+          <input type="search" id="reviewQuery" autocomplete="off" spellcheck="false" maxlength="64" placeholder="Find original commit ID" aria-label="Find original commit ID" autofocus>
+          <button class="button mini" id="reviewSearch" hidden>Search</button>
+        </div>
       </div>
-      ${total > plan.changes.length ? '<p class="review-limit">Showing the first 10,000 commits per action. Search covers this list. Counts include all commits.</p>' : ''}
+      <div class="review-search-info"><span id="reviewSearchStatus" role="status"></span>
+        <button class="link" id="reviewRestart" hidden>Restart search</button></div>
+      ${total > plan.changes.length ? '<p class="review-limit">Showing the first 10,000 commits per action. Filters show only listed IDs. Counts include all commits.</p>' : ''}
       <div class="review-marks" ${multiple ? '' : 'hidden'}>
         <label><input type="checkbox" id="reviewHideViewed" aria-controls="reviewList">Hide viewed</label>
         <span id="reviewProgress" role="status"></span>
+        <button class="link" id="reviewUnviewed" title="Next unviewed (N) · Previous unviewed (Shift+N)">Next unviewed</button>
         <span>Marks and filters leave the plan unchanged.</span>
         <label title="Mark the displayed commit as viewed (V)"><input type="checkbox" id="reviewViewed" aria-keyshortcuts="V">Viewed</label>
       </div>
       <div class="signing-review-body">
-        <div id="reviewList" tabindex="0" role="listbox" aria-label="Original commits in parent-first order" aria-keyshortcuts="J K V"></div>
+        <div id="reviewList" tabindex="0" role="listbox" aria-label="Original commits in parent-first order" aria-keyshortcuts="J K V N Shift+N"></div>
         <section id="reviewDetail" aria-live="polite" aria-label="Commit details" tabindex="0"></section>
       </div>
       <div class="review-controls">
@@ -110,11 +177,17 @@ const signingReview = (() => {
         <span id="reviewCount" role="status"></span>
         <button class="button mini" id="copyReviewedId">${icon('copy')}Copy ID</button>
         <button class="button mini" id="copyReviewedPage">${icon('copy')}Copy page IDs</button>
+        <button class="button mini" id="copyReviewedMatches">${icon('copy')}Copy matching IDs</button>
       </div>
       <div id="reviewFeedback" role="status"></div>`
     const get = (id) => dialog.querySelector('#' + id)
     const kind = get('reviewKind')
     kind.value = initial
+    const field = get('reviewField')
+    const search = get('reviewSearch')
+    const status = get('reviewSearchStatus')
+    const restart = get('reviewRestart')
+    const close = get('closeReview')
     const query = get('reviewQuery')
     const list = get('reviewList')
     const details = get('reviewDetail')
@@ -123,15 +196,29 @@ const signingReview = (() => {
     const number = get('reviewPosition')
     const mark = get('reviewViewed')
     const hide = get('reviewHideViewed')
+    const unviewed = get('reviewUnviewed')
     const copyId = get('copyReviewedId')
     const copyPage = get('copyReviewedPage')
+    const copyMatches = get('copyReviewedMatches')
     const feedback = get('reviewFeedback')
     let rows,
       page,
       position,
       timer,
       inspecting,
+      results,
+      reading = false,
       generation = 0
+    const searchTerm = () => (field.value ? query.value.trim() : '')
+    const pending = () => !!searchTerm() && !results
+    const visible = (hidden) =>
+      filter(
+        plan.changes,
+        kind.value,
+        field.value ? '' : query.value,
+        hidden,
+        results?.subjects,
+      )
     const current = (n) => dialog.open && list.isConnected && n === generation
     function inspect(row) {
       feedback.textContent = ''
@@ -143,14 +230,20 @@ const signingReview = (() => {
       mark.disabled = true
       details.scrollTop = 0
       if (!row) {
-        const allViewed =
-          hide.checked && filter(plan.changes, kind.value, query.value).length
-        details.innerHTML = `<p>${allViewed ? 'All matching commits viewed.' : 'No matching commits. Try a shorter ID or another action.'}</p>
+        const message = pending()
+          ? 'Press Enter or choose Search to find matching commits.'
+          : hide.checked && visible().length
+            ? 'All matching commits viewed.'
+            : results
+              ? 'No matching commits in these results. Try another search or action.'
+              : 'No matching commits. Try a shorter ID or another action.'
+        details.innerHTML = `<p>${message}</p>
           <button class="button mini quiet" id="reviewClear">Clear filters</button>`
         get('reviewClear').onclick = () => {
-          query.value = kind.value = ''
+          if (reading) return
+          query.value = kind.value = field.value = ''
           hide.checked = false
-          update()
+          resetSearch()
           query.focus()
         }
         return
@@ -166,7 +259,11 @@ const signingReview = (() => {
           if (!current(n)) return
           if (commit.id !== row.id)
             throw new Error('Unexpected commit. Refresh the preview.')
-          box.innerHTML = detail(commit)
+          box.innerHTML = detail(commit, plan)
+          for (const button of box.querySelectorAll('[data-person]'))
+            button.onclick = () =>
+              copyText(button.dataset.person, 'Identity copied.')
+          updateButtons()
           mark.disabled = false
         } catch (error) {
           if (!current(n)) return
@@ -180,6 +277,18 @@ const signingReview = (() => {
       }, 120)
     }
 
+    function updateButtons() {
+      const fits = fitsClipboard(rows)
+      copyId.disabled = reading || !rows.length
+      copyPage.disabled = reading
+      copyMatches.disabled = reading || !fits
+      for (const button of details.querySelectorAll('[data-person]'))
+        button.disabled = reading
+      copyMatches.title = fits
+        ? `Copy ${rows.length.toLocaleString()} matching IDs across loaded pages`
+        : 'Too many IDs for the clipboard. Narrow the list or copy a page.'
+      unviewed.disabled = rows.length < 2 || viewed.size === plan.changes.length
+    }
     function select(index, refresh = false) {
       const target = Math.max(0, Math.min(index, rows.length - 1))
       if (!refresh && position === target) return
@@ -194,14 +303,15 @@ const signingReview = (() => {
               { action, id },
               i,
             ) => `<div role="option" id="reviewRow${page + i}" data-position="${page + i}" title="${escape(id)}" aria-posinset="${page + i + 1}" aria-setsize="${rows.length}">
-          <code>${escape(id.slice(0, 12))}</code><span class="review-check" ${viewed.has(id) ? '' : 'hidden'}>${icon('check')}<span class="sr-only">Viewed</span></span><span>${actions[action][0]}</span></div>`,
+          <code>${escape(id.slice(0, 12))}</code><span class="review-check" ${viewed.has(id) ? '' : 'hidden'}>${icon('check')}<span class="sr-only">Viewed</span></span><span>${actions[action][0]}</span>${results ? `<bdi class="review-subject">${escape(results.subjects.get(id) || '(No subject)')}</bdi>` : ''}</div>`,
           )
           .join('')
         list.scrollTop = 0
         previous.disabled = page === 0
         next.disabled = page + pageSize >= rows.length
-        copyId.disabled = !items.length
         copyPage.hidden = items.length < 2
+        copyMatches.hidden = rows.length <= pageSize
+        updateButtons()
       }
       number.hidden = rows.length < 2
       number.value = String(position + 1)
@@ -211,7 +321,9 @@ const signingReview = (() => {
           ? 'of ' + rows.length.toLocaleString()
           : rows.length
             ? '1 of 1'
-            : 'No matches'
+            : pending()
+              ? ''
+              : 'No matches'
       list
         .querySelector('[aria-selected=true]')
         ?.setAttribute('aria-selected', 'false')
@@ -224,34 +336,124 @@ const signingReview = (() => {
       inspect(rows[position])
     }
     function update(preferred, fallback = 0) {
-      rows = filter(
-        plan.changes,
-        kind.value,
-        query.value,
-        hide.checked ? viewed : null,
-      )
+      rows = pending() ? [] : visible(hide.checked ? viewed : null)
       const index = preferred ? rows.indexOf(preferred) : -1
       select(index < 0 ? fallback : index, true)
+    }
+    function searchControls() {
+      field.disabled = close.disabled = query.readOnly = reading
+      updateButtons()
+      search.hidden = !field.value
+      search.disabled = reading || !searchTerm() || (results && !results.more)
+      search.textContent = results?.more ? 'Find more' : 'Search'
+      restart.hidden = reading || !results?.more
+      list.setAttribute('aria-busy', String(reading))
+      const clear = get('reviewClear')
+      if (clear) clear.disabled = reading
+      status.textContent = reading
+        ? 'Searching original history…'
+        : results
+          ? `${results.subjects.size.toLocaleString()} listed · ${results.offset.toLocaleString()} Git match${results.offset === 1 ? '' : 'es'}${results.more ? ' so far. Choose Find more to continue.' : '.'}`
+          : field.value
+            ? 'Search Git from the original tip. Only listed commits appear here.'
+            : ''
+    }
+    function resetSearch() {
+      results = null
+      query.maxLength = field.value ? 4096 : 64
+      query.placeholder = {
+        '': 'Find original commit ID',
+        grep: 'Find message text',
+        author: 'Find author name or email',
+        committer: 'Find committer name or email',
+      }[field.value]
+      query.setAttribute('aria-label', query.placeholder)
+      update()
+      searchControls()
+    }
+    async function find(again = false) {
+      if (reading || !searchTerm() || (results && !results.more)) return
+      reading = true
+      feedback.textContent = ''
+      // The modal makes the normal progress bar inert. Move the existing
+      // cancel control here until the main process ends this read.
+      const progressBar = cancelRead.parentElement
+      close.before(cancelRead)
+      searchControls()
+      try {
+        const page = await searchPage(
+          plan,
+          { filter: field.value, query: searchTerm() },
+          api.graph,
+          again ? null : results,
+        )
+        if (!dialog.open || !list.isConnected) return
+        results = page
+        update(rows[position])
+      } catch (error) {
+        if (dialog.open && list.isConnected)
+          feedback.textContent =
+            error.message + (results ? ' Keeping earlier matches.' : '')
+      } finally {
+        reading = false
+        // A rejected request can return before any read started.
+        if (dialog.contains(cancelRead)) progressBar.append(cancelRead)
+        if (dialog.open && list.isConnected) {
+          searchControls()
+          if (
+            !dialog.contains(document.activeElement) ||
+            document.activeElement === cancelRead
+          )
+            query.focus()
+        }
+      }
+    }
+    function skipViewed(step) {
+      const index = nextUnviewed(rows, viewed, position, step)
+      if (index < 0) {
+        feedback.textContent = 'No other unviewed commits in this list.'
+        return
+      }
+      select(index)
+      list.focus()
     }
     function progress() {
       get('reviewProgress').textContent =
         `Viewed ${viewed.size.toLocaleString()} of ${plan.changes.length.toLocaleString()} listed`
+      updateButtons()
     }
-    async function copy(items) {
+    async function copyText(text, message) {
+      if (!text || reading) return
       const n = generation
       try {
-        await api.copy(items.map((row) => row.id).join('\n'))
-        if (current(n))
-          feedback.textContent =
-            items.length === 1
-              ? 'Commit ID copied.'
-              : `${items.length} commit IDs copied.`
+        await api.copy(text)
+        if (current(n)) feedback.textContent = message
       } catch (error) {
         if (current(n)) feedback.textContent = error.message
       }
     }
-    get('closeReview').onclick = () => dialog.close()
-    query.oninput = kind.onchange = () => update()
+    function copy(items) {
+      return copyText(
+        items.map((row) => row.id).join('\n'),
+        items.length === 1
+          ? 'Commit ID copied.'
+          : `${items.length.toLocaleString()} commit IDs copied.`,
+      )
+    }
+    close.onclick = () => dialog.close()
+    dialog.oncancel = (event) => {
+      if (reading) event.preventDefault()
+    }
+    field.onchange = () => {
+      resetSearch()
+      query.focus()
+      query.select()
+    }
+    query.oninput = resetSearch
+    search.onclick = () => find()
+    restart.onclick = () => find(true)
+    unviewed.onclick = () => skipViewed(1)
+    kind.onchange = () => update()
     hide.onchange = () => update(rows[position])
     mark.onchange = () => {
       const row = rows[position]
@@ -288,9 +490,16 @@ const signingReview = (() => {
     }
     copyId.onclick = () => copy([rows[position]])
     copyPage.onclick = () => copy(rows.slice(page, page + pageSize))
+    copyMatches.onclick = () => copy(rows)
 
     dialog.onkeydown = (event) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey) return
+      if (
+        reading ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey
+      )
+        return
       if (event.metaKey || event.ctrlKey) {
         if (shortcutCombination(event) === 'F') {
           event.preventDefault()
@@ -325,11 +534,16 @@ const signingReview = (() => {
       if (event.key === 'Escape' && query.value) {
         event.preventDefault()
         query.value = ''
-        update()
+        resetSearch()
         query.focus()
         return
       }
       if (event.target === list || event.target === details) {
+        if (event.key.toLowerCase() === 'n' && multiple) {
+          event.preventDefault()
+          if (!event.repeat) skipViewed(event.shiftKey ? -1 : 1)
+          return
+        }
         if (event.key === 'v' && multiple) {
           event.preventDefault()
           if (!event.repeat) mark.click()
@@ -342,6 +556,11 @@ const signingReview = (() => {
         }
       }
       if (event.target !== query && event.target !== list) return
+      if (event.target === query && event.key === 'Enter' && pending()) {
+        event.preventDefault()
+        if (!event.repeat) find()
+        return
+      }
       const destinations = {
         ArrowDown: position + 1,
         ArrowUp: position - 1,
@@ -362,13 +581,13 @@ const signingReview = (() => {
     dialog.onclose = () => {
       clearTimeout(timer)
       if (dialog.open) return
-      dialog.onclose = dialog.onkeydown = null
+      dialog.onclose = dialog.onkeydown = dialog.oncancel = null
       dialog.replaceChildren()
     }
     dialog.showModal()
-    progress()
     update()
+    progress()
   }
-  return { filter, show, targetIndex }
+  return { filter, show, targetIndex, searchPage, nextUnviewed, fitsClipboard }
 })()
 if (typeof module !== 'undefined') module.exports = signingReview

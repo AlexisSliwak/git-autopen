@@ -75,6 +75,26 @@ test('a refreshed backup list clamps the last page and keeps duplicate tips dist
   assert.deepEqual(after.items, rows.slice(25, 50))
 })
 
+test('distinct tips keep the newest matching save on each exact branch before pagination', () => {
+  const rows = sorted([
+    backup('1790000000123456700', 'main', 'a'.repeat(40)),
+    backup('1790000000123456701', 'Main', 'a'.repeat(40)),
+    backup('1790000000123456702', 'main', 'b'.repeat(40)),
+    backup('1790000000123456703', 'main', 'a'.repeat(40)),
+    backup('legacy', 'main', 'b'.repeat(40)),
+    backup('legacy', 'hotfix', 'c'.repeat(64)),
+  ])
+  const distinct = (query = '', branch = '') =>
+    filter(rows, query, branch, 25, { distinct: true }).items.map(
+      (row) => row.index,
+    )
+  assert.deepEqual(distinct(), [3, 2, 1, 5])
+  assert.deepEqual(distinct('', 'main'), [3, 2])
+  assert.deepEqual(distinct('1790000000123456700'), [0])
+  assert.deepEqual(distinct('legacy'), [4, 5])
+  assert.equal(filter(rows, '', '', 0).count, 6)
+})
+
 test('backup dates include the whole day at nanosecond precision and skip unknown dates', () => {
   for (const utc of [true, false]) {
     const instant = (day) =>

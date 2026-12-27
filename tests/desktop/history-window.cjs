@@ -394,10 +394,12 @@ async function exercise({
     true,
   )
   await fits()
-  if (process.env.AUTOPEN_TEST_HISTORY === 'write') {
+  const scenario = process.env.AUTOPEN_TEST_HISTORY
+  const hash = await js('document.querySelector(".commit-row").dataset.oid')
+  if (scenario !== 'browse') {
     win.setSize(1380, 880)
     await expect('innerWidth > 1250')
-    return signAndEdit({
+    const context = {
       win,
       js,
       text,
@@ -412,7 +414,13 @@ async function exercise({
       button,
       fits,
       repo,
-    })
+      hash,
+    }
+    if (scenario === 'find') return findFiles(context)
+    if (scenario === 'batch') return batchEdit(context)
+    if (scenario === 'diff') return compareFiles(context)
+    assert.equal(scenario, 'write')
+    return signAndEdit(context)
   }
   await shot('history')
   // Move focus and select text before the full message read completes.
@@ -449,7 +457,6 @@ async function exercise({
   win.setSize(1380, 880)
   await expect('innerWidth > 1250')
   await shot('history-wide')
-  const hash = await js('document.querySelector(".commit-row").dataset.oid')
   await checkDivider(win, js, expect, fits)
   await click('.repo-switch')
   await expect(
@@ -464,6 +471,40 @@ async function exercise({
   await expect(
     'document.querySelector(".source[data-id=head]").offsetWidth > 0',
   )
+  await require('./qol-history-window.cjs').exerciseNavigation({
+    js,
+    click,
+    fill,
+    expect,
+    changed,
+    shot,
+  })
+  const compareContrast =
+    '.source[data-ref="refs/heads/contrast"] + [data-h=compareRef]'
+  await expect(
+    'document.querySelector(".source[data-id=head] + [data-h=compareRef]").disabled',
+  )
+  const contrast = await js(
+    `document.querySelector('${compareContrast}').dataset.id`,
+  )
+  await click('.commit-row [data-check]')
+  await click(compareContrast)
+  await text('Left is an ancestor')
+  assert.deepEqual(
+    await js(
+      `Array.from(document.querySelectorAll('.compare-bar code'), el => el.textContent)`,
+    ),
+    [contrast.slice(0, 8), hash.slice(0, 8)],
+  )
+  await click(button('expand'))
+  await click(button('details'))
+  await expect(`document.querySelector('#historyScope').value === 'head' &&
+    document.querySelector('.focused[aria-selected=true]').dataset.oid === '${hash}'`)
+  await click(button('clear'))
+  await click(`[data-oid="${contrast}"]`)
+  await expect(`document.querySelector('${compareContrast}').disabled &&
+    !document.querySelector('.source[data-id=head] + [data-h=compareRef]').disabled`)
+  await click('.commit-row')
   await click('.source[data-ref="refs/heads/contrast"]')
   await expect(`document.querySelector("#historyScope").selectedOptions[0].text === "contrast" &&
     document.querySelector(".source[aria-current=true]").dataset.ref === "refs/heads/contrast"`)
@@ -541,6 +582,23 @@ async function exercise({
   await text('15 commits')
   await expect('document.querySelector("#historyScope").value==="head"')
   await expect('!document.querySelector("[data-h=pin][aria-pressed=true]")')
+}
+
+async function findFiles({
+  win,
+  js,
+  text,
+  click,
+  fill,
+  waitFor,
+  clipboardText,
+  shot,
+  expect,
+  changed,
+  button,
+  repo,
+  hash,
+}) {
   const pickItem = (label) =>
     js(
       `Array.from(document.querySelectorAll('#finder [data-pick]')).find(b=>b.querySelector('bdi').textContent.includes(${JSON.stringify(label)})).click()`,
@@ -651,7 +709,20 @@ async function exercise({
   await expect('!document.querySelector("#edit-message")')
   await changed('#historyScope', 'head')
   await text('15 commits')
+}
 
+async function batchEdit({
+  js,
+  text,
+  click,
+  fill,
+  shot,
+  expect,
+  changed,
+  button,
+  fits,
+  hash,
+}) {
   await fill('#historyQuery', 'waveform')
   await text('4 commits')
   await fill('#historyQuery', '')
@@ -745,7 +816,22 @@ async function exercise({
     '!document.querySelector(".commit-menu") && document.activeElement.id==="graphViewport"',
   )
   await click(button('clear'))
+  await expect('!document.querySelector(".commit-row[aria-selected=true]")')
+}
 
+async function compareFiles({
+  win,
+  js,
+  text,
+  click,
+  fill,
+  clipboardText,
+  shot,
+  expect,
+  changed,
+  button,
+  fits,
+}) {
   await click('[data-check]')
   await js(
     `document.querySelectorAll('.commit-row')[1].dispatchEvent(new MouseEvent('click',{shiftKey:true,bubbles:true}))`,

@@ -397,6 +397,16 @@ const historyWorkspace = (() => {
     const previous =
       direction === 'refresh' && s.data && !s.editor && bookmark()
     let page = 0
+    const located =
+      direction === 'reveal' &&
+      (await commitGraph.locateCommit(options, s.focus, (request) => {
+        document.querySelector('.busy-line span').textContent =
+          request.scope === s.scope
+            ? 'Finding commit in history · Page ' + ++page + ' of 10'
+            : 'Opening history from the matching commit…'
+        return api.graph(request)
+      }))
+    if (located) options.scope = located.scope
     const data = append
       ? await commitGraph.morePages(
           s.data,
@@ -409,7 +419,9 @@ const historyWorkspace = (() => {
           },
           older ? olderMatch : undefined,
         )
-      : await api.graph(options)
+      : located
+        ? located.data
+        : await api.graph(options)
     const restore = saved && (await restorePages(saved, data))
     // Selection undo can name any loaded row. Keep it on a manual refresh
     // only when the snapshot and every previously loaded ID match in order.
@@ -448,7 +460,7 @@ const historyWorkspace = (() => {
         next.returnFocus = ''
       }
       next.range = null
-      if (saved || Object.hasOwn(patch, 'scope')) {
+      if (saved || located || Object.hasOwn(patch, 'scope')) {
         next.refine = null
         next.filtersOpen = false
       }
@@ -462,7 +474,10 @@ const historyWorkspace = (() => {
       next.issue = ''
       next.tab = 'details'
       next.expanded = false
-      if (patch.scope === 'head') next.focus = data.head
+      if (located) {
+        next.focus = next.anchor = s.focus
+        if (options.scope !== s.scope) next.sourceName = ''
+      } else if (patch.scope === 'head') next.focus = data.head
       else if (
         !same ||
         options.scope !== next.scope ||
@@ -598,6 +613,21 @@ const historyWorkspace = (() => {
       if (await discard()) await load(false, saved.request, direction)
     })
   }
+  async function revealResult() {
+    if (!s.focus || !s.query || s.editor || s.selectionView) return
+    const { scope, focus } = s
+    await run('Finding commit in history…', () =>
+      load(false, { query: '', filter: '' }, 'reveal'),
+    )
+    if (model.error || model.page !== 'history') return
+    focusRow(focus, { center: true })
+    if (s.scope !== scope)
+      toast(
+        'Outside the first 10 pages. Showing history from ' +
+          short(focus) +
+          '.',
+      )
+  }
   function refName(ref) {
     return ref.name
       .replace(/^refs\/(?:heads|tags|remotes|git-autopen\/backups)\//, '')
@@ -660,6 +690,29 @@ const historyWorkspace = (() => {
   function headName() {
     return shortBranch(s.data.branch) || 'Detached HEAD'
   }
+  function scopeName() {
+    if (s.scope === 'head') return headName()
+    if (s.scope === 'all') return 'All branches and tags'
+    if (s.sources.active) return refName(s.sources.active)
+    return s.scope === s.data.head ? 'HEAD' : short(s.scope)
+  }
+  function overview() {
+    if (!s.data) return null
+    const row = current()
+    return {
+      branch: s.data.branch,
+      head: s.data.head,
+      scope: scopeName(),
+      sourceName: s.sourceName,
+      focus: s.focus,
+      subject: row ? rowSubject(row) : '',
+      selected: s.selected.size,
+      loaded: s.data.rows.length,
+      visible: s.visible.length,
+      more: s.data.more,
+      stale: s.staleHead,
+    }
+  }
   function scopeOptions() {
     const { groups, active } = s.sources
     let text = htmlOptions(
@@ -679,7 +732,7 @@ const historyWorkspace = (() => {
           .join('')}</optgroup>`
     }
     if (!active && !['head', 'all'].includes(s.scope))
-      text += `<option value="${s.scope}" selected>${s.scope === s.data.head ? 'HEAD' : short(s.scope)}</option>`
+      text += `<option value="${s.scope}" selected>${escape(scopeName())}</option>`
     return text
   }
   function sources() {
@@ -687,8 +740,11 @@ const historyWorkspace = (() => {
     const { groups, active } = s.sources
     const item = (id, name, graphic, ref) => {
       const selected = ref ? active === ref : s.scope === id
-      return `<button type="button" class="source" data-h="source" data-id="${id}" data-ref="${escape(ref?.name)}" title="${escape(ref?.name || name)}" ${selected ? 'aria-current="true"' : ''}>
+      const source = `<button type="button" class="source" data-h="source" data-id="${id}" data-ref="${escape(ref?.name)}" title="${escape(ref?.name || name)}" ${selected ? 'aria-current="true"' : ''}>
         ${glyph(graphic)}<bdi>${escape(name)}</bdi>${id === 'head' && s.data.branch ? '<span class="source-head">HEAD</span>' : ''}</button>`
+      const tip = ref?.id || (id === 'head' && s.data.head)
+      if (!tip || s.editor) return source
+      return `<div class="source-row">${source}${histIcon('compareRef', 'Compare ' + (ref?.name || name) + ' with the focused commit', 'diff', `data-id="${tip}"`)}</div>`
     }
     let text = `<div class="sources-head"><span class="section-label">Browse refs</span>${histIcon('refs', 'Find a reference', 'search')}</div>
        ${item('all', 'All branches and tags', 'merge')}
@@ -710,6 +766,40 @@ const historyWorkspace = (() => {
         </div>`
     }
     return text
+  }
+  function sourceKey(rail, event) {
+    if (event.shiftKey || event.metaKey || event.ctrlKey) return false
+    const compare = event.target.dataset.h === 'compareRef'
+    const row = compare ? event.target.previousElementSibling : event.target
+    const right = event.key === 'ArrowRight'
+    if (right || event.key === 'ArrowLeft') {
+      if (row.dataset.h === 'fold') {
+        const group = row.nextElementSibling
+        const expanded = !group.hidden
+        if (right !== expanded) row.click()
+        else if (right) group.querySelector('.source')?.focus()
+      } else if (right) {
+        const action = row.nextElementSibling
+        if (action?.matches('[data-h=compareRef]:enabled')) action.focus()
+      } else if (compare) row.focus()
+      else row.closest('.source-group + div')?.previousElementSibling.focus()
+      return true
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key))
+      return false
+    // Visit each visible row once. Right enters its comparison action.
+    const rows = Array.from(
+      rail.querySelectorAll('button:enabled:not([data-h=compareRef])'),
+    ).filter((button) => !button.closest('[hidden]'))
+    const index = rows.indexOf(row)
+    const next = {
+      ArrowDown: index + 1,
+      ArrowUp: index - 1,
+      Home: 0,
+      End: rows.length - 1,
+    }
+    rows[next[event.key]]?.focus()
+    return true
   }
   function header() {
     const navigation =
@@ -789,6 +879,18 @@ const historyWorkspace = (() => {
         <input type="search" id="historyPerson" aria-label="Filter by name or email" title="Match a name or email · ↑ and ↓ inspect matches" placeholder="Name or email" maxlength="4096" autocomplete="off" spellcheck="false">
       </div>
       <div class="filter-days">
+        <select id="historyDates" aria-label="Date shortcuts" title="Set dates for the displayed author or committer">
+          <option value="">Dates…</option>
+          <option value="focused">Focused commit’s day</option>
+          <option value="selection">Selection date range</option>
+          <option value="today">Today</option>
+          <option value="yesterday">Yesterday</option>
+          <option value="week">Last 7 days</option>
+          <option value="month">Last 30 days</option>
+          <option value="thisMonth">This month to date</option>
+          <option value="lastMonth">Previous month</option>
+          <option value="clear">Clear dates</option>
+        </select>
         <label>From <input type="date" id="historyFrom" max="9999-12-31"></label>
         <label>Through <input type="date" id="historyThrough" max="9999-12-31"></label>
       </div>
@@ -859,6 +961,25 @@ const historyWorkspace = (() => {
         : null
     localFilter()
   }
+  function setDates(key) {
+    if (!key || s.selectionView) return
+    const rows =
+      key === 'selection'
+        ? Array.from(s.selected, (id) => s.byId.get(id))
+        : s.focus
+          ? [current()]
+          : []
+    const range = commitGraph.dateRange(key, {
+      rows,
+      utc: model.preferences.effective.dates === 'utc',
+      role: s.refine?.role,
+    })
+    if (!range)
+      return toast('A commit has no usable date. Choose dates manually.')
+    document.getElementById('historyFrom').value = range.from
+    document.getElementById('historyThrough').value = range.through
+    readFilters()
+  }
   function personFilter(row, role) {
     const email = role === 'author' ? row.email : row.committerEmail
     const value = email || row[role]
@@ -901,8 +1022,8 @@ const historyWorkspace = (() => {
       <div id="historyMatches" role="group" aria-label="Matching commits" hidden></div>
       ${hint ? `<div class="history-hint">${icon('alert-circle')}${escape(hint)}</div>` : ''}
       ${s.checked ? `<div class="history-hint">${icon('shield-check')}<span>${escape(s.checked)}</span>${histIcon('hideChecks', 'Dismiss verification summary', 'x')}</div>` : ''}
-      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>PgUp PgDn</kbd> Page</span> <span><kbd>F3 / Shift F3</kbd> Next / previous match</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>S</kbd> Selected only</span> <span><kbd>${shortcutLabel('Z')}</kbd> Undo selection</span> <span><kbd>${shortcutLabel('C')}</kbd> Copy IDs</span> ${shortcutOwner('F') ? '' : `<span><kbd>${shortcutLabel('F')}</kbd> Search</span>`}${shortcutOwner('P') ? '' : `<span><kbd>${shortcutLabel('P')}</kbd> Go to</span>`} <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>Shift D</kbd> Compare with HEAD</span> <span><kbd>H</kbd> Go to HEAD</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
-      ${s.query ? `<div class="history-hint">${glyph('search')}<span>Filtered history · ${escape({ follow: 'with renames', code: 'code changes', grep: 'messages' }[s.filter] || s.filter)} · ${escape(s.query)}</span>${['path', 'follow'].includes(s.filter) ? histButton('follow', s.filter === 'path' ? 'Follow renames' : 'Exact path', 'history', 'quiet') : ''}${histButton('resetSearch', 'Clear', 'x', 'quiet')}</div>` : ''}
+      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>← →</kbd> Parent / child</span> <span><kbd>PgUp PgDn</kbd> Page</span> <span><kbd>F3 / Shift F3</kbd> Next / previous match</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>S</kbd> Selected only</span> <span><kbd>${shortcutLabel('Z')}</kbd> Undo selection</span> <span><kbd>${shortcutLabel('C')}</kbd> Copy IDs</span> ${shortcutOwner('F') ? '' : `<span><kbd>${shortcutLabel('F')}</kbd> Search</span>`}${shortcutOwner('P') ? '' : `<span><kbd>${shortcutLabel('P')}</kbd> Go to</span>`} <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>Shift D</kbd> Compare with HEAD</span> <span><kbd>H</kbd> Go to HEAD</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
+      ${s.query ? `<div class="history-hint">${glyph('search')}<span>Filtered history · ${escape({ follow: 'with renames', code: 'code changes', grep: 'messages' }[s.filter] || s.filter)} · ${escape(s.query)}</span>${['path', 'follow'].includes(s.filter) ? histButton('follow', s.filter === 'path' ? 'Follow renames' : 'Exact path', 'history', 'quiet') : ''}${!s.editor && !s.selectionView ? histButton('revealResult', 'Show in history', 'git-branch', 'quiet', 'title="Find this commit in the unfiltered graph. Back returns to these results."') : ''}${histButton('resetSearch', 'Clear', 'x', 'quiet')}</div>` : ''}
       <div id="comparePin"></div>
       <div id="historySplit" class="history-split ${s.expanded ? 'expanded' : ''} ${s.editor ? 'editing' : ''}">
         <section class="commit-list" aria-label="Commit graph"><div id="graphLabels" class="graph-labels"><span><button type="button" data-h="toggleVisible" role="checkbox" aria-checked="false"></button><span id="tracksLabel">Graph</span></span><span>${s.selectionView ? 'Selected commits' : 'Commit'}</span><span id="graphRole">Author</span><span id="graphDate">Date</span></div>
@@ -1108,7 +1229,7 @@ const historyWorkspace = (() => {
     const step = commitGraph.matchNavigation(s.matches, s.entries, s.focus)
     focusRow(step[direction], { focus, center: !!s.neighbors })
   }
-  function showNeighbors(show) {
+  function showNeighbors(show, target) {
     if (s.editor || s.query || s.selectionView || !s.matches?.length) return
     if (show) {
       if (s.neighbors) return
@@ -1127,6 +1248,7 @@ const historyWorkspace = (() => {
     s.expanded = false
     s.range = null
     filter()
+    if (target) return focusRow(target, { center: true })
     if (show) alignFocus(true)
     refresh({ focus: true })
     detailSoon()
@@ -1403,6 +1525,19 @@ const historyWorkspace = (() => {
     if (!el) return
     pinBar()
     const count = s.selected.size
+    const dates = document.getElementById('historyDates')
+    if (dates) {
+      dates.querySelector('[value=focused]').disabled = !s.focus
+      dates.querySelector('[value=selection]').disabled = !count
+    }
+    const reveal = document.querySelector('[data-h=revealResult]')
+    if (reveal) reveal.hidden = !s.focus
+    const rail = document.getElementById('railContext')
+    for (const button of rail.querySelectorAll('[data-h=compareRef]')) {
+      const blocked = !s.focus || button.dataset.id === s.focus
+      button.toggleAttribute('data-block', blocked)
+      if (button.disabled !== blocked && !model.busy) button.disabled = blocked
+    }
     // Keyboard inspection should not rescan every loaded row on each move.
     if (
       s.summary?.selection !== s.selected ||
@@ -1654,16 +1789,36 @@ const historyWorkspace = (() => {
     const subject = lines.shift() || '(no subject)'
     const body = lines.join('\n').trimStart()
     const boundary = atBoundary(row.id)
-    const parents = row.parents
-      .map((id, i) =>
-        boundary
-          ? '<code title="Parent outside the shallow history">' +
-            short(id) +
-            '</code>'
-          : `<button class="id-button" data-h="jump" data-id="${id}" title="Go to parent ${i + 1} · ${id}">${glyph('commit')}${short(id)}</button>`,
-      )
-      .join('')
     const children = s.children.get(row.id) || []
+    const related = (items, parent) => {
+      const kind = parent ? 'parents' : 'children'
+      const choose = items.length > 1 && !s.editor && !(parent && boundary)
+      const listed = choose ? items.slice(0, 2) : items.slice(0, 12)
+      const ids = listed
+        .map((item, i) => {
+          const id = parent ? item : item.id
+          if (parent && boundary)
+            return `<code title="Parent outside the shallow history">${short(id)}</code>`
+          const target = s.byId.get(id)
+          const hint = [
+            parent ? 'Go to parent ' + (i + 1) : 'Go to child',
+            target && rowSubject(target),
+            id,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+          return `<button class="id-button" data-h="relative" data-id="${id}" title="${escape(hint)}">${glyph('commit')}${short(id)}</button>`
+        })
+        .join('')
+      const extra = items.length - listed.length
+      const count = extra ? '+' + extra : ''
+      if (!choose) return ids + count
+      const label = parent ? 'Choose a parent · ←' : 'Choose a loaded child · →'
+      return (
+        ids +
+        `<button type="button" class="id-button" data-h="${kind}" aria-haspopup="menu" title="${label}" aria-label="${label}">${count}${glyph('fold')}</button>`
+      )
+    }
     const same =
       row.author === row.committer && row.email === row.committerEmail
     const person = (name, email, time, label, role) =>
@@ -1699,18 +1854,10 @@ const historyWorkspace = (() => {
         ${row.signature ? (model.repo.profile ? histButton('verify', 'Verify', '', 'quiet') : button('profile', 'Set up key', null, 'quiet mini')) : histButton('sign', 'Sign', 'fingerprint', 'quiet')}</div>
       <div class="object-meta">
         <div><span>Tree</span><code title="${row.tree}">${short(row.tree)}</code>${row.tree ? histIcon('copyTree', 'Copy tree ID', 'copy') + histButton('tree', 'Files', 'folder-open', 'quiet') : ''}</div>
-        <div><span>Parents</span><div class="id-list">${parents || 'None'}</div></div>
+        <div><span>Parents</span><div class="id-list">${related(row.parents, true) || 'None'}</div></div>
         ${
           children.length
-            ? `<div><span>Children</span><div class="id-list">${children
-                .slice(0, 12)
-                .map(
-                  (child) =>
-                    `<button class="id-button" data-h="jump" data-id="${child.id}" title="${escape(child.message)}">${glyph('commit')}${short(child.id)}</button>`,
-                )
-                .join(
-                  '',
-                )}${children.length > 12 ? ' +' + (children.length - 12) : ''}</div></div>`
+            ? `<div><span>Children</span><div class="id-list">${related(children, false)}</div></div>`
             : ''
         }
         ${row.flags.includes('mergetag') ? '<p class="hint">Includes an embedded signed merge tag.</p>' : ''}
@@ -1924,6 +2071,35 @@ const historyWorkspace = (() => {
     } else if (selectedOnly) render()
     s.expanded = false
     focusRow(id)
+  }
+  async function followRelative(id) {
+    if (s.editor) return jump(id)
+    if (s.entries.has(id)) {
+      s.expanded = false
+      return focusRow(id)
+    }
+    if (s.byId.has(id) && s.matches?.length && !s.query && !s.selectionView)
+      return showNeighbors(true, id)
+    await jump(id)
+    if (!model.error && model.page === 'history' && s.focus === id) enterGraph()
+  }
+  function follow(relation) {
+    const row = current()
+    if (s.editor || !row) return
+    const parent = relation === 'parents'
+    if (parent && atBoundary(row.id))
+      return toast('Parents are outside this shallow history.')
+    const ids = parent
+      ? row.parents
+      : (s.children.get(row.id) || []).map((child) => child.id)
+    if (!ids.length)
+      return toast(
+        parent
+          ? 'This commit has no parent.'
+          : 'No children in the loaded history.',
+      )
+    if (ids.length === 1) return followRelative(ids[0])
+    showRelativeMenu(s, relation, ids, followRelative)
   }
   function clearLocalFilters() {
     s.search = s.query
@@ -2147,6 +2323,12 @@ const historyWorkspace = (() => {
           { scope: button.dataset.id, query: '', filter: '' },
           button.dataset.ref,
         )
+      case 'compareRef': {
+        const base = button.dataset.id
+        if (!s.editor && row && base !== row.id)
+          return openFiles(false, { base, target: row.id, comparing: true })
+        break
+      }
       case 'tree':
         return finder('tree')
       case 'filters':
@@ -2207,6 +2389,7 @@ const historyWorkspace = (() => {
         if (s.matches?.length && !s.selectionView) return select(action)
         break
       case 'showContext':
+        if (s.query && !s.selectionView) return revealResult()
         if (s.matches?.length && !s.query && !s.selectionView && !s.neighbors)
           return showNeighbors(true)
         if (row && !s.editor) return jump(row.id)
@@ -2305,6 +2488,11 @@ const historyWorkspace = (() => {
         break
       case 'jump':
         return jump(button.dataset.id)
+      case 'relative':
+        return followRelative(button.dataset.id)
+      case 'parents':
+      case 'children':
+        return follow(action)
       case 'head':
         if (!s.data.head || s.editor) return
         if (s.byId.has(s.data.head)) return jump(s.data.head)
@@ -2340,6 +2528,8 @@ const historyWorkspace = (() => {
         break
       case 'resetSearch':
         return reload({ query: '', filter: '' })
+      case 'revealResult':
+        return revealResult()
       case 'searchMessages':
         return reload({ query: s.search.trim(), filter: 'grep' })
       case 'resolveCommit':
@@ -2388,7 +2578,9 @@ const historyWorkspace = (() => {
       case 'backEdit':
         historyEditor.endReview(s)
         inspector()
-        document.querySelector('#edit-operation')?.focus()
+        document
+          .querySelector('#edit-operation, #editForm [data-h="doneSubjects"]')
+          ?.focus()
         break
       case 'applyEdit':
         return run(
@@ -2461,6 +2653,11 @@ const historyWorkspace = (() => {
     switch (el.id) {
       case 'historyRole':
         return readFilters()
+      case 'historyDates': {
+        const preset = el.value
+        el.value = ''
+        return setDates(preset)
+      }
       case 'historyScope':
         return reload(
           { scope: el.value, query: '', filter: '' },
@@ -2631,6 +2828,8 @@ const historyWorkspace = (() => {
     }
     if (event.target.closest?.('input,select,textarea,[contenteditable]'))
       return false
+    const rail = event.target.closest?.('#railContext')
+    if (rail) return sourceKey(rail, event)
     const graph = event.target.id === 'graphViewport'
     if (graph && !s.editor && mod) {
       if (letter === 'z' || (letter === 'y' && !event.shiftKey)) {
@@ -2670,6 +2869,17 @@ const historyWorkspace = (() => {
       return true
     }
     if (mod || s.editor || s.expanded || !s.visible.length) return false
+    if (
+      graph &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+    ) {
+      if (!event.repeat)
+        follow(event.key === 'ArrowLeft' ? 'parents' : 'children')
+      return true
+    }
     if (
       event.target.id === 'graphViewport' &&
       (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))
@@ -2731,6 +2941,7 @@ const historyWorkspace = (() => {
     pasteSelection: () => select('paste'),
     render: renderWorkspace,
     header,
+    overview,
     sources,
     mount,
     click,

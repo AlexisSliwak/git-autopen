@@ -74,6 +74,39 @@ const commitComparison = (() => {
     })
     return { fields, incomplete }
   }
+  function displayValue(key, text) {
+    if (key === 'date' || key === 'committed') {
+      const date = commitGraph.timestamp(text)
+      if (date)
+        return formatBackupDate(date) + ' · original offset ' + text.slice(-5)
+    }
+    return (
+      text ||
+      (key === 'signature' || key === 'parents' || key === 'encoding'
+        ? 'None shown'
+        : '(empty)')
+    )
+  }
+  function fieldRow({ key, label, left, right, changed }) {
+    left = displayValue(key, left)
+    right = displayValue(key, right)
+    const span =
+      changed &&
+      key !== 'tree' &&
+      key !== 'parents' &&
+      diffViewer.changedSpan(left, right)
+    const cell = (text, end) => {
+      const content = span
+        ? escape(text.slice(0, span.start)) +
+          '<mark>' +
+          escape(text.slice(span.start, end)) +
+          '</mark>' +
+          escape(text.slice(end))
+        : escape(text)
+      return `<td><div dir="auto">${content}</div></td>`
+    }
+    return `<tr class="${changed ? 'different' : 'matching'}"><th scope="row">${label}</th>${cell(left, span?.leftEnd)}${cell(right, span?.rightEnd)}</tr>`
+  }
   function tipTable(left, right, comparison) {
     const { fields, incomplete } = tipFields(left, right)
     const changed = fields.filter((field) => field.changed).length
@@ -87,35 +120,43 @@ const commitComparison = (() => {
           : 'HEAD at comparison'
       return `<th scope="col">${name}<code>${escape(id)}</code></th>`
     }
-    const cell = (key, text) => {
-      if (key === 'date' || key === 'committed') {
-        const date = commitGraph.timestamp(text)
-        if (date)
-          text = formatBackupDate(date) + ' · original offset ' + text.slice(-5)
-      }
-      if (!text)
-        text =
-          key === 'signature' || key === 'parents' || key === 'encoding'
-            ? 'None shown'
-            : '(empty)'
-      return `<td><div dir="auto">${escape(text)}</div></td>`
-    }
-    const rows = fields
-      .map(
-        ({ key, label, left, right, changed }) =>
-          `<tr class="${changed ? 'different' : 'matching'}"><th scope="row">${label}</th>${cell(key, left)}${cell(key, right)}</tr>`,
-      )
-      .join('')
     return `<div class="tip-summary"><strong>${
       changed
         ? changed + (changed === 1 ? ' field differs' : ' fields differ')
         : 'The displayed fields match'
     }</strong>
-      ${changed && changed < fields.length ? '<label><input type="checkbox" id="showMatchingTips"> Show matching fields</label>' : ''}</div>
+      <span id="tipCopyStatus" role="status"></span>
+      ${changed && changed < fields.length ? '<label><input type="checkbox" id="showMatchingTips"> Show matching fields</label>' : ''}
+      <button class="button mini" id="copyTipFields" type="button">${icon('copy')}Copy shown fields</button></div>
       ${incomplete ? '<p class="tip-warning">Some fields are shortened or could not be displayed fully. Check the original commits before deciding.</p>' : ''}
       <table aria-label="Commit fields" class="${changed ? 'changes-only' : ''}">
       <thead><tr><th scope="col">Field</th>${heading(left)}${heading(right)}</tr></thead>
-      <tbody>${rows}</tbody></table>`
+      <tbody>${fields.map(fieldRow).join('')}</tbody></table>`
+  }
+  // Copy the same excerpts, date formatting and warnings the reader sees.
+  function shownFields(section) {
+    const table = section.querySelector('table')
+    const lines = [...table.querySelectorAll('thead code')].map(
+      (id) => id.parentElement.firstChild.textContent + ' · ' + id.textContent,
+    )
+    const warning = section.querySelector('.tip-warning')
+    if (warning) lines.push(warning.textContent)
+    const changed = table.classList.contains('changes-only')
+    for (const row of table.tBodies[0].rows) {
+      if (changed && row.classList.contains('matching')) continue
+      const [label, left, right] = Array.from(
+        row.cells,
+        (cell) => cell.textContent,
+      )
+      const indent = (value) => value.replace(/\n/g, '\n    ')
+      lines.push(
+        '',
+        label,
+        '  Left  · ' + indent(left),
+        '  Right · ' + indent(right),
+      )
+    }
+    return lines.join('\n')
   }
   async function compareDetails(comparison) {
     if (
@@ -149,12 +190,35 @@ const commitComparison = (() => {
       )
       if (!dialog.open || !dialog.isConnected) return
       section.innerHTML = tipTable(left, right, comparison)
+      // Reveal a late edit inside each scrollable value without scrolling
+      // the whole dialog past its heading.
+      for (const mark of section.querySelectorAll('td mark')) {
+        const value = mark.parentElement
+        if (mark.offsetTop > value.clientHeight / 2)
+          value.scrollTop = mark.offsetTop - value.clientHeight / 2
+      }
+      const status = section.querySelector('#tipCopyStatus')
+      const copy = section.querySelector('#copyTipFields')
+      copy.onclick = async () => {
+        if (copy.ariaDisabled === 'true') return
+        copy.ariaDisabled = 'true'
+        try {
+          await api.copy(shownFields(section))
+          status.textContent = 'Fields copied.'
+        } catch (error) {
+          status.textContent = error.message
+        } finally {
+          copy.ariaDisabled = 'false'
+        }
+      }
       const toggle = section.querySelector('#showMatchingTips')
       if (toggle)
-        toggle.onchange = () =>
+        toggle.onchange = () => {
+          status.textContent = ''
           section
             .querySelector('table')
             .classList.toggle('changes-only', !toggle.checked)
+        }
     } catch (error) {
       if (dialog.open && dialog.isConnected) section.textContent = error.message
     } finally {

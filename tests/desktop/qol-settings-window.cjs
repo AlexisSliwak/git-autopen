@@ -28,6 +28,26 @@ async function afterDownloadFailure({
   await click('[data-section=updates]')
   await text('did not match')
   await text('Retry download')
+  await click('[data-action=updateLog]')
+  await expect('document.activeElement.id === "diagnosticAction"')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.value, document.querySelector("#diagnosticOutcome").value, document.querySelector("#diagnosticLaunch").checked]',
+    ),
+    ['@updates', '', true],
+  )
+  const updates = await js(
+    'document.querySelector(".diagnostic-log").textContent',
+  )
+  assert.match(updates, /  check  complete/)
+  assert.match(updates, /  download  failed/)
+  assert.ok(
+    updates.split('\n').every((event) => /  (check|download)  /.test(event)),
+  )
+  await fits()
+  await screenshot('update-activity')
+  await click('[data-section=updates]')
+  await text('Retry download')
 }
 
 async function exercise({
@@ -128,9 +148,36 @@ async function exercise({
   const build = await js('document.querySelector("#supportBuild").textContent')
   assert.match(build, /^Git Autopen Stable v[\d.]+ · Update channel Nightly$/)
   assert.equal(clipboardText(), build + '\n\n' + shown)
+  const eventSearch = 'document.querySelector("#diagnosticQuery")'
+  await js(eventSearch + '.focus()')
+  await fill('#diagnosticQuery', '<img src=x>')
+  await text('No matching events')
+  assert.ok(
+    await js(
+      '!document.querySelector("#diagnosticReport img") && document.querySelector("[data-action=copyLog]").disabled',
+    ),
+  )
+  await click('[data-action=copySupport]')
+  await expect(
+    'document.querySelector("#toast").innerText.includes("Support summary copied")',
+  )
+  assert.equal(clipboardText(), build)
+  await key('Escape')
+  assert.equal(await js(eventSearch + '.value'), '')
+  assert.equal(await js(log), shown)
+  const query = 'DOWN ' + shown.slice(0, 10)
+  await fill('#diagnosticQuery', query)
+  assert.equal(await js(log), shown)
+  assert.ok(await js('!document.querySelector(".diagnostic-context")'))
   await click('[data-action=refreshLog]')
   await settled()
+  assert.equal(await js(eventSearch + '.value'), query)
   assert.equal(await js(log), shown)
+  await click('[data-action=copyLog]')
+  await settled()
+  assert.equal(clipboardText(), shown)
+  assert.equal(await js(eventSearch + '.value'), query)
+  await fill('#diagnosticQuery', '')
   await js('document.querySelector(".diagnostic-log").focus()')
   await fits()
   await screenshot('filtered-diagnostics')
@@ -154,6 +201,21 @@ async function exercise({
     await js('!document.querySelector("[data-action=copyLog]").disabled'),
   )
   assert.equal(await js('document.activeElement.id'), 'diagnosticAction')
+  await find('filter events')
+  await key('Enter')
+  await expect('document.activeElement.id === "diagnosticQuery"')
+  await fill('#diagnosticQuery', 'DOWNload')
+  await text('Latest matching failure')
+  assert.equal(await js(log), attempts)
+  await click('[data-action=copyLog]')
+  await settled()
+  assert.equal(clipboardText(), attempts)
+  await click('[data-failed-action=download]')
+  assert.equal(await js(eventSearch + '.value'), 'DOWNload')
+  assert.equal(await js(log), shown)
+  await click('[data-action=clearLogFilters]')
+  assert.equal(await js(eventSearch + '.value'), '')
+  await fits()
   await find('UTC')
   assert.equal(
     await js('document.querySelectorAll("[data-setting-index]").length'),
@@ -167,6 +229,25 @@ async function exercise({
   await expect(
     'document.activeElement.dataset.option === "dates" && document.activeElement.dataset.scope === "project"',
   )
+  await expect(
+    'document.querySelector("#settingPosition").textContent==="2 of 2"',
+  )
+  await js(
+    'document.querySelector("main").scrollTop = document.querySelector("main").scrollHeight',
+  )
+  await expect(`document.querySelector('#settingsTrail bdi').textContent === 'UTC' &&
+    document.querySelector('#settingsReturn').getBoundingClientRect().top >= document.querySelector('.topbar').getBoundingClientRect().bottom &&
+    document.querySelector('[data-setting-step=next]').getBoundingClientRect().bottom <= innerHeight`)
+  await screenshot('settings-project-search')
+  await key('F3')
+  await expect(
+    'document.activeElement.matches("select[data-option=dates][data-scope=global]")',
+  )
+  await key('F3', false, true)
+  await expect(
+    'document.activeElement.matches("select[data-option=dates][data-scope=project]")',
+  )
+  await fits()
   await click('#settingsReturn')
   await expect(
     'document.querySelector("#settingsQuery").value === "UTC" && document.activeElement.dataset.settingIndex === "1"',
@@ -238,6 +319,26 @@ async function exercise({
   await expect(
     'document.activeElement.matches("select[data-option=density][data-scope=global]")',
   )
+  await click('[data-setting-step=previous]')
+  await expect(
+    'document.activeElement.dataset.binding==="pick" && document.activeElement.ariaPressed==="false"',
+  )
+  await expect(
+    'document.querySelector("#settingPosition").textContent==="5 of 5"',
+  )
+  await js("window.autopen.preferences('global', 'notify', true)")
+  await expect(
+    'document.querySelector("#settingPosition").textContent==="4 of 4" && document.activeElement.dataset.binding==="pick"',
+  )
+  await js("window.autopen.preferences('global', 'notify', false)")
+  await expect(
+    'document.querySelector("#settingPosition").textContent==="5 of 5"',
+  )
+  await click('[data-setting-step=next]')
+  await expect(
+    'document.activeElement.matches("select[data-option=density][data-scope=global]")',
+  )
+  await screenshot('settings-next')
   await find('customized project')
   await key('Enter')
   await expect(
@@ -268,6 +369,9 @@ async function exercise({
   )
   await text('Using global settings')
   assert.deepEqual((await preferences()).overrides, {})
+  await expect(
+    'document.querySelector("#settingPosition").textContent==="0 matches left" && document.querySelector("[data-setting-step=next]").ariaDisabled==="true"',
+  )
   await click('#settingsReturn')
   await expect(
     'document.activeElement.id === "settingsQuery" && document.activeElement.value === "customized project" && !document.querySelector("[data-setting-index]")',
@@ -298,7 +402,19 @@ async function exercise({
   await text('Manual checks only')
   await text('notifications off')
   await text('bytes')
+  await js("window.autopen.preferences('global', 'notify', true)")
+  await expect(
+    'document.querySelector("#notifyState").textContent==="Paused" && document.activeElement.dataset.switch==="autoDownload"',
+  )
+  await js("window.autopen.preferences('global', 'notify', false)")
+  await expect('document.querySelector("#notifyState").textContent===""')
+  await find('automatically')
+  await key('Enter')
+  await expect('document.activeElement.dataset.switch === "autoCheck"')
   await click('#updateStatus summary')
+  await key('F3')
+  await expect('document.activeElement.dataset.switch === "autoDownload"')
+  assert.ok(await js('document.querySelector("#updateStatus details").open'))
   await click('[data-action=copyDigest]')
   await expect(
     'document.querySelector("#toast").innerText.includes("SHA-256 copied")',
@@ -333,6 +449,23 @@ async function exercise({
   await expect(
     'document.querySelector("#notesCount").textContent.startsWith("2 of ")',
   )
+  const noteMatch = () =>
+    js(
+      '[document.querySelector("#notesCount").textContent, document.querySelector("#notesText mark")?.previousSibling?.textContent]',
+    )
+  const second = await noteMatch()
+  await click('#switchNotes')
+  await js('document.querySelector("#notesText").focus()')
+  await key('F3')
+  await key('F3')
+  const third = await noteMatch()
+  assert.match(third[0], /^3 of /)
+  await click('#switchNotes')
+  assert.deepEqual(await noteMatch(), second)
+  await click('#switchNotes')
+  assert.deepEqual(await noteMatch(), third)
+  await click('#switchNotes')
+  await js('document.querySelector("#notesFind").focus()')
   await key('Enter', false, true)
   await expect(
     'document.querySelector("#notesCount").textContent.startsWith("1 of ")',
@@ -372,6 +505,7 @@ async function exercise({
   await expect(`document.querySelector('#notesVersion').textContent.includes('Stable') &&
     !document.querySelector('#notesOffer').textContent &&
     document.querySelector('#switchNotes').hidden`)
+  assert.match((await noteMatch())[0], /^1 of /)
   await click('[data-action=closeNotes]')
   await js("window.autopen.preferences('global', 'channel', 'nightly')")
   await expect(
@@ -440,6 +574,23 @@ async function exercise({
       '[...document.querySelectorAll("[data-binding]")].filter(b => b.getClientRects().length).map(b=>b.dataset.binding)',
     )
   assert.deepEqual(await visibleBindings(), ['pick'])
+  await select('shortcutFilter', 'reassigned')
+  assert.deepEqual(await visibleBindings(), ['pick'])
+  await click('[data-action=copyShortcuts]')
+  await expect(
+    'document.querySelector("#toast").innerText.includes("Shortcuts copied")',
+  )
+  const modifier = process.platform === 'darwin' ? '⌘' : 'Ctrl'
+  assert.equal(clipboardText(), modifier + ' K\tOpen repository')
+  await select('shortcutFilter', '')
+  await click('[data-action=copyShortcuts]')
+  await expect(
+    'document.querySelector("#toast").innerText.includes("Shortcuts copied")',
+  )
+  assert.ok(clipboardText().includes(modifier + ' P\tGo to'))
+  assert.ok(!clipboardText().includes('Actions'))
+  await select('shortcutFilter', 'customized')
+  await fits()
   await text('Clear this shortcut to restore Actions.')
   await click('[data-builtin=K] [data-show-binding=pick]')
   await expect(

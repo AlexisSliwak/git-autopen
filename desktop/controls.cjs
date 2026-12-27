@@ -370,6 +370,9 @@ class Controls {
     handle('pinRecent', (dir, pinned) =>
       this.session.pinRecent(win(), this.sessionRepository(), dir, pinned),
     )
+    handle('movePin', (dir, position) =>
+      this.session.movePin(win(), this.sessionRepository(), dir, position),
+    )
     handle('labelRecent', (dir, label) =>
       this.session.labelRecent(win(), this.sessionRepository(), dir, label),
     )

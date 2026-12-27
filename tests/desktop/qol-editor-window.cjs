@@ -79,7 +79,96 @@ async function composeSquash({ js, click, fill, changed, expect, fits, shot }) {
   await toggleTail(4)
 }
 
+async function subjects({ js, click, fill, expect, fits, shot }) {
+  await click('[data-h=editSubjects]')
+  await expect(
+    'document.activeElement.id === "subject-0" && document.querySelectorAll("[data-subject-index]").length === 4',
+  )
+  const title = await js('document.activeElement.value')
+  assert.match(title, /^Snap timeline ticks/)
+  const first = 'Retitle <marker> & 📝'
+  await fill('#subject-0', first)
+  await js('document.activeElement.setSelectionRange(1, 5, "backward")')
+  assert.ok(await press(js, 'F1'))
+  await expect(
+    'document.querySelector("#helpTopic").selectedOptions[0].textContent === "Edit messages, people and dates"',
+  )
+  assert.ok(await press(js, 'f', { [primary]: true }))
+  await fill('#helpQuery', 'edit shown subjects')
+  await expect(
+    'document.querySelector("#helpText mark").textContent.toLowerCase() === "edit"',
+  )
+  await click('#helpReturn')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.id, document.activeElement.selectionStart, document.activeElement.selectionEnd, document.activeElement.selectionDirection]',
+    ),
+    ['subject-0', 1, 5, 'backward'],
+  )
+  assert.ok(await press(js, 'Enter'))
+  await expect(
+    'document.activeElement.id === "subject-1" && document.activeElement.selectionEnd === document.activeElement.value.length',
+  )
+  await fill('#subject-1', 'Reword second')
+  assert.ok(await press(js, 'Enter', { shiftKey: true }))
+  await expect('document.activeElement.id === "subject-0"')
+  await fits()
+  await shot('edit-subjects')
+  assert.ok(await press(js, 'Enter', { [primary]: true }))
+  await expect('!!document.querySelector(".edit-review")')
+  const after = await js(
+    '[...document.querySelectorAll(".change-set > div + div pre")].map(el => el.textContent)',
+  )
+  assert.ok(
+    after.some(
+      (text) =>
+        text.startsWith(first + '\n\nKeep markers') &&
+        text.endsWith('\n\nRefs: #148\n'),
+    ),
+  )
+  assert.ok(after.some((text) => text.startsWith('Reword second\n')))
+  await click('[data-h=backEdit]')
+  await expect('!!document.querySelector("#subject-0")')
+  assert.equal(await js('document.querySelector("#subject-0").value'), first)
+  await click('[data-h=resetSubject][data-index="0"]')
+  assert.equal(await js('document.activeElement.value'), title)
+  await click('[data-h=resetSubject][data-index="1"]')
+  await click('[data-h=doneSubjects]')
+  await expect(
+    'document.activeElement.dataset.h === "editSubjects" && !document.querySelector("[data-h=nextOverride]")',
+  )
+  await click('[data-h=browseScope]')
+  await fill('#scopeFind', 'timeline ticks')
+  await click('[data-h=editShownSubjects]')
+  await expect(
+    'document.activeElement.id === "subject-0" && document.querySelectorAll("[data-subject-index]").length === 1',
+  )
+  await fill('#subject-0', first)
+  await findHere(js, '#subject-0', 'scopeFind')
+  assert.equal(await js('document.activeElement.value'), 'timeline ticks')
+  await fill('#scopeFind', 'retitle <MARKER>')
+  assert.equal(
+    await js('document.querySelector("#scopeResults small")?.textContent'),
+    'Draft · ' + first,
+  )
+  await click('[data-h=editShownSubjects]')
+  await expect('document.activeElement.id === "subject-0"')
+  assert.equal(await js('document.activeElement.value'), first)
+  await click('.subject-entry [data-h=chooseScope]')
+  await expect(
+    'document.querySelector("#edit-message")?.value.includes("Refs: #148")',
+  )
+  assert.ok(
+    await js(
+      `document.querySelector("#edit-message").value.startsWith(${JSON.stringify(first)})`,
+    ),
+  )
+  await click('[data-h=removeOverride]')
+  await expect('document.querySelector("#edit-scope")?.value === "all"')
+}
+
 async function batch({ js, click, fill, changed, expect, fits, shot }) {
+  await subjects({ js, click, fill, expect, fits, shot })
   await composeSquash({ js, click, fill, changed, expect, fits, shot })
   const ids = () =>
     js(
@@ -161,6 +250,18 @@ async function batch({ js, click, fill, changed, expect, fits, shot }) {
   )
   await changed('#edit-operation', 'edit')
   assert.equal(await js('document.querySelector("#edit-message").value'), value)
+  await click('[data-action=findActions]')
+  await fill('#jumpQuery', 'View current draft')
+  await expect('!!document.querySelector("#jump-0 [data-pick]")')
+  await click('#jump-0 [data-pick]')
+  await expect(
+    'document.querySelector("#draftPreview").open && document.querySelector(".draft-details").innerText.includes("Unused combined message")',
+  )
+  await fill('#draftFind', 'Squash only')
+  await expect(
+    'document.querySelector(".draft-details mark")?.textContent === "Squash only"',
+  )
+  await click('[data-draft-close]')
   await findHere(js, '#edit-message', 'scopeFind')
   await changed('#scopeKind', 'overrides')
   await expect(
@@ -251,6 +352,17 @@ async function review({ js, click, fill, changed, expect, fits, shot }) {
     js('document.querySelectorAll(".impact-list article").length')
   const all = await count()
   assert.ok(all >= 4)
+  await changed('#impactKind', 'messages')
+  await fill('#impactFind', 'batch: ')
+  await changed('#impactSide', 'after')
+  assert.equal(await count(), 4)
+  await changed('#impactSide', 'before')
+  assert.equal(await count(), 0)
+  await expect(
+    'document.querySelector("#applyScope").innerText.includes("Apply all edits")',
+  )
+  await click('[data-h=clearImpacts]')
+  assert.equal(await js('document.querySelector("#impactSide").value'), 'all')
   await changed('#impactKind', 'messages')
   await fill('#impactFind', 'TImeline tICKs')
   await findHere(js, '.edit-review h2', 'impactFind')

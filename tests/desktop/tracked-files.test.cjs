@@ -1,7 +1,11 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { trackedFiles } = require('../../desktop/history.cjs')
-const { filter } = require('../../desktop/renderer/tracked-files.js')
+const {
+  filter,
+  selection,
+  copyText,
+} = require('../../desktop/renderer/tracked-files.js')
 
 const read = (fields) =>
   trackedFiles({
@@ -16,6 +20,45 @@ const rename = [
   '"old.txt" → "tést.txt"',
 ]
 const filler = (n) => Array(n).fill(rename).flat()
+
+test('tracked selection spans pages, filters by row identity and copies in Git order', async () => {
+  const { rows } = await read([
+    '0',
+    ...filler(50),
+    'conflict',
+    'Unmerged',
+    '"conflict"',
+  ])
+  const picked = selection()
+  picked.toggle(rows, 27, true)
+  picked.toggle(rows, 23, true, true)
+  assert.deepEqual(picked.items(rows), rows.slice(23, 28))
+  assert.equal(picked.has(rows[0]), false)
+  assert.equal(picked.has(rows[27]), true)
+  const conflicts = filter(rows, '', 'conflict')
+  picked.resetAnchor()
+  picked.toggle(conflicts, 0, true, true)
+  assert.equal(picked.items(rows).length, 6)
+  assert.equal(picked.items(conflicts).length, 1)
+  picked.all(rows.slice(0, 25), false)
+  assert.deepEqual(picked.items(rows), [...rows.slice(25, 28), ...conflicts])
+  assert.equal(
+    copyText([rows[25], ...conflicts]),
+    'Staged rename, unstaged modification · "old.txt" → "tést.txt"\nUnmerged · "conflict"',
+  )
+  picked.all(rows, true)
+  assert.equal(picked.items(rows).length, 51)
+  picked.clear()
+  assert.equal(picked.items(rows).length, 0)
+  picked.toggle(rows, 50, true, true)
+  assert.deepEqual(picked.items(rows), conflicts)
+})
+
+test('a large tracked selection cannot silently truncate a copied summary', () => {
+  const row = { label: 'x', paths: 'a'.repeat(8187) }
+  assert.equal(copyText(Array(256).fill(row)).length, 2 * 1024 * 1024 - 1)
+  assert.throws(() => copyText(Array(257).fill(row)), /fewer/i)
+})
 
 test('tracked file reads are bounded and validate scope, text and complete frames', async () => {
   assert.deepEqual(await read(['0']), { more: false, rows: [] })

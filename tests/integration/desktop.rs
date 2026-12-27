@@ -435,13 +435,25 @@ fn electron_history_explores_compares_edits_and_verifies_ssh() {
         .checked("add timeline grid");
     let tip = c.rev_parse("HEAD");
     let final_tree = c.rev_parse("HEAD^{tree}");
-    window(&c)
-        .env("AUTOPEN_TEST_HISTORY", "browse")
-        .env("AUTOPEN_TEST_DATA", c.root.join("browse-session"))
-        .env_remove("AUTOPEN_TEST_SCREENSHOT")
-        .checked("browse snapshots, compare files and preview batch edits");
-    assert_eq!(c.rev_parse("HEAD"), tip);
-    assert!(c.backup_refs().is_empty());
+    // Start each read workflow with its own session and check for unexpected
+    // writes before another scenario can change the evidence.
+    for (scenario, description) in [
+        ("browse", "navigate the graph and compare refs"),
+        ("find", "browse snapshots and trace lines"),
+        ("batch", "preview batch edits and navigate the commit menu"),
+        ("diff", "compare and search changed files"),
+    ] {
+        window(&c)
+            .env("AUTOPEN_TEST_HISTORY", scenario)
+            .env(
+                "AUTOPEN_TEST_DATA",
+                c.root.join(format!("{scenario}-session")),
+            )
+            .env_remove("AUTOPEN_TEST_SCREENSHOT")
+            .checked(description);
+        assert_eq!(c.rev_parse("HEAD"), tip);
+        assert!(c.backup_refs().is_empty());
+    }
     window(&c)
         .env("AUTOPEN_TEST_HISTORY", "write")
         .env("AUTOPEN_TEST_SSH_PUB", picked.with_extension("pub"))

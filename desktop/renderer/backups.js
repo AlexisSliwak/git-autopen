@@ -15,6 +15,8 @@ const backupList = (() => {
     from = '',
     through = '',
     latest = false,
+    distinct = false,
+    prior,
     expanded = false,
     start = 0
   function parse({ ref, tip }, index) {
@@ -42,10 +44,10 @@ const backupList = (() => {
   }
   function filter(rows, value, branch, offset, options = {}) {
     const terms = value.trim().toLowerCase().split(/\s+/)
-    const { from, through, latest, utc } = options
+    const { from, through, latest, distinct, utc } = options
     const begin = from ? midnight(from, utc) : -Infinity
     const end = through ? midnight(through, utc, true) : Infinity
-    const seen = latest && new Set()
+    const seen = (latest || distinct) && new Set()
     let undated = 0
     const matched = rows.filter((row) => {
       if (
@@ -62,8 +64,9 @@ const backupList = (() => {
         if (!(seconds >= begin && seconds < end)) return false
       }
       if (seen) {
-        if (seen.has(row.branch)) return false
-        seen.add(row.branch)
+        const key = latest ? row.branch : row.branch + '\0' + row.tip
+        if (seen.has(key)) return false
+        seen.add(key)
       }
       return true
     })
@@ -83,31 +86,40 @@ const backupList = (() => {
     source = records = undefined
     pinned = inspected = undefined
     query = from = through = ''
-    current = latest = expanded = false
+    current = latest = distinct = expanded = false
+    prior = undefined
     start = 0
   }
   function matches(entry, saved) {
     return !!saved && entry.ref === saved.ref && entry.tip === saved.tip
   }
   function previousTip(rows, saved) {
-    const selected = rows.find((entry) => matches(entry, saved))
+    return adjacentTip(rows, saved, 1)
+  }
+  function nextTip(rows, saved) {
+    return adjacentTip(rows, saved, -1)
+  }
+  function adjacentTip(rows, saved, step) {
+    const index = rows.findIndex((entry) => matches(entry, saved))
+    const selected = rows[index]
     if (!selected?.nanos || !selected.branch) return
     // Undo and redo can save the same tip several times. A date tie alone
     // cannot establish which save came first.
-    let previous
-    for (const entry of rows) {
-      if (previous && entry.nanos < previous.nanos) break
+    let adjacent
+    for (let i = index + step; i >= 0 && i < rows.length; i += step) {
+      const entry = rows[i]
+      if (adjacent && entry.nanos !== adjacent.nanos) break
       if (
         entry.branch !== selected.branch ||
         !entry.nanos ||
-        entry.nanos >= selected.nanos ||
+        entry.nanos === selected.nanos ||
         entry.tip === selected.tip
       )
         continue
-      if (previous && entry.tip !== previous.tip) return
-      previous ??= entry
+      if (adjacent && entry.tip !== adjacent.tip) return
+      adjacent ??= entry
     }
-    return previous
+    return adjacent
   }
   function pin(index) {
     const entry = model.backups[index]
@@ -187,10 +199,12 @@ const backupList = (() => {
     if (inspected.error) return `<p role="alert">${escape(inspected.error)}</p>`
     const { author, email, date, message, clipped } = inspected
     const previous = previousTip(records, inspected)
+    const next = nextTip(records, inspected)
     return `<p><bdi>${escape(author)} &lt;${escape(email)}&gt;</bdi>${date ? ' · ' + escape(formatBackupDate(date)) : ''}</p>
       <pre dir="auto">${escape(message || '(no message)')}</pre>
       ${clipped ? '<p>This preview may be incomplete. Browse the backup for commit details.</p>' : ''}
-      ${previous ? `<div class="backup-previous"><span>Previous distinct tip on this branch · <code title="${escape(previous.ref)}">${escape(previous.tip.slice(0, 12))}</code> · ${escape(formatBackupDate(new Date(Number(previous.nanos / 1000000n))))}</span>${button('comparePreviousBackup', 'Compare previous tip', 'history', 'mini')}</div>` : ''}`
+      ${previous ? `<div class="backup-previous"><span>Previous distinct tip on this branch · <code title="${escape(previous.ref)}">${escape(previous.tip.slice(0, 12))}</code> · ${escape(formatBackupDate(new Date(Number(previous.nanos / 1000000n))))}</span>${button('comparePreviousBackup', 'Compare previous tip', 'history', 'mini')}</div>` : ''}
+      ${previous || next ? `<div class="backup-step">${previous ? button('olderBackup', 'Older tip', null, 'mini quiet') : ''}${next ? button('newerBackup', 'Newer tip', null, 'mini quiet') : ''}</div>` : ''}`
   }
   function row({ ref, tip, index, branch, nanos }) {
     const date = nanos
@@ -235,11 +249,12 @@ const backupList = (() => {
       from,
       through,
       latest,
+      distinct,
       utc,
     })
     start = offset
     const end = start + items.length
-    const showClear = query || current || from || through || latest
+    const showClear = query || current || from || through || latest || distinct
     const suggestion =
       from && through && midnight(from, utc) > midnight(through, utc)
         ? 'Choose an end date on or after the start date.'
@@ -252,6 +267,7 @@ const backupList = (() => {
     return `${pinned ? `<div class="backup-pin">${glyph('pin')}<span>Compare from <bdi>${escape(pinned.branch || pinned.ref)}</bdi> · <code>${escape(pinned.tip.slice(0, 12))}</code></span>${button('showPinnedBackup', 'Show pin', null, 'mini quiet')}${button('unpinBackup', 'Clear pin', 'x', 'mini quiet')}</div>` : ''}
     <div class="backup-count"><span role="status">${countText}${undated ? ' · ' + undated + ' undated hidden' : ''}</span>
       ${showClear ? button('clearBackups', 'Clear filters', null, 'mini quiet') : ''}
+      ${prior ? button('restoreBackupFilters', 'Back to results', 'history', 'mini quiet') : ''}
       ${
         count > pageSize
           ? `<span class="grow"></span><button class="button mini" data-action="prevBackups" ${start ? '' : 'disabled data-block'}>Previous</button>
@@ -265,7 +281,7 @@ const backupList = (() => {
       }`
   }
   function filterLabel() {
-    const active = [from, through, latest].filter(Boolean).length
+    const active = [from, through, latest, distinct].filter(Boolean).length
     return active ? 'Filters · ' + active : 'Filters'
   }
   function toggleFilters() {
@@ -304,6 +320,7 @@ const backupList = (() => {
       <label>Through <input type="date" id="backupThrough" value="${escape(through)}"></label>
       <span>${model.preferences?.effective.dates === 'utc' ? 'UTC' : 'Local'} dates</span>
       <label class="current-backups"><input type="checkbox" id="latestBackup" ${latest ? 'checked' : ''}> Latest per branch</label>
+      <label class="current-backups" title="Show one matching save of each commit on each branch"><input type="checkbox" id="distinctBackups" ${distinct ? 'checked' : ''}> Distinct tips</label>
     </div><div id="backupResults">${contentRows()}</div>`
   }
   function update(step = 0, offset = 0) {
@@ -314,6 +331,7 @@ const backupList = (() => {
     from = document.querySelector('#backupFrom').value
     through = document.querySelector('#backupThrough').value
     latest = document.querySelector('#latestBackup').checked
+    distinct = document.querySelector('#distinctBackups').checked
     document.querySelector('[data-action=backupFilters] span').textContent =
       filterLabel()
     start = step ? Math.max(0, start + step * pageSize) : offset
@@ -328,24 +346,68 @@ const backupList = (() => {
       box.scrollIntoView({ block: 'start' })
     }
   }
-  function clearFilters(offset = 0) {
-    const input = document.querySelector('#backupQuery')
-    input.value = ''
-    const check = document.querySelector('#currentBackups')
-    if (check) check.checked = false
-    document.querySelector('#backupFrom').value = ''
-    document.querySelector('#backupThrough').value = ''
-    document.querySelector('#latestBackup').checked = false
-    update(0, offset)
+  function filterChanged(target) {
+    prior = undefined
+    if (target.id === 'latestBackup' && target.checked)
+      document.querySelector('#distinctBackups').checked = false
+    if (target.id === 'distinctBackups' && target.checked)
+      document.querySelector('#latestBackup').checked = false
+    update()
   }
-  function locate(saved) {
+  function setFilters(saved = {}) {
+    document.querySelector('#backupQuery').value = saved.query || ''
+    const check = document.querySelector('#currentBackups')
+    if (check) check.checked = !!saved.current
+    document.querySelector('#backupFrom').value = saved.from || ''
+    document.querySelector('#backupThrough').value = saved.through || ''
+    document.querySelector('#latestBackup').checked = !!saved.latest
+    document.querySelector('#distinctBackups').checked = !!saved.distinct
+    update(0, saved.start || 0)
+  }
+  function restoreFilters() {
+    if (!prior) return
+    const saved = prior
+    prior = undefined
+    inspected = records.some((row) => matches(row, saved.inspected))
+      ? saved.inspected
+      : undefined
+    setFilters(saved)
+    const control = document.querySelector(
+      '[data-action=inspectBackup][aria-expanded=true]',
+    )
+    ;(control || document.querySelector('#backupQuery')).focus()
+  }
+  function locate(saved, showDetails = false) {
     const position = records?.findIndex((row) => matches(row, saved)) ?? -1
     if (position < 0) {
       toast('The backup is missing or its tip changed. Check the saved refs.')
       return
     }
-    clearFilters(position - (position % pageSize))
+    const offset = position - (position % pageSize)
+    if (
+      !prior &&
+      (showDetails ||
+        start !== offset ||
+        query ||
+        current ||
+        from ||
+        through ||
+        latest ||
+        distinct)
+    )
+      prior = {
+        query,
+        current,
+        from,
+        through,
+        latest,
+        distinct,
+        start,
+        inspected: inspected?.loading ? undefined : inspected,
+      }
+    setFilters({ start: offset })
     const row = records[position]
+    if (showDetails && !matches(row, inspected)) inspect(row.index)
     const control = document.querySelector(
       `[data-action=inspectBackup][data-index="${row.index}"]`,
     )
@@ -409,8 +471,13 @@ const backupList = (() => {
     showPin: () => locate(pinned),
     view,
     update,
+    filterChanged,
+    restoreFilters,
+    older: () => locate(previousTip(records, inspected), true),
+    newer: () => locate(nextTip(records, inspected), true),
     clear() {
-      clearFilters()
+      prior = undefined
+      setFilters()
       document.querySelector('#backupQuery').focus()
     },
     sorted,
@@ -422,6 +489,7 @@ const backupList = (() => {
     inspect,
     matches,
     previousTip,
+    nextTip,
   }
 })()
 

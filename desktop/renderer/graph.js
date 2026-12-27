@@ -93,10 +93,9 @@ const commitGraph = (() => {
   }
   // Stage every page before publishing. A failed or canceled search leaves
   // the original snapshot, loaded rows and selection together.
-  async function morePages(data, request, read, find) {
+  async function morePages(data, request, read, find, limit = find ? 10 : 1) {
     let page = data
     const added = []
-    const limit = find ? 10 : 1
     for (let i = 0; i < limit && page.more; i++) {
       page = await read({
         ...request,
@@ -111,6 +110,31 @@ const commitGraph = (() => {
       if (find?.(page.rows, added)) break
     }
     return { ...page, rows: data.rows.concat(added) }
+  }
+  // A Git search has its own snapshot. Locate the exact result in a fresh
+  // unfiltered walk, bounded to the same ten pages a session can remember.
+  async function locateCommit({ scope, order }, id, read) {
+    const request = {
+      scope,
+      order,
+      filter: '',
+      query: '',
+      offset: 0,
+      snapshot: '',
+    }
+    const hit = (rows) => rows.some((row) => row.id === id)
+    let data = await read(request)
+    if (hit(data.rows)) return { scope, data }
+    if (data.more) {
+      data = await morePages(data, request, read, hit, 9)
+      if (hit(data.rows)) return { scope, data }
+    }
+    data = await read({ ...request, scope: id })
+    if (data.rows[0]?.id !== id)
+      throw new Error(
+        'Could not find the commit. Refresh history and try again.',
+      )
+    return { scope: id, data }
   }
   function layout(
     rows,
@@ -204,6 +228,44 @@ const commitGraph = (() => {
     if (nextDay) date.setUTCDate(date.getUTCDate() + 1)
     if (utc) return +date / 1000
     return Date.parse(date.toISOString().slice(0, -1)) / 1000
+  }
+  function dateRange(key, { utc, role, rows = [], now = new Date() }) {
+    if (key === 'clear') return { from: '', through: '' }
+    // Compare wall times in the display zone, formatting only the endpoints.
+    const cursor = new Date()
+    const shown = (ms) => {
+      if (utc) return ms
+      cursor.setTime(ms)
+      return ms - cursor.getTimezoneOffset() * 60000
+    }
+    let start, end
+    if (key === 'focused' || key === 'selection') {
+      const field = role === 'committer' ? 'committed' : 'date'
+      let first = Infinity,
+        last = -Infinity
+      for (const row of rows) {
+        const time = shown(timestampSeconds(row[field]) * 1000)
+        if (!Number.isFinite(time)) return
+        first = Math.min(first, time)
+        last = Math.max(last, time)
+      }
+      if (first > last || last >= Date.UTC(10000, 0, 1)) return
+      start = new Date(first)
+      end = new Date(last)
+    } else {
+      // Calendar arithmetic avoids losing a day around daylight saving.
+      end = new Date(shown(+now))
+      if (key === 'yesterday') end.setUTCDate(end.getUTCDate() - 1)
+      if (key === 'lastMonth') end.setUTCDate(0)
+      start = new Date(end)
+      if (key === 'lastMonth' || key === 'thisMonth') start.setUTCDate(1)
+      if (key === 'week' || key === 'month')
+        start.setUTCDate(start.getUTCDate() - (key === 'week' ? 6 : 29))
+    }
+    return {
+      from: start.toISOString().slice(0, 10),
+      through: end.toISOString().slice(0, 10),
+    }
   }
   function filter(rows, query, kind, refs, profile, checks, refine = {}) {
     const text = query.trim().toLocaleLowerCase()
@@ -460,11 +522,13 @@ const commitGraph = (() => {
     timestamp,
     midnight,
     localDate,
+    dateRange,
     validZone,
     gitDate,
     bookmark,
     restorePages,
     morePages,
+    locateCommit,
   }
 })()
 if (typeof module !== 'undefined') module.exports = commitGraph

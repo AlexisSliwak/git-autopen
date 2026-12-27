@@ -38,15 +38,77 @@ async function fixture(t) {
     const save = () => session.save(win, restore ? workspace.session() : null)
     const pin = (dir, pinned) =>
       session.pinRecent(win, restore ? workspace.session() : null, dir, pinned)
+    const move = (dir, position) =>
+      session.movePin(win, restore ? workspace.session() : null, dir, position)
     const label = (dir, value) =>
       session.labelRecent(win, restore ? workspace.session() : null, dir, value)
-    return { workspace, session, save, pin, label }
+    return { workspace, session, save, pin, move, label }
   }
   return { dirs, calls, restart, ...(await restart()) }
 }
 
 const pinnedDirs = (state) =>
   state.recent.filter((entry) => entry.pinned).map((entry) => entry.dir)
+
+const pinOrder = (state) =>
+  state.recent
+    .filter((entry) => entry.pinned)
+    .sort((a, b) => a.pinPosition - b.pinPosition)
+    .map(({ dir }) => dir)
+
+test('pin positions survive opening, resizing, restarting and removing a folder without changing the restore target', async (t) => {
+  const { dirs, workspace, pin, move, session, save, restart, calls } =
+    await fixture(t)
+  const [a, b, c] = dirs
+  for (const dir of [a, b, c]) {
+    await workspace.open(dir)
+    await pin(dir, true)
+  }
+  const original = workspace.session()
+  assert.deepEqual(pinOrder(workspace.state()), [a, b, c])
+  await Promise.all([move(c, 1), save()])
+  assert.deepEqual(pinOrder(workspace.state()), [c, a, b])
+  assert.deepEqual(pinOrder(await move(a, 3)), [c, b, a])
+  assert.deepEqual(workspace.recent, [c, b, a])
+  assert.deepEqual(workspace.session(), original)
+  assert.equal(calls.length, 3)
+  await workspace.open(b, { recent: true })
+  await save()
+  const next = await restart()
+  const restored = await next.workspace.restore(next.session.repository)
+  assert.deepEqual(pinOrder(restored), [c, b, a])
+  assert.deepEqual(pinnedDirs(restored), [b, c, a])
+  assert.deepEqual(
+    (await readJSON(session.file)).repository,
+    workspace.session(),
+  )
+  await next.workspace.forget(c)
+  await next.save()
+  assert.deepEqual(pinOrder((await restart()).workspace.state()), [b, a])
+  assert.deepEqual(pinOrder(await next.move(a, 1)), [a, b])
+  assert.deepEqual(pinOrder(await next.pin(a, false)), [b])
+})
+
+test('moving a pin rejects stale names, invalid positions and failed storage without losing the last saved order', async (t) => {
+  const { dirs, workspace, pin, move, session, restart } = await fixture(t)
+  const [a, b, unpinned, unknown] = dirs
+  for (const dir of [a, b, unpinned]) await workspace.open(dir)
+  await pin(a, true)
+  const before = await pin(b, true)
+  for (const dir of [unknown, unpinned, a + path.sep, null, [a]])
+    await assert.rejects(move(dir, 1), /pinned repository/)
+  for (const position of [0, -1, 3, '1', 1.5, Infinity, null, true])
+    await assert.rejects(move(b, position), /position/)
+  await fs.rename(session.file, session.file + '.original')
+  await fs.mkdir(session.file)
+  assert.deepEqual(await move(b, 2), before)
+  await assert.rejects(move(b, 1), /could not be saved/)
+  assert.deepEqual(workspace.state(), before)
+  await fs.rmdir(session.file)
+  await fs.rename(session.file + '.original', session.file)
+  assert.deepEqual((await restart()).workspace.state().recent, before.recent)
+  assert.deepEqual(pinOrder(await move(b, 1)), [b, a])
+})
 
 test('local labels identify recent folders without renaming, reordering or opening them', async (t) => {
   const { dirs, calls, restart } = await fixture(t)

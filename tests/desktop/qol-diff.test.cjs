@@ -54,6 +54,90 @@ test('unviewed files retain original indices even for indistinguishable display 
   assert.deepEqual(diff.matchingFiles(files, 'SRC'), [0, 1, 2])
 })
 
+test('file kinds distinguish additions, deletions and type changes without guessing from line counts', () => {
+  const head = 'diff --git a/x b/x\n'
+  const create = head + 'new file mode 100644\nindex 0..1\n'
+  const remove = head + 'deleted file mode 120000\nindex 1..0\n'
+  const file = { path: 'x', from: '', added: 0, deleted: 0 }
+  const status = (part, clipped = false) =>
+    diff.fileKind(file, part, true, clipped)
+  assert.equal(status(create), 'added')
+  assert.equal(status(remove), 'deleted')
+  assert.equal(status(remove + create), 'modified')
+  assert.equal(status(head + 'old mode 100644\nnew mode 100755\n'), 'modified')
+  assert.equal(
+    status(head + 'index 1..2\n@@ -0,0 +1 @@\n+new file mode 100644\n'),
+    'modified',
+  )
+  assert.equal(status(remove, true), '')
+  assert.equal(status(remove + head + 'new file mo', true), '')
+  assert.equal(status(remove + create, true), 'modified')
+  // A clipped header for src/ab is also a prefix of the deleted src/aa.
+  const first = remove.replaceAll('/x', '/src/aa')
+  const [part] = diff.sections(first + 'diff --git a/src/a')
+  assert.equal(status(part, true), '')
+  assert.equal(status(head + 'new file mo', true), '')
+  assert.equal(status(undefined, true), '')
+  assert.equal(diff.fileKind(file, undefined, false, true), 'added')
+  assert.equal(
+    diff.fileKind({ ...file, from: 'y' }, undefined, true, true),
+    'renamed',
+  )
+})
+
+test('file review order keeps ties in patch order and binary files last in both directions', () => {
+  const files = [
+    { path: 'src/new', from: 'lib/old', added: 3, deleted: 7 },
+    { path: 'src/a.png', added: null, deleted: null },
+    { path: 'text', added: 20, deleted: 0 },
+    { path: 'src/b', added: 0, deleted: 10 },
+    { path: 'src/c.png', from: 'other', added: null, deleted: null },
+    { path: 'src/mode', added: 0, deleted: 0 },
+  ]
+  const kinds = [
+    'renamed',
+    'added',
+    'modified',
+    'deleted',
+    'renamed',
+    'modified',
+  ]
+  const match = (sort, fileKind = '', term = '', excluded) =>
+    diff.matchingFiles(files, term, excluded, {
+      kinds,
+      fileKind,
+      ordered: diff.fileOrder(files, sort),
+    })
+  assert.deepEqual(match(''), [0, 1, 2, 3, 4, 5])
+  assert.deepEqual(match('most'), [2, 0, 3, 5, 1, 4])
+  assert.deepEqual(match('least'), [5, 0, 3, 2, 1, 4])
+  assert.deepEqual(match('most', 'binary'), [1, 4])
+  assert.deepEqual(match('least', 'text'), [5, 0, 3, 2])
+  assert.deepEqual(match('most', 'renamed', 'lib/OLD'), [0])
+  assert.deepEqual(match('least', 'renamed', 'src/', new Set([0])), [4])
+  assert.deepEqual(match('most', 'modified', 'src/'), [5])
+  assert.deepEqual(match('most', 'added', '', new Set([1])), [])
+  assert.equal(files[0].path, 'src/new')
+})
+
+test('copying matching paths follows the whole filtered order and refuses ambiguous lists', () => {
+  const files = Array.from({ length: 402 }, (_, i) => ({ path: 'src/' + i }))
+  files[401] = { path: 'src/🥕 [1]:2', from: 'src/old' }
+  const visibleFiles = [...files.keys()].reverse().filter((i) => i % 2)
+  const paths = () => diff.pathList({ files, visibleFiles })
+  const result = paths().split('\n')
+  assert.equal(result.length, 201)
+  assert.equal(result[0], 'src/🥕 [1]:2')
+  assert.equal(result.at(-1), 'src/1')
+  for (const path of ['a\nb', 'a\rb', 'a\u2028b', 'a�b']) {
+    files[0].path = path
+    assert.equal(paths(), result.join('\n'))
+    files[1].path = path
+    assert.equal(paths(), '')
+    files[1].path = 'src/1'
+  }
+})
+
 test('viewed marks survive context changes only for the same files and comparison', async (t) => {
   const base = 'a'.repeat(40)
   const target = 'b'.repeat(40)
@@ -542,6 +626,39 @@ test('opening a patch line uses its exact side, including renamed and colon-suff
   assert.equal(diff.snapshotLocation({ ...d, base: '' }, 'old', '1'), undefined)
   d.files[0].path = 'lossy�'
   assert.equal(diff.snapshotLocation(d, 'new', '7'), undefined)
+})
+
+test('whole-file snapshot choices use literal names and only offer known revisions', () => {
+  const d = {
+    index: 0,
+    base: 'a'.repeat(64),
+    target: 'b'.repeat(64),
+    files: [{ from: 'before:5', path: 'sub/after:123', added: 0, deleted: 0 }],
+    kinds: ['renamed'],
+  }
+  const old = () => diff.snapshotLocation(d, 'old')
+  const next = () => diff.snapshotLocation(d, 'new')
+  assert.deepEqual(old(), { id: d.base, path: 'before:5', line: undefined })
+  assert.deepEqual(next(), {
+    id: d.target,
+    path: 'sub/after:123',
+    line: undefined,
+  })
+  d.files[0].from = ''
+  d.kinds[0] = 'added'
+  assert.equal(old(), undefined)
+  assert.equal(next().path, 'sub/after:123')
+  d.kinds[0] = 'deleted'
+  assert.equal(next(), undefined)
+  assert.equal(old().path, 'sub/after:123')
+  d.kinds[0] = ''
+  assert.equal(old(), undefined)
+  assert.equal(next(), undefined)
+  d.files[0].deleted = 1
+  assert.equal(old().id, d.base)
+  assert.equal(next(), undefined)
+  d.files[0].path = 'lossy�'
+  assert.equal(old(), undefined)
 })
 
 test('split pages never pair a partial deletion block with the first additions', () => {

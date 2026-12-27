@@ -231,6 +231,9 @@ kbd {
   padding: 3px;
   font-weight: 550;
 }
+.link[data-action='location'] kbd {
+  margin-inline-start: 6px;
+}
 .link:hover:enabled {
   text-decoration: underline;
   text-underline-offset: 3px;
@@ -557,6 +560,13 @@ main {
 #trackedScope {
   width: auto;
 }
+#trackedSelection {
+  margin-top: 12px;
+  gap: 8px 14px;
+}
+#trackedSelection + #trackedRows {
+  margin-top: 8px;
+}
 #trackedRows {
   margin-block: 15px;
   overflow: auto;
@@ -572,10 +582,21 @@ main {
 .tracked-row {
   display: grid;
   align-items: baseline;
-  grid-template-columns: minmax(130px, 32%) 1fr;
-  gap: 16px;
+  grid-template-columns: auto minmax(130px, 30%) minmax(0, 1fr);
+  gap: 12px;
   padding: 10px;
+  margin: 0;
   font-size: 12px;
+  cursor: pointer;
+}
+.tracked-row input {
+  margin: 0;
+  align-self: start;
+}
+.tracked-row:hover,
+.tracked-row:focus-within,
+.tracked-row:has(:checked) {
+  background: var(--accent-wash);
 }
 .tracked-row + .tracked-row {
   border-top: 1px solid var(--edge);
@@ -627,6 +648,15 @@ main {
 }
 .recent-entry .icon-button {
   flex: none;
+}
+.recent-entry .pin-order {
+  flex: none;
+  width: auto;
+  margin: 0 4px 0 0;
+  padding: 4px 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
 }
 .recent-entry [data-action='forgetRecent']:hover {
   color: var(--red);
@@ -927,6 +957,56 @@ body.rail-hidden {
   color: var(--text);
   font-size: 15px;
   letter-spacing: -0.25px;
+}
+.last-history {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 16px 21px;
+  gap: 7px 18px;
+  font-size: 13px;
+  align-items: center;
+}
+.last-history .draft-caption {
+  overflow-wrap: anywhere;
+}
+.last-history .draft-caption span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.last-history .view-stale,
+.last-history .view-focus {
+  grid-column: 1;
+}
+.last-history .view-focus {
+  display: flex;
+  gap: 10px;
+  max-width: 100%;
+  justify-self: start;
+  align-items: center;
+  text-align: start;
+}
+.last-history .view-focus bdi {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.last-history .view-focus code,
+.last-history .view-focus .glyph {
+  flex: none;
+}
+.last-history .button {
+  grid-column: 2;
+  grid-row: 1/3;
+}
+@media (max-width: 850px) {
+  .last-history {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .last-history .button {
+    grid-column: 1;
+    grid-row: auto;
+    justify-self: start;
+  }
 }
 .draft-tools .actions {
   grid-column: 2;
@@ -1325,6 +1405,14 @@ input.mono {
 .backup-previous code {
   color: var(--text);
 }
+.backup-step {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.backup-step button {
+  color: var(--accent);
+}
 .backup-preview {
   margin-block: 8px;
   border-left: 2px solid var(--line);
@@ -1424,7 +1512,8 @@ input.mono {
 .guide-block {
   padding: 0 22px;
 }
-.guide-block mark {
+.guide-block mark,
+#helpText mark {
   color: inherit;
   background: var(--amber-wash);
   border-bottom: 1px solid var(--amber);
@@ -1505,8 +1594,32 @@ dialog .actions {
 #contextHelp {
   width: min(610px, 90vw);
 }
+#contextHelp[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+}
+.help-search {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+#helpQuery {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+#helpCount {
+  padding-inline: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 #helpTopic {
   width: 100%;
+  flex: none;
+  margin: 0;
   font-weight: 600;
 }
 #helpText {

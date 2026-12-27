@@ -119,6 +119,35 @@
           <i class="icon i-x" aria-hidden="true"></i>
         </button>
       </div>
+      <div class="help-search">
+        <input
+          type="search"
+          id="helpQuery"
+          placeholder="Search help and shortcuts"
+          aria-label="Search all help topics"
+          aria-controls="helpTopic helpText"
+          maxlength="200"
+          spellcheck="false"
+          autocomplete="off"
+        />
+        <span id="helpCount" role="status"></span>
+        <button
+          type="button"
+          class="button mini quiet"
+          id="helpPrevious"
+          title="Previous topic (Shift+Enter)"
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          class="button mini quiet"
+          id="helpNext"
+          title="Next topic (Enter)"
+        >
+          Next
+        </button>
+      </div>
       <select id="helpTopic" aria-label="Help topic" autofocus></select>
       <div
         id="helpText"

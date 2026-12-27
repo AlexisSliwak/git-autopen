@@ -4,10 +4,12 @@ const {
   diagnosticView,
   installerSize,
   matchingSettings,
+  settingNeighbors,
   settingsDestinations,
   releaseNoteMatch,
   releaseNoteSource,
   shortcutCombination,
+  shortcutReference,
   supportSummary,
   updateCommandResult,
   updateFailureAction,
@@ -251,6 +253,10 @@ test('setting search separates scopes, respects assigned keys and never indexes 
     'Project · History and backup dates',
   ])
   assert.deepEqual(matches('global utc'), ['Global · History and backup dates'])
+  assert.deepEqual(matches('UTC'), [
+    'Global · History and backup dates',
+    'Project · History and backup dates',
+  ])
   assert.equal(matches('CoMPact').length, 2)
   assert.equal(matches('private-folder').length, 0)
   assert.equal(matches('<script>').length, 0)
@@ -288,6 +294,25 @@ test('search follows custom shortcuts and removes a cleared binding from key sea
     'Shortcut · Preview history',
   )
   assert.deepEqual(matchingSettings(' + ', entries), [])
+})
+
+test('an exact control name outranks words in another setting’s description', () => {
+  const choices = settings({})
+  for (const label of [
+    'Filter events',
+    'Check for updates',
+    'Copy shortcuts',
+    'View update activity',
+  ]) {
+    const hits = matchingSettings('  ' + label.toUpperCase() + '  ', choices)
+    assert.equal(hits[0].label, label)
+  }
+  assert.deepEqual(
+    matchingSettings('filter events', choices).map((entry) => entry.label),
+    ['Filter events', 'Diagnostic log'],
+  )
+  for (const query of ["what's new", 'what’s new', 'whats new'])
+    assert.equal(matchingSettings(query, choices)[0].label, 'What’s New')
 })
 
 test('release notes switch only between the running build and the current channel’s offer', () => {
@@ -538,4 +563,107 @@ test('a complete shortcut search distinguishes S from Shift on both platforms', 
       ['Shortcut · Toggle sidebar'],
     )
   }
+})
+
+test('moving between settings follows the live match order even when a restored item disappears', () => {
+  const preferences = new Preferences().view()
+  preferences.global.density = 'compact'
+  preferences.global.channel = 'nightly'
+  preferences.global.shortcuts.pick = 'K'
+  const entries = () => settingsDestinations({ preferences }, false)
+  const at = (label, index) =>
+    settingNeighbors(entries(), { query: 'customized', label, index })
+  const first = 'Global · Interface density'
+  const middle = 'Release channel'
+  const last = 'Shortcut · Open repository'
+  assert.deepEqual(at(middle, 1), { index: 1, count: 3, previous: 0, next: 2 })
+  assert.deepEqual(at(first, 0), { index: 0, count: 3, previous: 2, next: 1 })
+  assert.deepEqual(at(last, 2), { index: 2, count: 3, previous: 1, next: 0 })
+  preferences.global.density = 'comfortable'
+  assert.deepEqual(at(middle, 1), { index: 0, count: 2, previous: 1, next: 1 })
+  preferences.global.channel = 'stable'
+  assert.deepEqual(at(middle, 1), { index: -1, count: 1, previous: 0, next: 0 })
+  assert.deepEqual(at(last, 2), { index: 0, count: 1, previous: 0, next: 0 })
+  preferences.global.shortcuts.pick = 'O'
+  assert.deepEqual(at(last, 2), { index: -1, count: 0, previous: -1, next: -1 })
+})
+
+test('shortcut references include only effective keys and the chosen commands', () => {
+  const preferences = new Preferences().view()
+  preferences.global.shortcuts.pick = 'K'
+  preferences.global.shortcuts.preview = ''
+  const all = shortcutReference(preferences, '', false)
+  assert.match(all, /^Ctrl K\s+Open repository$/m)
+  assert.match(all, /^Ctrl P\s+Go to$/m)
+  assert.match(all, /^Unassigned\s+Preview history$/m)
+  assert.doesNotMatch(all, /Actions|Ctrl O\s|Ctrl Shift P\s/)
+  assert.deepEqual(
+    shortcutReference(preferences, 'customized', true).split('\n'),
+    ['⌘ K\tOpen repository', 'Unassigned\tPreview history'],
+  )
+  assert.equal(
+    shortcutReference(preferences, 'reassigned', false),
+    'Ctrl K\tOpen repository',
+  )
+  assert.equal(
+    shortcutReference(preferences, 'unassigned', false),
+    'Unassigned\tPreview history',
+  )
+  assert.equal(
+    shortcutReference(new Preferences().view(), 'unassigned', false),
+    '',
+  )
+})
+
+test('Update activity isolates the update workflow across retries, postponement and launch boundaries', () => {
+  const time = '2026-12-21T01:02:03.000Z  '
+  const rows = [
+    'download  failed',
+    'start  complete',
+    'check  complete',
+    'checkRepository  failed',
+    'preferences  complete',
+    'download  failed',
+    'download  complete',
+    'later  complete',
+    'install  canceled',
+  ].map((entry) => time + entry)
+  const view = (outcome = '', launch = true) =>
+    diagnosticView(rows.join('\n'), '@updates', outcome, launch)
+  assert.equal(view().text, [8, 7, 6, 5, 2].map((i) => rows[i]).join('\n'))
+  assert.deepEqual(view().counts, { complete: 3, failed: 1, canceled: 1 })
+  assert.equal(view().latestFailure, 'download')
+  assert.equal(view().later, null)
+  assert.equal(view('failed').text, rows[5])
+  assert.equal(view('failed', false).count, 2)
+  assert.ok(view().actions.includes('checkRepository'))
+  assert.ok(!view().actions.includes('@updates'))
+  const stale = diagnosticView(rows[3], '@updates')
+  assert.equal(stale.text, '')
+  assert.equal(stale.latestFailure, '')
+})
+
+test('filtering diagnostic text combines literal terms with the active launch, action and outcome', () => {
+  const rows = [
+    '2026-12-21T00:00:00.000Z  previewEdits  failed',
+    '2026-12-21T01:00:00.000Z  start  complete',
+    '2026-12-21T01:00:01.001Z  previewEdits  complete',
+    '2026-12-21T01:00:02.002Z  preview  failed',
+    '2026-12-21T01:00:03.003Z  previewEdits  failed',
+    '2026-12-21T02:00:00.004Z  previewEdits  canceled',
+  ]
+  const view = (query, action = '', outcome = '') =>
+    diagnosticView(rows.join('\n'), action, outcome, true, query)
+  const shown = view('  ediTS  01:00  ', '', 'failed')
+  assert.equal(shown.text, rows[4])
+  assert.equal(shown.count, 1)
+  assert.deepEqual(shown.counts, { complete: 1, failed: 1, canceled: 0 })
+  assert.equal(view('edits', 'preview').text, '')
+  assert.equal(view('PREVIEW', 'preview').text, rows[3])
+  assert.equal(view('edits failed').text, rows[4])
+  assert.equal(view('.*').text, '')
+  assert.equal(view('<img>').latestFailure, '')
+  assert.equal(view(' ').count, 5)
+  assert.equal(view('.003Z').text, rows[4])
+  assert.equal(view('preview', 'previewEdits', 'failed').later, null)
 })

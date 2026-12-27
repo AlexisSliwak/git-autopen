@@ -96,6 +96,7 @@ async function exerciseFinder({
   await click(category('ref'))
   await fill('#jumpQuery', 'origin/main')
   assert.equal(await count('ref'), '1')
+  assert.equal(await count('file'), '1')
   assert.equal(
     await js('document.querySelector("#jump-0 small").textContent'),
     'remote',
@@ -128,6 +129,16 @@ async function exerciseFinder({
   )
   await key('#jumpQuery', 'Escape')
   assert.equal(await value('#jumpQuery'), '')
+  await click(category('file'))
+  await expect('!!document.querySelector("#browseSnapshot")')
+  assert.equal(await count('file'), '0')
+  await fill('#jumpQuery', 'Makefile')
+  assert.equal(
+    await js('document.querySelector("#jump-0 small").textContent'),
+    'Files',
+  )
+  await click('#jumpClear')
+  await click(category(''))
 
   win.setSize(820, 640)
   await expect('innerWidth < 850')
@@ -212,6 +223,21 @@ async function exerciseFinder({
     '404',
   )
   await key('.blob-view', 'p', mod)
+  await click(category('file'))
+  await fill('#jumpQuery', 'lines.txt')
+  assert.deepEqual(
+    await js(
+      '[document.querySelector("#jump-0 bdi").textContent, document.querySelector("#jump-0 em").textContent]',
+    ),
+    [path, 'Recent file · lines 402–404'],
+  )
+  await copy('#jump-0 [data-copy-result]', path + ':402-404')
+  await key('#jumpQuery', 'Enter')
+  await idle()
+  assert.equal(await value('#blobLine'), '402-404')
+  await expect('document.querySelector("#blameFile").ariaPressed === "true"')
+  await key('.blob-view', 'p', mod)
+  await click(category(''))
   await openLocation(location)
   assert.equal(await value('#blobLine'), '402-403')
   await copy('#copyLines', excerpt(402, 403))
@@ -231,10 +257,62 @@ async function exerciseFinder({
     bounds.first >= 0 && bounds.last <= bounds.height + 1,
     JSON.stringify(bounds),
   )
+  await key('.blob-view', 'p', mod)
+  await openLocation('timeline.ts')
+  assert.equal(await value('#blobLine'), '1')
+  await key('.blob-view', 'p', mod)
+  await click(category('file'))
+  await click('#jumpClear')
+  assert.equal(await count('file'), '2')
+  await fits()
+  await shot('finder-recent-files-small')
+  await fill('#jumpQuery', 'lines.txt')
+  await js(`(() => {
+    const input = document.querySelector('#jumpQuery')
+    document.querySelector('#jump-0 [data-pick]').click()
+    for (const term of ['other', 'lines.txt']) {
+      input.value = term
+      input.dispatchEvent(new Event('input', { bubbles:true }))
+    }
+    input.setSelectionRange(1, 4)
+  })()`)
+  await idle()
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]',
+    ),
+    ['jumpQuery', 'lines.txt', 1, 4],
+  )
+  await key('#jumpQuery', 'Enter')
+  await idle()
+  assert.equal(await value('#blobLine'), '397-407')
+  await copy('#copyPath', path)
+  await key('.blob-view', 'p', mod)
+  await openLocation('docs/nested/')
+  assert.equal(
+    await js('document.querySelector("#jump-0 bdi").textContent'),
+    'lines.txt',
+  )
+  await copy('#copyPath', 'docs/nested')
+  await click('#finderClose')
+  await expect('!document.querySelector("#finder").childElementCount')
+  // A whole-file request from Changes is literal, even when its last
+  // component would be a valid location if typed into Go to.
+  await js(`historyFinder.open('tree', {
+    data: {}, row: { id: '${original}' },
+    location: { id: '${original}', path: 'timeline.ts:2' }
+  })`)
+  await idle()
+  assert.match(
+    await js('document.querySelector("#finderError").textContent'),
+    /Path not found/,
+  )
+  assert.equal(await js('!!document.querySelector(".blob-view")'), false)
   await click('#finderClose')
   await expect('!document.querySelector("#finder").childElementCount')
   await click('[data-h=finder]')
   await expect('document.activeElement.id === "jumpQuery"')
+  assert.equal(await count('file'), '0')
   await click('#finder [data-mode=actions]')
   await expect(
     'document.activeElement.id === "jumpQuery" && !!document.querySelector("#finder [data-pick]")',
@@ -370,6 +448,61 @@ async function exerciseFinder({
   assert.equal(await value('#blobLine'), '3')
   await key('#blobFind', ']')
   assert.equal(await value('#blobLine'), '3')
+  // Find matching origins without dropping intervening lines or leaving the
+  // snapshot. The full commit ID distinguishes names shared by multiple rows.
+  await key('.blob-view', 'f', { ...mod, shiftKey: true })
+  assert.equal(await js('document.activeElement.id'), 'originFind')
+  const originMatches = () =>
+    js('document.querySelector("#originMatches").textContent')
+  await fill('#originFind', 'initialize workspace')
+  assert.equal(await originMatches(), '2 blocks · 5 lines')
+  assert.equal(await value('#blobLine'), '2')
+  await key('#originFind', 'Enter')
+  assert.equal(await value('#blobLine'), '7')
+  await key('#originFind', 'Enter', { shiftKey: true })
+  assert.equal(await value('#blobLine'), '2')
+  await click('#originCurrent')
+  assert.equal(
+    await value('#originFind'),
+    await js(
+      `document.querySelector('.line-authors [data-line="2"]').dataset.origin`,
+    ),
+  )
+  await click('[data-origin-step="-1"]')
+  assert.equal(await value('#blobLine'), '7')
+  await click('[data-origin-step="1"]')
+  assert.equal(await value('#blobLine'), '2')
+  await fill('#originFind', 'Snap TIMELINE')
+  assert.equal(await value('#blobLine'), '1')
+  assert.deepEqual(
+    await js(
+      '[...document.querySelectorAll(".line-authors .origin-match")].map(el => el.dataset.line)',
+    ),
+    ['1', '3', '4', '5', '6'],
+  )
+  assert.equal(
+    await js('document.querySelectorAll(".line-authors button").length'),
+    10,
+  )
+  await fits()
+  await shot('finder-origin-search-small')
+  await key('#originFind', 'Tab', { ctrlKey: true })
+  await key('#jumpQuery', 'Tab', { ctrlKey: true, shiftKey: true })
+  assert.equal(await js('document.activeElement.id'), 'originFind')
+  assert.equal(await value('#originFind'), 'Snap TIMELINE')
+  assert.equal(await originMatches(), '2 blocks · 5 lines')
+  await fill('#originFind', '<img src=x> .*')
+  assert.equal(await originMatches(), 'No matches on this page')
+  assert.equal(await value('#blobLine'), '1')
+  assert.equal(
+    await js('!!document.querySelector("#finder img, .origin-match")'),
+    false,
+  )
+  await key('#originFind', 'Escape')
+  assert.equal(await value('#originFind'), '')
+  await key('#originFind', 'Escape')
+  assert.equal(await js('document.activeElement.id'), 'findOrigins')
+  await expect('document.querySelector("#originTools").hidden')
   await click('#folderUp')
   assert.equal(await value('#jumpQuery'), '')
   assert.equal(
@@ -442,8 +575,19 @@ async function exerciseFinder({
   )
   await key('.blob-view', 'Home')
   assert.equal(await value('#blobLine'), '1')
+  await js(`(() => {
+    const node = document.querySelector('.blob-view pre:last-child').firstChild
+    document.getSelection().setBaseAndExtent(node, 4, node, 0)
+  })()`)
   await key('.blob-view', 'f', mod)
   assert.equal(await js('document.activeElement.id'), 'blobFind')
+  assert.equal(await value('#blobFind'), 'Line')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.selectionStart, document.activeElement.selectionEnd]',
+    ),
+    [0, 4],
+  )
   await fill('#blobFind', '.*')
   assert.equal(
     await js('document.querySelector("#blobMatches").textContent'),
@@ -451,6 +595,24 @@ async function exerciseFinder({
   )
   await fill('#blobFind', 'lINe 40')
   assert.equal(await value('#blobLine'), '40')
+  const matchCase = '[data-find-option=matchCase]'
+  const wholeWord = '[data-find-option=wholeWord]'
+  const matches = () => js('document.querySelector("#blobMatches").textContent')
+  await click(matchCase)
+  assert.equal(await matches(), 'No matches')
+  await fill('#blobFind', 'Line 40')
+  assert.equal(await matches(), '1 of 11')
+  await click(wholeWord)
+  assert.equal(await matches(), '1 of 1')
+  await key('.blob-view', 'F3')
+  assert.equal(await value('#blobLine'), '40')
+  await click(wholeWord)
+  await key('.blob-view', 'F3')
+  assert.equal(await value('#blobLine'), '400')
+  await key('.blob-view', 'F3', { shiftKey: true })
+  assert.equal(await value('#blobLine'), '40')
+  await click(matchCase)
+  await fill('#blobFind', 'lINe 40')
   await key('#blobFind', 'Enter')
   assert.equal(await value('#blobLine'), '400')
   await key('#blobFind', 'Enter', { shiftKey: true })
@@ -631,13 +793,33 @@ async function exerciseFinder({
     assert.equal(await value('#blobLine'), String(start))
     return js('document.activeElement.dataset.start')
   }
+  await click('#findOrigins')
+  await click('#originCurrent')
+  assert.equal(await originMatches(), '1 block · 400 lines')
+  const originQuery = await value('#originFind')
+  // Typing a new origin query wins over a pending read of another page.
+  await js(`(() => {
+    const input = document.querySelector('#originFind')
+    document.querySelector('#finder [data-start="401"]').click()
+    input.value = 'workspace'
+    input.dispatchEvent(new Event('input', { bubbles:true }))
+  })()`)
+  await idle()
+  assert.equal(await value('#originFind'), 'workspace')
+  assert.equal(await value('#blobLine'), '400')
+  assert.equal(await js('document.activeElement.id'), 'originFind')
+  await fill('#originFind', originQuery)
   assert.equal(await pageFrom(401), '801')
   assert.equal(await pageFrom(801), '401')
+  assert.equal(await originMatches(), '1 block · 5 lines')
+  assert.equal(await value('#originFind'), originQuery)
   assert.equal(
     await js('document.querySelectorAll(".line-authors button").length'),
     5,
   )
   assert.equal(await pageFrom(401), '1')
+  await click('#originClose')
+  assert.equal(await js('!!document.querySelector(".origin-match")'), false)
   await click('#blameFile')
   await idle()
   assert.equal(await value('#blobFind'), 'lINe 40')
@@ -678,6 +860,8 @@ async function exerciseFinder({
     name,
   )
   await fill('#blobFind', 'ticks')
+  await click(matchCase)
+  await click(wholeWord)
   await js('document.querySelector("#blobFind").setSelectionRange(1, 3)')
   await key('#blobFind', 'ArrowUp', { altKey: true })
   await idle()
@@ -687,6 +871,12 @@ async function exerciseFinder({
   assert.notEqual(sibling, name)
   assert.equal(await js('document.activeElement.id'), 'blobFind')
   assert.equal(await value('#blobFind'), 'ticks')
+  assert.equal(
+    await js(
+      'document.querySelectorAll(".blob-option[aria-pressed=true]").length',
+    ),
+    2,
+  )
   assert.deepEqual(
     await js(
       '[document.activeElement.selectionStart, document.activeElement.selectionEnd]',

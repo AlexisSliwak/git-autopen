@@ -11,7 +11,11 @@ function commandHint(action) {
 function recentEntries() {
   return model.recent
     .map((entry, index) => ({ ...entry, index }))
-    .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
+    .sort((a, b) =>
+      a.pinned && b.pinned
+        ? a.pinPosition - b.pinPosition
+        : Number(!!b.pinned) - Number(!!a.pinned),
+    )
 }
 
 function destinations() {
@@ -131,6 +135,12 @@ function contextActions() {
         'See nearby commits',
       ],
       [
+        'revealResult',
+        'Show in history',
+        'git-branch',
+        'Find the focused result in the unfiltered graph',
+      ],
+      [
         'matchOnly',
         'Show matching commits only',
         'filter',
@@ -185,7 +195,7 @@ function contextActions() {
     for (const [id, label, graphic, hint] of controls) {
       const enabled = () =>
         content.querySelector(
-          `[data-h="${id}"]:not(:disabled):not([aria-disabled=true])`,
+          `[data-h="${id}"]:not(:disabled):not([hidden]):not([aria-disabled=true])`,
         )
       if (enabled())
         add(

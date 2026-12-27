@@ -149,6 +149,99 @@ test('older searches bound each request and discard partial results on a failed 
   }
 })
 
+test('revealing a Git search hit restores its source and stops on the exact commit', async () => {
+  const request = { scope: id(42), order: 'date', filter: 'grep', query: 'v2' }
+  const initial = {
+    scope: request.scope,
+    order: 'date',
+    filter: '',
+    query: '',
+    offset: 0,
+    snapshot: '',
+  }
+  for (const position of [0, 1, 3]) {
+    const offsets = []
+    const located = await graph.locateCommit(
+      request,
+      rows[position].id,
+      async (options) => {
+        const { offset } = options
+        offsets.push(offset)
+        assert.deepEqual(options, {
+          ...initial,
+          offset,
+          snapshot: offset ? id(99) : '',
+        })
+        return { rows: [rows[offset]], more: offset < 3, snapshot: id(99) }
+      },
+    )
+    assert.deepEqual(
+      offsets,
+      rows.slice(0, position + 1).map((_, index) => index),
+    )
+    assert.equal(located.scope, request.scope)
+    assert.deepEqual(located.data.rows, rows.slice(0, position + 1))
+    assert.equal(located.data.more, position < 3)
+  }
+})
+
+test('an old or unreachable search hit opens by exact ID after a bounded search', async () => {
+  const request = { scope: 'all', order: 'first' }
+  for (const available of [0, 1, 10, 11, 100]) {
+    const target = id(101)
+    const calls = []
+    const found = await graph.locateCommit(request, target, async (options) => {
+      calls.push(options.scope)
+      if (options.scope === 'all')
+        return {
+          rows: available ? [{ id: id(options.offset) }] : [],
+          more: options.offset + 1 < available,
+          snapshot: id(201),
+        }
+      assert.deepEqual(options, {
+        scope: target,
+        order: 'first',
+        filter: '',
+        query: '',
+        offset: 0,
+        snapshot: '',
+      })
+      return { rows: [{ id: target }], more: true, snapshot: id(202) }
+    })
+    assert.deepEqual(calls, [
+      ...Array(Math.max(1, Math.min(available, 10))).fill('all'),
+      target,
+    ])
+    assert.equal(found.scope, target)
+    assert.deepEqual(found.data.rows, [{ id: target }])
+    assert.equal(found.data.snapshot, id(202))
+  }
+})
+
+test('canceling or invalidating a reveal never silently falls back to another view', async () => {
+  const request = { scope: 'head', order: 'topo' }
+  for (const canceled of [false, true]) {
+    let reads = 0
+    await assert.rejects(
+      graph.locateCommit(request, rows[3].id, async ({ offset }) => {
+        reads++
+        if (offset && canceled) throw new Error('Read canceled.')
+        return { rows: [rows[offset]], snapshot: id(100 + offset), more: true }
+      }),
+      canceled ? /Read canceled/ : /History changed/,
+    )
+    assert.equal(reads, 2)
+  }
+  await assert.rejects(
+    graph.locateCommit(request, rows[2].id, async () => ({
+      rows: [rows[1]],
+      more: false,
+      snapshot: id(88),
+    })),
+    /could not find/i,
+  )
+})
+
 test('loaded searches match literal IDs, metadata and even the last ref on shared tips', () => {
   const hit = {
     ...rows[2],
@@ -283,6 +376,52 @@ test('local date filters use the displayed calendar day including daylight-savin
     find({ utc: false, through: '2011-12-30' }, '', 'all', nextDay),
     [],
   )
+})
+
+test('date shortcuts fill inclusive calendar days in the display zone, including across leap days', () => {
+  const check = (now, utc, key, from, through) =>
+    assert.deepEqual(graph.dateRange(key, { now, utc }), { from, through })
+  for (const utc of [false, true]) {
+    const at = (value) => new Date(value + 'T00:01:00' + (utc ? 'Z' : ''))
+    const march = at('2024-03-01')
+    check(march, utc, 'today', '2024-03-01', '2024-03-01')
+    check(march, utc, 'yesterday', day, day)
+    check(march, utc, 'week', '2024-02-24', '2024-03-01')
+    check(march, utc, 'month', '2024-02-01', '2024-03-01')
+    check(march, utc, 'thisMonth', '2024-03-01', '2024-03-01')
+    check(march, utc, 'lastMonth', '2024-02-01', day)
+    check(at('2025-01-07'), utc, 'lastMonth', '2024-12-01', '2024-12-31')
+    check(at('2024-03-13'), utc, 'week', '2024-03-07', '2024-03-13')
+    check(at('2024-11-05'), utc, 'week', '2024-10-30', '2024-11-05')
+    check(march, utc, 'clear', '', '')
+  }
+})
+
+test('commit date shortcuts use the selected role, unordered endpoints and all-or-nothing valid dates', () => {
+  const period = (items, role = 'author', utc = true) =>
+    graph.dateRange('selection', { rows: items, role, utc })
+  assert.deepEqual(period([rows[2], rows[0], rows[1]]), {
+    from: '2024-02-28',
+    through: day,
+  })
+  assert.deepEqual(period([rows[2], rows[0], rows[1]], 'committer'), {
+    from: day,
+    through: '2024-03-01',
+  })
+  const local = { date: stamp(new Date('2024-11-03T00:01:00')) }
+  assert.deepEqual(graph.dateRange('focused', { rows: [local], utc: false }), {
+    from: '2024-11-03',
+    through: '2024-11-03',
+  })
+  assert.equal(period([]), undefined)
+  for (const invalid of [
+    'bad',
+    '',
+    '253402387200 +0000',
+    '8640000000000 +0000',
+  ]) {
+    assert.equal(period([rows[1], { date: invalid }, rows[2]]), undefined)
+  }
 })
 
 test('saved filters follow their graph view and never become part of the Git request', async () => {

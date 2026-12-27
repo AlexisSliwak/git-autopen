@@ -5,6 +5,8 @@ const {
   filterResults,
   matchCursor,
   nearbyFiles,
+  rememberFile,
+  withSnapshotPath,
   followPath,
   lineRange,
   selectedLines,
@@ -12,6 +14,7 @@ const {
   sourceLines,
   findLines,
   originBlocks,
+  findOrigins,
   blameStart,
   pageStart,
   traceable,
@@ -113,6 +116,109 @@ const oid = (n) => n.toString(16).padStart(40, '0')
 const folder = (n, name) => ({ id: oid(n), name, kind: 'tree' })
 const file = (n, name) => ({ id: oid(n), name, kind: 'blob' })
 const live = () => true
+test('Go to offers snapshot paths without hijacking a ref or guessing a path on each search', () => {
+  const ref = { kind: 'remote', ref: 'refs/remotes/origin/main' }
+  const offer = (term, rows = [], group = '') =>
+    withSnapshotPath(rows, term, 'jump', group, oid(7))
+  const rows = offer('origin/main', [ref])
+  assert.equal(rows[0], ref)
+  assert.equal(rows[1].path, 'origin/main')
+  assert.deepEqual(filterResults(rows, 'jump', 'file').hits, [rows[1]])
+  assert.deepEqual(filterResults(rows, 'jump', 'action').hits, [])
+  assert.equal(offer('docs/')[0].path, 'docs/')
+  assert.equal(
+    offer('docs/', [{ path: 'docs/notes.txt' }], 'file')[0].path,
+    'docs/',
+  )
+  assert.equal(offer('file.txt')[0].path, 'file.txt')
+  assert.equal(offer('Makefile', [], 'file')[0].path, 'Makefile')
+  assert.equal(offer('  name :4-6', [ref])[0].path, '  name :4-6')
+  assert.deepEqual(offer('plain text'), [])
+  assert.deepEqual(offer(''), [])
+  assert.deepEqual(withSnapshotPath([], 'path:4', 'jump', '', null), [])
+  const literal = file(8, 'a:1')
+  assert.deepEqual(withSnapshotPath([literal], 'a:1', 'tree', '', oid(7)), [
+    literal,
+  ])
+  assert.deepEqual(offer('a:1', [{ path: 'a:1' }]), [{ path: 'a:1' }])
+})
+
+test('an exact Git path wins over case and whitespace variants in Files', () => {
+  const names = ['src/Readme:2', 'src/readme:2 ', 'src/readme:2']
+  const recent = names.map((path, i) => ({
+    path,
+    label: path,
+    recent: true,
+    line: String(i + 1),
+  }))
+  for (const entry of recent) {
+    const rows = search(recent, entry.path)
+    const original = rows.slice()
+    const hits = withSnapshotPath(rows, entry.path, 'jump', 'file', oid(7))
+    assert.equal(hits[0], entry)
+    assert.equal(hits.length, recent.length)
+    assert.deepEqual(rows, original)
+  }
+  const term = 'src/readme'
+  const ref = { kind: 'remote', label: term }
+  const variants = [{ path: 'src/Readme' }, { path: 'src/readme ' }]
+  assert.equal(
+    withSnapshotPath(
+      [ref, ...variants, { path: term }],
+      term,
+      'jump',
+      '',
+      oid(7),
+    )[0],
+    ref,
+  )
+  const typed = withSnapshotPath(variants, term, 'jump', 'file', oid(7))
+  assert.equal(typed[0].path, term)
+  assert.equal(typed[0].line, undefined)
+  const files = [file(4, 'README'), file(5, 'Readme'), file(6, 'Readme ')]
+  assert.equal(
+    withSnapshotPath(files, 'Readme ', 'tree', '', oid(7))[0],
+    files[2],
+  )
+})
+
+test('recent snapshot files keep only the latest safe location per path, without storing source', () => {
+  const root = [folder(0, 'snapshot')]
+  const nested = [...root, folder(1, 'docs')]
+  const target = {
+    ...file(1, 'a:1'),
+    text: 'one\ntwo\nthree',
+    ...sourceLines('one\ntwo\nthree'),
+    line: 1,
+    anchor: 3,
+  }
+  let recent = rememberFile([], nested, target)
+  assert.equal(recent[0].path, 'docs/a:1')
+  assert.equal(recent[0].line, '1-3')
+  assert.ok(!('text' in recent[0]) && !('lines' in recent[0]))
+  recent = rememberFile(recent, root, target)
+  recent = rememberFile(recent, nested, { ...target, line: 3 })
+  assert.deepEqual(
+    recent.map((row) => row.path),
+    ['docs/a:1', 'a:1'],
+  )
+  assert.equal(recent[0].line, '3')
+  assert.deepEqual(
+    rememberFile(recent, root, { ...target, lossy: true }),
+    recent,
+  )
+  assert.deepEqual(
+    rememberFile(recent, Array(33).fill(root[0]), target),
+    recent,
+  )
+  for (let n = 0; n < 12; n++)
+    recent = rememberFile(recent, root, file(n, 'binary:' + n))
+  assert.equal(recent.length, 8)
+  assert.equal(recent[0].path, 'binary:11')
+  assert.equal(recent[0].line, undefined)
+  assert.deepEqual(search(recent, 'binary:9'), [recent[2]])
+})
+
 test('paths traverse only listed object IDs and reuse already open ancestors', async () => {
   const root = { id: oid(0), entries: [folder(1, 'docs')] }
   const nested = { ...folder(1, 'docs'), entries: [folder(2, 'nested')] }
@@ -420,6 +526,43 @@ test('preview search treats code literally, matches lines once and honors page b
   assert.equal(blameStart(262144), 262001)
 })
 
+test('Match case and Whole word work independently with Unicode, identifiers and literal punctuation', () => {
+  const lines = [
+    'Key',
+    'keyboard',
+    'KEY',
+    'a_key',
+    '$ + key + $',
+    'key.name',
+    '𝓐key',
+    'key\u0301',
+    'key2',
+    'key KEY',
+    '$key',
+    'kEy',
+    'key_key key',
+    'key𝟘',
+  ]
+  const find = (options) =>
+    findLines(lines, 'key', 1, lines.length, options).matches
+  assert.deepEqual(find({ wholeWord: true }), [1, 3, 5, 6, 10, 12, 13])
+  assert.deepEqual(
+    find({ matchCase: true }),
+    [2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14],
+  )
+  assert.deepEqual(find({ wholeWord: true, matchCase: true }), [5, 6, 10, 13])
+  const result = findLines(['(a[0])', 'aa[0]'], 'a[0]', 1, 2, {
+    wholeWord: true,
+  })
+  assert.deepEqual(result.matches, [1])
+  assert.equal(result.pattern.exec('(a[0])').index, 1)
+  const later = findLines(lines, 'key', 12, 13, {
+    wholeWord: true,
+    matchCase: true,
+  })
+  assert.equal(later.pattern.exec(lines[12]).index, 8)
+})
+
 test('matching line navigation crosses blame pages, wraps and handles a single off-page match', () => {
   const matches = [7, 400, 401, 804]
   assert.deepEqual(matchCursor(matches, 400), {
@@ -474,4 +617,24 @@ test('Blame groups consecutive lines by exact commit within the current page', (
   assert.deepEqual(originBlocks(rows, 401), [401, 403, 405, 406])
   assert.deepEqual(originBlocks([], 1), [])
   assert.deepEqual(originBlocks(Array(400).fill(rows[0]), 801), [801])
+})
+
+test('Find origins matches blocks by author, subject and full ID within the current page', () => {
+  const ids = ['ba'.repeat(20), 'ac'.repeat(20), 'de'.repeat(32)]
+  const rows = [0, 0, 1, 0, 2, 2, 2].map((n) => ({
+    id: ids[n],
+    author: n === 2 ? 'Ana' : 'Alex',
+    subject: n === 1 ? 'Fix [issue]' : 'Refine <title>',
+  }))
+  const blocks = originBlocks(rows, 401)
+  const find = (query) => findOrigins(rows, 401, blocks, query)
+  assert.deepEqual(find('Alex <TiTle>'), { matches: [401, 404], lines: 3 })
+  assert.deepEqual(find('ALEX'), { matches: [401, 403, 404], lines: 4 })
+  assert.deepEqual(find('  [issue]  acac'), { matches: [403], lines: 1 })
+  assert.deepEqual(find(ids[2].toUpperCase()), { matches: [405], lines: 3 })
+  rows[2].subject = 'Revert ' + ids[2]
+  assert.deepEqual(find(ids[2]), { matches: [405], lines: 3 })
+  for (const query of ['  ', '.*', 'unknown', 'Ana [issue]'])
+    assert.deepEqual(find(query), { matches: [], lines: 0 })
+  assert.deepEqual(blocks, [401, 403, 404, 405])
 })

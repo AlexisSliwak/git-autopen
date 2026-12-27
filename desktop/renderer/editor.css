@@ -3,6 +3,8 @@
 .edit-stepper,
 #overrideNote,
 .scope-actions,
+.subject-tools,
+.subject-entry > div,
 .order-tools,
 .split-actions,
 .split-count,
@@ -143,6 +145,58 @@
 }
 #overrideNote > p {
   flex-basis: 100%;
+}
+#editForm [data-h='editSubjects'] {
+  margin-top: 6px;
+}
+#editForm [data-h='editSubjects'] + .edit-field {
+  margin-top: 10px;
+}
+#editForm:has([data-h='browseScope'][aria-expanded='true'])
+  [data-h='editSubjects'] {
+  display: none;
+}
+.subject-tools,
+.subject-entry {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.subject-tools {
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.subject-entry {
+  margin-top: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--faint);
+}
+.subject-entry > div {
+  margin-bottom: 3px;
+}
+.subject-entry code {
+  margin-right: auto;
+}
+.subject-entry > div span {
+  flex: 1 1 90px;
+  text-align: right;
+}
+.subject-entry .button.mini {
+  padding: 4px 6px;
+}
+.subject-entry .icon-button {
+  height: 26px;
+  width: 26px;
+}
+.subject-entry .icon-button:disabled {
+  opacity: 0.3;
+}
+.subject-entry:has([data-h='resetSubject']:enabled) code {
+  color: var(--accent);
+  font-weight: 600;
+}
+.subject-entry bdi {
+  display: block;
+  overflow-wrap: anywhere;
 }
 #editForm #messageInfo {
   font-size: 11px;

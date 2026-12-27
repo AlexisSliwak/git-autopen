@@ -377,8 +377,9 @@ function repositoryLabel() {
   )
 }
 function recentFolders(manage = false) {
+  const pinCount = model.recent.filter((entry) => entry.pinned).length
   return recentEntries()
-    .map(({ name, dir, index, pinned, label: custom }) => {
+    .map(({ name, dir, index, pinned, pinPosition, label: custom }) => {
       const display = custom || name
       const current = dir === model.repo?.dir
       const duplicate = model.recent.some(
@@ -391,7 +392,12 @@ function recentFolders(manage = false) {
       ${pinned ? glyph('pin') : icon('folder-git-2')}<span><bdi>${escape(display)}</bdi><bdi class="folder-path">${escape(dir)}</bdi></span>${current ? icon('check') : glyph('arrow')}</button>`
       if (!manage) return entry
       const pin = pinned ? 'Unpin repository' : 'Pin repository'
+      const position = pinPosition
+        ? `<select class="pin-order" aria-label="Pin position for ${label}" title="Move pin · position ${pinPosition} of ${pinCount}" data-index="${index}">
+          ${Array.from({ length: pinCount }, (_, i) => `<option ${pinPosition === i + 1 ? 'selected' : ''}>${i + 1}</option>`).join('')}</select>`
+        : ''
       return `<div class="recent-entry">${entry}
+      ${position}
       <button class="icon-button" data-action="editRecentLabel" data-index="${index}" aria-label="Edit label for ${label}" aria-haspopup="dialog" aria-keyshortcuts="F2" title="Edit display label (F2)">${glyph('edit')}</button>
       <button class="icon-button recent-pin" data-action="pinRecent" data-index="${index}" aria-label="${pin} ${label}" aria-pressed="${!!pinned}" title="${pin}">${glyph('pin')}</button>
       <button class="icon-button" data-action="forgetRecent" data-index="${index}" aria-label="Remove ${label} from recent repositories" title="Remove from recent repositories">${icon('x')}</button>
@@ -407,11 +413,32 @@ function locationButton() {
   const hint = shortcutOwner('L') ? '' : `<kbd>${shortcutLabel('L')}</kbd>`
   return `<button type="button" class="link" data-action="location" aria-haspopup="dialog">Open by path${hint}</button>`
 }
+// Chromium refocuses the opener with the caret at zero. Restore the
+// range synchronously so a selected action sees the original selection.
+function showWorkspaceDialog(dialog) {
+  const field = document.activeElement
+  if (field?.selectionStart == null) return dialog.showModal()
+  const { value, selectionStart, selectionEnd, selectionDirection } = field
+  function restore() {
+    if (dialog.open) return
+    field.removeEventListener('focus', restore)
+    dialog.removeEventListener('close', restore)
+    if (
+      document.activeElement === field &&
+      field.value === value &&
+      field.selectionStart !== null
+    )
+      field.setSelectionRange(selectionStart, selectionEnd, selectionDirection)
+  }
+  field.addEventListener('focus', restore)
+  dialog.addEventListener('close', restore)
+  dialog.showModal()
+}
 function showLocation() {
   if (repositories.open) repositories.close()
   locationPath.value = ''
   folderLocation.querySelector('.modal-error').textContent = ''
-  folderLocation.showModal()
+  showWorkspaceDialog(folderLocation)
 }
 folderLocation.addEventListener('cancel', (event) => {
   if (model.busy) event.preventDefault()
@@ -471,14 +498,14 @@ function showRepositories() {
     ${
       model.recent.length
         ? `${folderSearch('folderQuery', query)}
-      <p>Pin up to seven folders to keep them on this list.</p><div id="folderRows">${recentFolders(true)}</div>
+      <p>Pin up to seven folders. Choose a pin number to change the order.</p><div id="folderRows">${recentFolders(true)}</div>
       <p id="noFolders" class="no-folders" role="status" hidden>No matching repositories. Open a folder or clear the filter.</p>`
         : '<p>Open a local folder to get started.</p>'
     }
     <p class="modal-error" role="alert"></p>
     <div class="actions">${model.repo ? button('closeRepository', 'Close repository', null, 'quiet') : ''}${locationButton()}${openControl(model.recent.length < 2)}</div>`
   if (query && model.recent.length > 1) filterRecent(repositories, query)
-  if (!repositories.open) repositories.showModal()
+  if (!repositories.open) showWorkspaceDialog(repositories)
 }
 function filterRecent(root, query) {
   const tokens = query.trim().toLowerCase().split(/\s+/)
@@ -504,6 +531,22 @@ function togglePin(index) {
       announce(entry.pinned ? 'Repository unpinned.' : 'Repository pinned.')
     },
   )
+}
+async function movePin(select) {
+  const { index } = select.dataset
+  const entry = model.recent[index]
+  const position = Number(select.value)
+  if (model.busy || !entry?.pinned) return
+  // Roll back the native control until the session write succeeds.
+  select.value = String(entry.pinPosition)
+  const root = repositories.open ? repositories : content
+  await run('Moving pinned repository…', async () => {
+    adoptRecent(await api.movePin(entry.dir, position))
+    if (repositories.open) showRepositories()
+    announce('Moved pinned repository to position ' + position + '.')
+  })
+  if (!model.error)
+    root.querySelector(`.pin-order[data-index="${index}"]`)?.focus()
 }
 function editRecentLabel(index) {
   const entry = model.recent[index]
@@ -687,11 +730,51 @@ function workspaceView() {
     ${repositoryStatus()}</section>
     ${hasDraft() || historyWorkspace.hasEditor() ? draftTools() : ''}
     ${plan ? planView(plan) : ''}
+    ${lastHistoryView()}
     <div class="lower">
     <section class="panel">${panelHead('Signing workspace', 'key-round', button('profile', p ? 'Edit profile' : 'Signing profile', null, 'mini quiet'))}${profile}</section>
-    <section class="panel">${panelHead('Backups', 'archive')}<div class="pad"><p class="hint">${model.reversal ? 'Review the last rewrite and its saved tip.' : 'Each rewrite saves the original branch tip. Browse it or create a recovery branch.'}</p>
-    ${button('backups', 'View backup history', 'history', 'mini')}</div></section></div>
+    <section class="panel">${panelHead('Backups', 'archive')}<div class="pad">${overviewBackups()}</div></section></div>
       ${!hasDraft() && !historyWorkspace.hasEditor() ? draftTools() : ''}`
+}
+function overviewBackups() {
+  const last = model.reversal
+  const history = button('backups', 'View backup history', 'history', 'mini')
+  if (!last || model.pending)
+    return `<p class="hint">Each rewrite saves the original branch tip. Browse it or create a recovery branch.</p>${history}`
+  return `<p class="hint">Last rewrite on <bdi>${escape(shortBranch(last.branch))}</bdi> · ${last.redo ? 'Redo' : 'Undo'} source <code>${escape(last.tip.slice(0, 12))}</code></p>
+    <div class="actions">${button('showLastBackup', 'Show saved tip', 'archive', 'mini')}${history}</div>`
+}
+function viewStats(view) {
+  return `${view.visible.toLocaleString()} shown of ${view.loaded.toLocaleString()} loaded · ${view.selected.toLocaleString()} selected`
+}
+function lastHistoryView() {
+  const view = historyWorkspace.overview()
+  if (!view?.loaded) return ''
+  return `<section class="panel section last-history">
+    <div class="draft-caption">${glyph('history')}<h2>Last history view</h2>
+      <bdi title="${escape(view.sourceName || view.scope)}">${escape(view.scope)}</bdi>
+      <span>${viewStats(view)}</span>
+    </div>
+    ${view.stale ? '<p class="view-stale">The branch or tip changed. These commits are from the previous view.</p>' : ''}
+    ${view.focus ? `<button class="link view-focus" data-action="history" title="Return to History · ${escape(view.focus)}"><code>${escape(view.focus.slice(0, 12))}</code><bdi>${escape(previewText(view.subject) || '(no subject)')}</bdi>${glyph('arrow')}</button>` : ''}
+    ${button('copyHistoryView', 'Copy view summary', 'copy', 'mini quiet')}
+  </section>`
+}
+function copyHistoryView() {
+  const view = historyWorkspace.overview()
+  if (!view) return
+  const summary = [
+    'Last history view · ' + view.scope,
+    view.stale && 'The branch or tip has changed since this view was loaded.',
+    view.head &&
+      `HEAD (${shortBranch(view.branch) || 'detached'}) · ${view.head}`,
+    view.focus && `Focused commit · ${view.focus} ${view.subject}`,
+    viewStats(view),
+  ]
+  return copyWorkspaceText(
+    summary.filter(Boolean).join('\n'),
+    'History view summary',
+  )
 }
 function repositoryStatus() {
   const check = model.repositoryCheck
@@ -1225,6 +1308,7 @@ const actions = {
     return copyWorkspaceText(summary.join('\n'), 'Signing summary')
   },
   copyPath: () => copyWorkspaceText(model.repo?.dir, 'Repository path'),
+  copyHistoryView,
   copyBranch: () => copyWorkspaceText(model.repo?.branch, 'Branch name'),
   copyError: () => copyWorkspaceText(model.error, 'Error message'),
   blockedGuide: () =>
@@ -1405,11 +1489,15 @@ const actions = {
       { focusDiff: true },
     ),
   clearBackups: backupList.clear,
+  restoreBackupFilters: backupList.restoreFilters,
+  olderBackup: backupList.older,
+  newerBackup: backupList.newer,
   backupFilters: backupList.toggleFilters,
   showPinnedBackup: backupList.showPin,
   showBackupSource: () =>
     backupList.locate({ ref: model.reversal.backup, tip: model.reversal.tip }),
   showPendingBackup: () => showBackup(model.pending),
+  showLastBackup: () => showBackup(model.reversal),
   showSignedBackup: () => showBackup(model.result),
   pinBackup: backupList.pin,
   unpinBackup: () => backupList.pin(),
@@ -1604,7 +1692,7 @@ document.addEventListener('input', (event) => {
       event.target.value,
     )
   if (event.target.matches('#backupQuery,#backupFrom,#backupThrough'))
-    return backupList.update()
+    return backupList.filterChanged(event.target)
   if (event.target.id === 'guideQuery') return filterGuide(event.target.value)
   if (model.page === 'history') historyWorkspace.input(event.target)
   if (event.target.form?.id === 'profileForm' && event.target.name) {
@@ -1614,8 +1702,9 @@ document.addEventListener('input', (event) => {
   }
 })
 document.addEventListener('change', (event) => {
-  if (event.target.matches('#currentBackups,#latestBackup'))
-    return backupList.update()
+  if (event.target.matches('.pin-order')) return movePin(event.target)
+  if (event.target.matches('#currentBackups,#latestBackup,#distinctBackups'))
+    return backupList.filterChanged(event.target)
   if (model.page === 'history') historyWorkspace.change(event.target)
   if (event.target.id === 'identityPicker' && event.target.value !== '')
     return chooseIdentity(Number(event.target.value))

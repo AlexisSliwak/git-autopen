@@ -131,6 +131,8 @@ const historyEditor = (() => {
   }
   async function readRow(d, id) {
     const row = await api.detail(id)
+    if (row.id !== id)
+      throw new Error('Unexpected commit. Open the selection again.')
     if (d.rows.length === 1) d.rows[0] = row
     else {
       // Keep the graph's bounded subjects stable as full messages arrive.
@@ -402,7 +404,7 @@ const historyEditor = (() => {
       if (
         error instanceof EditProblem &&
         s.editor.operation === 'edit' &&
-        s.editor.scope !== error.scope
+        (s.editor.scope !== error.scope || s.editor.subjectPage)
       ) {
         showScope(s, error.scope, refresh).then((opened) => {
           if (opened) reveal()
@@ -550,6 +552,13 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     `${row.author} <${row.email}>`,
     `${row.committer} <${row.committerEmail}>`,
   ]
+  const firstLine = (text) => text.split('\n', 1)[0].replace(/\r$/, '')
+  function draftSubject(d, row) {
+    const fields = d.overrides.get(row.id)
+    if (fields?.mode !== 'reword' || !editsMessage(fields)) return ''
+    const title = firstLine(fields.message)
+    return title === firstLine(fields.original ?? row.message) ? '' : title
+  }
   function scopePage(d, query, offset = 0, kind = 'all') {
     const term = query.trim().toLowerCase()
     const position = /^#(\d+)$/.exec(term)
@@ -575,7 +584,8 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         if (
           term &&
           !d.rows[i].id.includes(term) &&
-          !d.scopeTerms[i].includes(term)
+          !d.scopeTerms[i].includes(term) &&
+          !draftSubject(d, d.rows[i]).toLowerCase().includes(term)
         )
           continue
         if (total >= offset && indices.length < scopePageSize) indices.push(i)
@@ -651,7 +661,17 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         ? histButton(verb + 'Shown', `${label} shown (${count})`, '', 'quiet')
         : ''
     }
-    const controls = bulk('skip', 'Skip') + bulk('rejoin', 'Rejoin')
+    const controls =
+      bulk('skip', 'Skip') +
+      bulk('rejoin', 'Rejoin') +
+      (canEditSubjects(d)
+        ? histButton(
+            'editShownSubjects',
+            'Edit shown subjects',
+            'edit',
+            'quiet',
+          )
+        : '')
     return (
       pages +
       (controls ? `<div class="scope-actions">${controls}</div>` : '') +
@@ -661,6 +681,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
           const status = scopeKind(d, row)
           const short = row.id.slice(0, 8)
           const title = escape(scopeSubject(row))
+          const draft = draftSubject(d, row)
           const skip = actions[n] === 'skip'
           const action = actions[n]
             ? histButton(
@@ -673,7 +694,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
             : `<span class="scope-override">${status === 'skipped' ? 'Skipped' : 'Override'}</span>`
           return `<div class="scope-row">
           <button type="button" data-h="chooseScope" data-index="${i}" aria-pressed="${row.id === d.scope}">
-          <span>#${i + 1}</span><code>${short}</code><bdi title="${title}">${title}${matchedPerson(row, term)}</bdi>
+          <span>#${i + 1}</span><code>${short}</code><bdi title="${title}">${title}${draft ? `<small>Draft · ${escape(scopeLabel(draft))}</small>` : ''}${matchedPerson(row, term)}</bdi>
           </button>${action}</div>`
         })
         .join('')
@@ -717,6 +738,149 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       ? `Group settings · ${d.rows.length - d.overrides.size} of ${d.rows.length}`
       : `All ${d.rows.length} selected commits`
   }
+  const canEditSubjects = (d) =>
+    d.operation === 'edit' &&
+    d.rows.length > 1 &&
+    d.scope === 'all' &&
+    d.common.mode === 'keep'
+
+  function subjectEntry(d, index, row) {
+    const before = d.overrides.get(row.id)
+    const blocked = (reason) => ({ index, row, reason })
+    if (!canReword(row))
+      return blocked(
+        row.flags.includes('truncated') || row.flags.includes('malformed')
+          ? 'Incomplete commit'
+          : 'Check text encoding',
+      )
+    if (before && !hasEdits(before)) return blocked('Skipped')
+    if (before && before.mode !== 'reword')
+      return blocked('Another message mode')
+    const edited = before && editsMessage(before)
+    const text = edited ? before.message : row.message
+    // Reword adds a final LF. Leave a nonstandard ending to the full editor
+    // and keep CRLF, body, trailers and extra line breaks out of the input.
+    if (!edited && text && !text.endsWith('\n'))
+      return blocked('No final newline')
+    const initial = firstLine(text)
+    if (initial.includes('\r') || (!edited && text && !initial.trim()))
+      return blocked('Unusual first line')
+    return { index, row, before, initial, tail: text.slice(initial.length) }
+  }
+
+  async function showSubjects(s, action, offset = 0) {
+    const d = s.editor
+    if (!canEditSubjects(d)) return
+    const shown = action === 'editShownSubjects'
+    const page = d.subjectPage
+    if (action === 'pageSubjects') {
+      if (!page || (offset !== page.next && offset !== page.previous)) return
+    } else if (page || (shown && !d.scopeSearch)) return
+    const search = shown ? d.scopeSearch : { query: '', offset }
+    const { indices, previous, next } = scopePage(
+      d,
+      search.query,
+      search.offset,
+      search.kind,
+    )
+    if (!indices.length) return
+    const entries = []
+    await run('Reading commit messages…', async () => {
+      // The detail reader is serial. Publish a page only after every read
+      // succeeds so an interrupted page change keeps the current inputs.
+      for (const index of indices) {
+        const { id } = d.rows[index]
+        const row = d.details.get(id) ?? (await readRow(d, id))
+        entries.push(subjectEntry(d, index, row))
+      }
+      d.subjectPage = {
+        entries,
+        shown,
+        previous: shown ? null : previous,
+        next: shown ? null : next,
+      }
+    })
+    if (s.editor !== d || d.subjectPage?.entries !== entries) return
+    const inputs = document
+      .querySelector('.subject-list')
+      ?.querySelectorAll('[data-subject-index]')
+    const input =
+      offset === page?.previous ? inputs?.[inputs.length - 1] : inputs?.[0]
+    if (input) {
+      input.focus()
+      input.select()
+    } else refocus('[data-h="doneSubjects"]')
+  }
+
+  function setSubject(d, index, value, control) {
+    const entry = d.subjectPage?.entries.find((item) => item.index === index)
+    if (!entry || entry.reason) return false
+    const { row, before, initial, tail } = entry
+    value ??= initial
+    if (/[\r\n]/.test(value) || value.length + tail.length > 1048576)
+      return false
+    const changed = value !== initial
+    if (!changed && d.overrides.get(row.id) === before) return false
+    if (changed) {
+      entry.fields ??= before ?? inherited(row, d.common)
+      d.overrides.set(row.id, { ...entry.fields, message: value + tail })
+      if (d.lastReset?.id === row.id) d.lastReset = null
+    } else if (before) d.overrides.set(row.id, before)
+    else d.overrides.delete(row.id)
+    const undo = control
+      ?.closest?.('.subject-entry')
+      ?.querySelector('[data-h="resetSubject"]')
+    if (undo) {
+      undo.disabled = !changed
+      undo.toggleAttribute('data-block', !changed)
+    }
+    d.dirty = true
+    return true
+  }
+
+  function subjectList(d) {
+    const { entries, previous, next, shown } = d.subjectPage
+    const nav = (index, label, graphic) =>
+      histIcon(
+        'pageSubjects',
+        label,
+        graphic,
+        `data-index="${index ?? ''}" ${disabled(index === null)}`,
+      )
+    const line = ({ index, row, before, initial, tail, reason }) => {
+      const short = row.id.slice(0, 8)
+      const fields = d.overrides.get(row.id)
+      const changed = fields !== before
+      const value =
+        !reason && changed
+          ? fields.message.slice(0, fields.message.length - tail.length)
+          : initial
+      return `<div class="subject-entry">
+        <div><code title="${row.id}">#${index + 1} · ${short}</code>
+          ${reason ? `<span>${reason}</span>` : histIcon('resetSubject', 'Undo this page’s subject change for ' + short, 'undo', `data-index="${index}" ${disabled(!changed)}`)}
+          ${histButton('chooseScope', 'Open', '', 'quiet', `data-index="${index}" aria-label="Open full editor for ${short}"`)}
+        </div>
+        ${
+          reason
+            ? `<bdi>${escape(scopeSubject(row))}</bdi>`
+            : `<label class="edit-field"><input data-subject-index="${index}" id="subject-${index}" aria-label="Subject of commit ${index + 1}, ${short}" maxlength="${1048576 - tail.length}" value="${escape(value)}"></label>`
+        }
+        </div>`
+    }
+    return `<div class="subject-tools">
+      ${histButton('doneSubjects', 'Back to group', 'previous', 'quiet')}
+      ${
+        shown
+          ? '<span>Shown commits</span>'
+          : `<div class="edit-stepper">${nav(previous, 'Previous subjects', 'previous')}
+        <span role="status">${entries[0].index + 1}–${entries.at(-1).index + 1} of ${d.rows.length}</span>
+        ${nav(next, 'Next subjects', 'arrow')}</div>`
+      }
+      </div>
+      <p class="edit-note">Edit the first line only. Each change creates an individual override with the current settings. Enter moves forward, Shift+Enter moves back.</p>
+      <div class="subject-list">${entries.map(line).join('')}</div>`
+  }
+
   const scopeControl = (d) =>
     d.rows.length > nativeLimit ? '#scopeFind' : '#edit-scope'
   function editScope(d) {
@@ -790,6 +954,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     return `${editScope(d)}
       ${single && !canReword(single) ? '<p class="key-warning">This message cannot be safely edited as plain UTF-8.</p>' : ''}
       <div class="edit-group">${select('mode', 'Message', options, f.mode)}${body}
+        ${canEditSubjects(d) ? histButton('editSubjects', 'Edit subjects', 'edit', 'quiet') : ''}
         ${field('trailer', 'Trailer (optional)', f.trailer, 'Co-authored-by: Name <you@example.com>')}</div>
       <div class="edit-group"><h3>Identity and time</h3>${person(f, true)}${person(f, false)}${dates(f)}</div>
       <div class="edit-group">${select(
@@ -1329,10 +1494,14 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     const count = reviewFilters.get(review).viewed.size
     return `Viewed ${count.toLocaleString()} of ${review.impacts.length.toLocaleString()} listed`
   }
+  const searchHint = (side) =>
+    side === 'all'
+      ? 'Find ID, message or identity'
+      : 'Search changed values only'
   function reviewTools(s) {
     const r = s.review
     const filters = reviewFilters.get(r)
-    const { query, kind } = filters
+    const { query, kind, side } = filters
     // A read-only preview has a fixed set of changes, even when its tab is reopened.
     filters.choices ??= Object.entries(categories)
       .filter(
@@ -1342,8 +1511,23 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
           r.impacts.some((item) => match(item, s)),
       )
       .map(([id, [name]]) => [id, name])
+    const sides =
+      r.operation === 'edit' &&
+      filters.choices.some(([key]) => key === 'messages' || key === 'people')
     return `<div class="impact-tools">
-      <input type="search" id="impactFind" aria-label="Search affected commits" placeholder="Find ID, message or identity" maxlength="4096" value="${escape(query)}">
+      <input type="search" id="impactFind" aria-label="Search affected commits" placeholder="${searchHint(side)}" maxlength="4096" value="${escape(query)}">
+      ${
+        sides
+          ? `<select id="impactSide" aria-label="Search before or after changes" title="Before and After search changed messages, identities and dates only">${htmlOptions(
+              [
+                ['all', 'Search all text'],
+                ['before', 'Before only'],
+                ['after', 'After only'],
+              ],
+              side,
+            )}</select>`
+          : ''
+      }
       <select id="impactKind" aria-label="Filter affected commits">${htmlOptions([['all', 'All changes'], ...filters.choices], kind)}</select>
     </div>
     <div class="impact-progress edit-note">
@@ -1353,10 +1537,16 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     </div>`
   }
   const impactTerms = new WeakMap()
-  function indexImpacts(s, partial = false) {
+  function identityTerms(value) {
+    if (!value) return ''
+    const displayed = identityLabel(value)
+    return value === displayed ? value : value + '\0' + displayed
+  }
+  function indexImpacts(s, side, partial = false) {
     const r = s.review
-    if (!impactTerms.has(r))
+    if (impactTerms.get(r)?.side !== side)
       impactTerms.set(r, {
+        side,
         labels: new Array(r.impacts.length),
         withText: [],
         next: 0,
@@ -1371,6 +1561,24 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
         break
       const i = index.next++
       const item = r.impacts[i]
+      if (side !== 'all') {
+        // Only the changed fields have a Before/After pair. In particular,
+        // the graph subject is never evidence of a proposed message.
+        const before = side === 'before'
+        const message = before ? item.oldMessage : item.newMessage
+        const author = before ? item.oldAuthor : item.author
+        const committer = before ? item.oldCommitter : item.committer
+        if (!message && !author && !committer) continue
+        index.labels[i] = [
+          message,
+          identityTerms(author),
+          identityTerms(committer),
+        ]
+          .join('\0')
+          .toLowerCase()
+        index.withText.push(i)
+        continue
+      }
       const subject = s.byId.get(item.id)?.message || ''
       if (
         !item.subject &&
@@ -1389,10 +1597,10 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
           subject,
           item.oldMessage,
           item.newMessage,
-          item.oldAuthor,
-          item.author,
-          item.oldCommitter,
-          item.committer,
+          identityTerms(item.oldAuthor),
+          identityTerms(item.author),
+          identityTerms(item.oldCommitter),
+          identityTerms(item.committer),
         ]
           .join('\0')
           .toLowerCase()
@@ -1403,11 +1611,18 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
   }
   function impactPage(
     s,
-    { query = '', kind = 'all', offset = 0, hideViewed, viewed } = {},
+    {
+      query = '',
+      kind = 'all',
+      side = 'all',
+      offset = 0,
+      hideViewed,
+      viewed,
+    } = {},
   ) {
     const { impacts } = s.review
     const needle = query.trim().toLowerCase()
-    const terms = needle ? indexImpacts(s) : null
+    const terms = needle ? indexImpacts(s, side) : null
     const match = kind === 'all' ? null : categories[kind][1]
     const filtered = !!(terms || match || hideViewed)
     let total = 0
@@ -1417,7 +1632,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       items.push(...impacts.slice(offset, offset + pageSize))
     } else {
       // A text query can skip descendants for which only a hex ID is available.
-      const textOnly = terms && /[^a-f0-9]/.test(needle)
+      const textOnly = terms && (side !== 'all' || /[^a-f0-9]/.test(needle))
       const size = textOnly ? terms.withText.length : impacts.length
       for (let n = 0; n < size; n++) {
         const i = textOnly ? terms.withText[n] : n
@@ -1515,10 +1730,11 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     const filters = reviewFilters.get(r)
     if (scope) scope.innerHTML = applyButton(r)
     const count = r.impacts.length
+    const index = impactTerms.get(r)
     if (
       !filters.query.trim() ||
       count <= 4096 ||
-      impactTerms.get(r)?.next === count
+      (index?.side === filters.side && index.next === count)
     ) {
       results.innerHTML = impactResults(s)
       return
@@ -1531,7 +1747,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       '<p class="edit-note" role="status">Searching available commits…</p>'
     function advance() {
       if (results.isConnected && s.review === r && filters.query.trim()) {
-        if (indexImpacts(s, true).next < count) {
+        if (indexImpacts(s, filters.side, true).next < count) {
           requestAnimationFrame(advance)
           return
         }
@@ -1547,6 +1763,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       reviewFilters.set(r, {
         query: '',
         kind: 'all',
+        side: 'all',
         offset: 0,
         viewed: new Set(),
         hideViewed: false,
@@ -1595,11 +1812,20 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       if (op === 'edit' || op === 'drop') return true
       return op === 'split' ? d.rows.length === 1 : d.rows.length > 1
     })
+    const title = d.subjectPage
+      ? 'Edit subjects'
+      : d.rows.length === 1
+        ? 'Edit commit'
+        : 'Edit ' + d.rows.length + ' commits'
     return `<form id="editForm"><div class="scroll-pane">
-      <div class="editor-heading"><h2>${d.rows.length === 1 ? 'Edit commit' : 'Edit ' + d.rows.length + ' commits'}</h2>
+      <div class="editor-heading"><h2>${title}</h2>
         ${d.rows.length === 1 ? `<code>${d.rows[0].id.slice(0, 8)}</code>` : ''}</div>
-      ${select('operation', 'Operation', list, d.operation)}
-      ${d.operation === 'edit' ? metadata(d) : structure(d, s.byId)}
+      ${
+        d.subjectPage
+          ? subjectList(d)
+          : select('operation', 'Operation', list, d.operation) +
+            (d.operation === 'edit' ? metadata(d) : structure(d, s.byId))
+      }
     </div><p id="editProblem" aria-live="assertive" aria-atomic="true"></p>
     <div class="edit-footer">${histButton('discardEdit', 'Cancel', '', 'quiet')}<span class="grow"></span>
       <button type="submit" class="button primary mini" id="previewEdits" title="Review changes (${mac ? '⌘' : 'Ctrl+'}Enter)" aria-keyshortcuts="${mac ? 'Meta' : 'Control'}+Enter" ${disabled(d.operation !== 'edit' && d.rows.length > 128)}>${icon('scan-line')}Review changes</button></div></form>`
@@ -1633,16 +1859,27 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       if (el.dataset.viewImpact)
         viewImpact(s, el.dataset.viewImpact, el.checked)
       else if (
-        ['impactFind', 'impactKind', 'impactHideViewed'].includes(el.id)
+        ['impactFind', 'impactKind', 'impactSide', 'impactHideViewed'].includes(
+          el.id,
+        )
       ) {
         const filters = reviewFilters.get(s.review)
         if (el.id === 'impactFind') filters.query = el.value
         else if (el.id === 'impactHideViewed') filters.hideViewed = el.checked
-        else filters.kind = el.value
+        else if (el.id === 'impactSide') {
+          filters.side = el.value
+          document.querySelector('#impactFind').placeholder = searchHint(
+            filters.side,
+          )
+        } else filters.kind = el.value
         filters.offset = 0
         updateImpacts(s)
       }
       return false
+    }
+    if (d.subjectPage) {
+      clearProblem(el.form, el)
+      return setSubject(d, Number(el.dataset.subjectIndex), el.value, el)
     }
     if (el.id === 'scopeFind' || el.id === 'scopeKind') {
       showScopeResults(d, el.form, {
@@ -1680,7 +1917,8 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
         d.scope !== 'all' &&
         (before !== d.overrides.size ||
           edited !== hasEdits(active(d)) ||
-          (!edited && d.scopeSearch))
+          (d.scopeSearch &&
+            (!edited || (key === 'message' && active(d).mode === 'reword'))))
       ) {
         el.form.querySelector('#overrideNote').innerHTML = overrideNote(d)
         if (d.scopeSearch)
@@ -1769,6 +2007,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
         row && !d.overrides.has(id) ? inherited(row, d.common) : null
       d.scope = id
       d.scopeSearch = null
+      d.subjectPage = null
       // Leave a review only after the requested commit is ready to inspect.
       endReview(s)
     }
@@ -1883,11 +2122,16 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
         return
       filters.query = ''
       filters.kind = kind
+      filters.side = 'all'
       filters.offset = 0
       filters.hideViewed = false
       const hide = document.querySelector('#impactHideViewed')
       if (hide) hide.checked = false
-      document.querySelector('#impactFind').value = ''
+      const side = document.querySelector('#impactSide')
+      if (side) side.value = filters.side
+      const find = document.querySelector('#impactFind')
+      find.value = ''
+      find.placeholder = searchHint(filters.side)
       document.querySelector('#impactKind').value = kind
       updateImpacts(s)
       refocus(kind === 'all' ? '#impactFind' : '#impactKind')
@@ -1897,6 +2141,21 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     const d = s.editor
     if (!d) return
     if (s.review) return reviewCommand(s, action, button, refresh)
+    if (action === 'editSubjects' || action === 'editShownSubjects')
+      return showSubjects(s, action)
+    if (action === 'pageSubjects')
+      return showSubjects(s, action, Number(button.dataset.index))
+    if (action === 'resetSubject') {
+      const index = Number(button.dataset.index)
+      if (setSubject(d, index)) redraw(refresh, '#subject-' + index)
+      return
+    }
+    if (action === 'doneSubjects') {
+      if (!d.subjectPage) return
+      d.subjectPage = null
+      refresh()
+      return refocus(d.scopeSearch ? '#scopeFind' : '[data-h="editSubjects"]')
+    }
     if (action === 'browseScope') {
       const current = Math.max(
         0,
@@ -2141,6 +2400,29 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
   }
   function key(event) {
     if (event.altKey || event.isComposing) return false
+    if (
+      !event.ctrlKey &&
+      !event.metaKey &&
+      event.target.dataset?.subjectIndex !== undefined &&
+      event.key === 'Enter'
+    ) {
+      if (event.repeat) return true
+      const form = event.target.form
+      const inputs = [...form.querySelectorAll('[data-subject-index]')]
+      const next =
+        inputs[inputs.indexOf(event.target) + (event.shiftKey ? -1 : 1)]
+      if (next) {
+        next.focus()
+        next.select()
+      } else {
+        const page = form.querySelectorAll('[data-h="pageSubjects"]')[
+          event.shiftKey ? 0 : 1
+        ]
+        if (page && !page.disabled) page.click()
+        else refocus('[data-h="doneSubjects"]')
+      }
+      return true
+    }
     if ((event.ctrlKey || event.metaKey) && /^[zy]$/i.test(event.key)) {
       const binding = shortcutCombination(event)
       if (
@@ -2169,9 +2451,15 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
         : event.ctrlKey && !event.metaKey) &&
       !shortcutOwner('F')
     ) {
-      const input = event.target
+      let input = event.target
         .closest?.('#editForm, .edit-review')
-        ?.querySelector('#scopeFind, #splitFind, #impactFind')
+        ?.querySelector(
+          '#scopeFind, #splitFind, #impactFind, [data-h="doneSubjects"]',
+        )
+      if (input?.dataset?.h === 'doneSubjects') {
+        input.click()
+        input = document.querySelector('#scopeFind')
+      }
       if (input) {
         if (input.id === 'scopeFind' && input.hidden)
           input

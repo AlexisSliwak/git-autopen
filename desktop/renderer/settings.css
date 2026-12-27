@@ -30,32 +30,75 @@
 body.compact .settings-heading .page-title {
   margin: 0;
 }
-.settings-search {
+.settings-search,
+.diagnostic-search {
   position: relative;
   display: flex;
   align-items: center;
   width: min(310px, 100%);
   margin: 0;
 }
+.settings-heading:has(~ #settingsTrail:not(:empty)) {
+  margin-bottom: 4px;
+}
+.settings-heading:has(~ #settingsTrail:not(:empty)) .page-title p,
+#settingsTrail:empty {
+  display: none;
+}
+/* Keep search navigation just below the 58px workspace toolbar. */
+main:has(#settingsReturn) {
+  scroll-padding-top: 108px;
+}
+#settingsTrail {
+  position: sticky;
+  top: 58px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  margin-bottom: 18px;
+  background: var(--bg);
+  padding-block: 2px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+#settingsTrail bdi {
+  margin-inline: 4px;
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#settingsTrail .icon-button[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+}
 #settingsReturn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-left: auto;
+  padding-left: 0;
+  margin-right: 6px;
 }
 .settings-search .glyph,
+.diagnostic-search .glyph,
 .settings-search kbd {
   position: absolute;
   pointer-events: none;
   color: var(--muted);
 }
-.settings-search .glyph {
+.settings-search .glyph,
+.diagnostic-search .glyph {
   left: 11px;
 }
 .settings-search kbd {
   right: 10px;
 }
-.settings-search input {
+.settings-search input,
+.diagnostic-search input {
   padding-left: 35px;
   font-weight: 430;
 }
@@ -177,6 +220,14 @@ body.compact .settings-heading .page-title {
 }
 .setting-label .link {
   padding: 2px 0;
+}
+.paused-setting:not(:empty) {
+  border-radius: 5px;
+  padding: 3px 7px;
+  background: var(--amber-wash);
+  color: var(--amber);
+  font-size: 11px;
+  font-weight: 550;
 }
 .setting-row p,
 .settings-foot p,
@@ -424,6 +475,12 @@ p.settings-note > .icon {
   flex-wrap: wrap;
   padding-block: 13px;
 }
+.shortcut-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
 #shortcutFilter {
   margin-left: auto;
   width: auto;
@@ -530,6 +587,20 @@ p.settings-note > .icon {
 .diagnostic-context {
   padding: 0 22px 14px;
 }
+.diagnostic-panel .panel-head {
+  flex-wrap: wrap;
+}
+.diagnostic-panel .panel-head .button {
+  margin-left: 0;
+}
+.diagnostic-search {
+  flex: 1 1 206px;
+  min-width: 0;
+}
+.diagnostic-search input {
+  font-size: 12px;
+  height: 35px;
+}
 .diagnostic-context {
   justify-content: space-between;
   color: var(--muted);
@@ -542,6 +613,7 @@ p.settings-note > .icon {
   margin: 0;
   font-size: 12px;
   cursor: pointer;
+  white-space: nowrap;
 }
 .diagnostic-launch input {
   width: 15px;
@@ -554,6 +626,7 @@ p.settings-note > .icon {
 }
 .diagnostic-latest .link {
   overflow-wrap: anywhere;
+  text-align: right;
 }
 .diagnostic-filters select {
   width: auto;

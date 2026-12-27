@@ -17,6 +17,7 @@ for (const name of [
   'clearRecent',
   'forgetRecent',
   'pinRecent',
+  'movePin',
   'labelRecent',
   'program',
   'keys',

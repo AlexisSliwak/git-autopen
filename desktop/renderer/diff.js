@@ -253,19 +253,56 @@ const diffViewer = (() => {
     if (!left.slice(0, start).trim() && !left.slice(leftEnd).trim()) return null
     return { start, leftEnd, rightEnd }
   }
-  function matchesPath({ path, from }, term) {
+  // Line counts cannot distinguish an empty file from a mode-only change.
+  // A clipped deletion may also be the first half of a type change.
+  function fileKind(file, part, hasBase, clipped) {
+    if (!hasBase) return 'added'
+    if (file.from) return 'renamed'
+    const start = part ? part.indexOf('\n') + 1 : 0
+    if (!start || part.indexOf('\n', start) < 0) return ''
+    if (part.startsWith('new file mode ', start)) return 'added'
+    // A partial next header can match the start of the deleted path. Only
+    // sections with a confirmed creation header represent a type change.
+    if (
+      part.startsWith('deleted file mode ', start) &&
+      !part.includes('\nnew file mode ')
+    )
+      return clipped ? '' : 'deleted'
+    return 'modified'
+  }
+  // Sort the file indices once per order change. The patch, viewed marks
+  // and search results always refer to the original Git order.
+  function fileOrder(files, sort) {
+    if (!sort) return
+    const direction = sort === 'most' ? -1 : 1
+    return [...files.keys()].sort((a, b) => {
+      const left = files[a],
+        right = files[b]
+      if (left.added === null || right.added === null)
+        return Number(left.added === null) - Number(right.added === null)
+      return (
+        direction * (left.added + left.deleted - right.added - right.deleted)
+      )
+    })
+  }
+  function matchesFile({ path, from, added }, i, term, { fileKind, kinds }) {
+    const type = added === null ? 'binary' : 'text'
+    if (fileKind && fileKind !== type && fileKind !== kinds[i]) return false
     return (
       !term ||
       path.toLowerCase().includes(term) ||
       from?.toLowerCase().includes(term)
     )
   }
-  function matchingFiles(files, filter, excluded) {
+  function matchingFiles(files, filter, excluded, options = {}) {
     const term = filter.toLowerCase()
     const indices = []
-    files.forEach((file, index) => {
-      if (!excluded?.has(index) && matchesPath(file, term)) indices.push(index)
-    })
+    for (const index of options.ordered ?? files.keys())
+      if (
+        !excluded?.has(index) &&
+        matchesFile(files[index], index, term, options)
+      )
+        indices.push(index)
     return indices
   }
   // A clipped diff can contain thousands of numstat entries. Keep both file
@@ -329,10 +366,26 @@ const diffViewer = (() => {
       ? current.index
       : result.files.findIndex((file) => file.path === selectedPath)
     const fileFilter = current?.fileFilter ?? ''
+    const fileSort = current?.fileSort ?? ''
+    const review = {
+      kinds: result.files.map((file, i) =>
+        fileKind(
+          file,
+          parts[i],
+          !!base,
+          result.clipped && i >= parts.length - 1,
+        ),
+      ),
+      fileKind: current?.fileKind ?? '',
+      fileSort,
+      ordered: fileOrder(result.files, fileSort),
+      optionsOpen: current?.optionsOpen ?? false,
+    }
     const visibleFiles = matchingFiles(
       result.files,
       fileFilter,
       hideViewed ? viewed : null,
+      review,
     )
     const split = current?.split ?? model.diffSplit
     const comparing = !!options.comparing || !!selected || !!current?.comparing
@@ -367,6 +420,7 @@ const diffViewer = (() => {
       scope: current?.scope || '',
       match: 0,
       fileFilter,
+      ...review,
       viewed,
       hideViewed,
       visibleFiles,
@@ -394,14 +448,38 @@ const diffViewer = (() => {
     const path = (side === 'old' && file.from) || file.path
     return /[\r\n�]/.test(path) ? '' : path
   }
+  function pathList({ files, visibleFiles }) {
+    const paths = []
+    for (const i of visibleFiles) {
+      const path = linePath(files[i], 'new')
+      if (!path || /[\u0085\u2028\u2029]/.test(path)) return ''
+      paths.push(path)
+    }
+    return paths.join('\n')
+  }
   function snapshotLocation(d, side, line) {
-    const id = side === 'old' ? d.base : d.target
-    const path = linePath(d.files[d.index], side)
+    const file = d.files[d.index]
+    const old = side === 'old'
+    const id = old ? d.base : d.target
+    const kind = d.kinds?.[d.index]
+    if (kind === (old ? 'added' : 'deleted')) return
+    // An incomplete patch can still prove a revision exists via numstat.
+    if (!line && kind === '' && !(old ? file.deleted : file.added)) return
+    const path = linePath(file, side)
     if (id && path) return { id, path, line }
   }
   function openSnapshot(d, number) {
     const target = snapshotLocation(d, number.dataset.side, number.textContent)
     if (target) return historyWorkspace.finder('tree', undefined, target)
+  }
+  function snapshotPicker(d) {
+    const before = snapshotLocation(d, 'old')
+    const after = snapshotLocation(d, 'new')
+    if (!before && !after) return ''
+    const choices = [['', 'Open…']]
+    if (before) choices.push(['old', 'Before · ' + before.id.slice(0, 8)])
+    if (after) choices.push(['new', 'After · ' + after.id.slice(0, 8)])
+    return `<select id="diffSnapshot" aria-label="Open a revision in Files" title="Open a revision in Files">${htmlOptions(choices, '')}</select>`
   }
   function lineText({ text, span }) {
     if (!span || span[0] === span[1]) return escape(displayedText(text))
@@ -422,10 +500,10 @@ const diffViewer = (() => {
     if (!diff.visibleFiles.length) {
       const term = diff.fileFilter.toLowerCase()
       const matches = (file, i) =>
-        matchesPath(file, term) && (!diff.hits || diff.hits.has(i))
+        matchesFile(file, i, term, diff) && (!diff.hits || diff.hits.has(i))
       if (diff.hideViewed && files.some(matches)) {
         const message =
-          term || diff.hits
+          term || diff.fileKind || diff.hits
             ? 'All matching files viewed'
             : diff.clipped
               ? 'All listed files viewed'
@@ -434,7 +512,7 @@ const diffViewer = (() => {
       }
       if (diff.hits && !diff.hits.size)
         return `<div class="no-commits">${glyph('search')}<h3>No matches in the available patches</h3>${histButton('diff-end-search', 'Return to file', '', 'quiet')}</div>`
-      return `<div class="no-commits">${glyph('filter')}<h3>No matching files</h3>${histButton('diff-clear', 'Clear file filter', 'x', 'quiet')}</div>`
+      return `<div class="no-commits">${glyph('filter')}<h3>No matching files</h3>${histButton('diff-clear', diff.fileKind ? 'Clear file filters' : 'Clear file filter', 'x', 'quiet')}</div>`
     }
     const part = parts[index]
     const data = lines(
@@ -513,7 +591,7 @@ const diffViewer = (() => {
     const keys = [files.length > 1 ? 'J K V' : '', hunks ? '[ ]' : '']
       .join(' ')
       .trim()
-    return `<div class="patch-title"><span title="${escape(fileName(file))}">${glyph('file')}<bdi>${escape(fileName(file))}</bdi></span>${file.added === null ? 'Binary' : totals([file])}${hunks}${viewed}${histIcon('trace', 'File history', 'history') + histIcon('diff-copy', copyLabel, 'copy', !part ? 'disabled data-block' : '')}</div>
+    return `<div class="patch-title"><span title="${escape(fileName(file))}">${glyph('file')}<bdi>${escape(fileName(file))}</bdi></span>${file.added === null ? 'Binary' : totals([file])}${hunks}${viewed}${snapshotPicker(diff)}${histIcon('trace', 'File history', 'history') + histIcon('diff-copy', copyLabel, 'copy', !part ? 'disabled data-block' : '')}</div>
       <div class="patch ${split ? 'side-by-side' : ''}" tabindex="0" role="region" aria-label="File changes" ${keys ? `aria-keyshortcuts="${keys}"` : ''} ${partial ? 'data-partial' : ''}>${start ? histButton('diff-earlier', 'Show earlier lines', 'up', 'quiet') : ''}${content || `<p class="hint">${missing}</p>`}${more ? histButton('diff-more', 'Show more lines', 'down', 'quiet') : ''}</div>`
   }
   function divergence(d) {
@@ -566,7 +644,7 @@ const diffViewer = (() => {
       ${divergence(d)}
       <div class="diff-tools">
         <div class="diff-search">
-          <input type="search" id="diffFind" maxlength="4096" placeholder="Find in file" aria-label="Find in displayed patch" title="Enter for next match, Shift+Enter for previous" value="${escape(d.search)}">
+          <input type="search" id="diffFind" maxlength="4096" placeholder="Find in file" aria-label="Find in displayed patch" aria-keyshortcuts="F3 Shift+F3" title="Enter or F3 for next match, hold Shift for previous" value="${escape(d.search)}">
           <div class="diff-matches" hidden>
             <select id="diffScope" aria-label="Search patch lines" title="Limit matches in this patch or across files">${htmlOptions(
               [
@@ -578,7 +656,7 @@ const diffViewer = (() => {
               d.scope,
             )}</select>
             <span role="status" id="diffMatches" hidden></span>
-            ${histIcon('diff-previous', 'Previous matching line (Shift+Enter)', 'up')}${histIcon('diff-next', 'Next matching line (Enter)', 'down')}
+            ${histIcon('diff-previous', 'Previous matching line (Shift+Enter or Shift+F3)', 'up')}${histIcon('diff-next', 'Next matching line (Enter or F3)', 'down')}
             ${histButton('diff-search-files', 'Search files', '', 'quiet', 'aria-keyshortcuts="Alt+Enter"')}
             ${histButton('diff-earlier-search', 'Find earlier', '', 'quiet', 'title="Find the last match before the shown lines" hidden')}${histButton('diff-more-search', 'Find later', '', 'quiet', 'title="Find the first match after the shown lines" hidden')}
           </div>
@@ -590,10 +668,34 @@ const diffViewer = (() => {
         <label ${d.files.length > 1 ? 'title="Changing whitespace mode clears Viewed marks"' : ''}><input type="checkbox" id="diffWhitespace" ${d.ignore ? 'checked' : ''}> Ignore spaces</label>
         ${histButton('diff-layout', d.split ? 'Unified' : 'Split view', 'diff', 'quiet')}
       </div>
-      ${d.clipped ? '<p class="clip-note">Showing the first 2 MiB. Some files or lines may be incomplete.</p>' : ''}
+      ${d.clipped ? '<p class="clip-note">Showing the first 2 MiB. Some files or lines may be incomplete. Added, Modified and Deleted omit files with unknown changes.</p>' : ''}
       <div class="diff-body">
         <div class="diff-file-bar" ${d.files.length ? '' : 'hidden'}>
           <label>${glyph('filter')}<input id="diffFilter" type="search" maxlength="4096" placeholder="Filter files" aria-label="Filter changed files by path" title="Filter by either path of a rename. Use ↑ and ↓ to change files, then Enter to read the patch." value="${escape(d.fileFilter)}"></label>
+          ${histIcon('diff-options', 'Filter and sort files', 'sliders', `aria-controls="diffFileOptions" aria-expanded="${d.optionsOpen}"`)}
+          ${histIcon('diff-paths', 'Copy matching paths', 'copy')}
+          <div id="diffFileOptions" role="group" aria-label="Filter and sort files" ${d.optionsOpen ? '' : 'hidden'}>
+            <select id="diffKind" aria-label="File changes" title="Filter by change or content type">${htmlOptions(
+              [
+                ['', 'All files'],
+                ['added', 'Added'],
+                ['modified', 'Modified'],
+                ['deleted', 'Deleted'],
+                ['renamed', 'Renamed'],
+                ['text', 'Text'],
+                ['binary', 'Binary'],
+              ],
+              d.fileKind,
+            )}</select>
+            <select id="diffSort" aria-label="Sort files" title="Order by lines added and deleted. Binary files come last when sorting by lines.">${htmlOptions(
+              [
+                ['', 'Git order'],
+                ['most', 'Most lines'],
+                ['least', 'Fewest lines'],
+              ],
+              d.fileSort,
+            )}</select>
+          </div>
           <select id="diffFile" aria-label="Changed file"></select>
           <div class="diff-file-nav">
             ${histIcon('diff-file-prev', 'Previous matching file (K)', 'previous')}
@@ -808,6 +910,19 @@ const diffViewer = (() => {
     picker.value = String(d.index)
     picker.disabled = count === 0
     picker.toggleAttribute('data-block', picker.disabled)
+    const copy = document.querySelector('[data-h=diff-paths]')
+    copy.disabled = !count
+    copy.toggleAttribute('data-block', !count)
+    copy.title = count
+      ? `Copy ${count} matching path${count === 1 ? '' : 's'} · Use the new name for renames`
+      : 'No matching paths to copy'
+    const toggle = document.querySelector('[data-h=diff-options]')
+    const filters = [...document.querySelectorAll('#diffFileOptions select')]
+      .filter((field) => field.value)
+      .map((field) => field.selectedOptions[0].text)
+    toggle.classList.toggle('active', !!filters.length)
+    toggle.title = ['Filter and sort files', ...filters].join(' · ')
+    toggle.setAttribute('aria-label', toggle.title)
     const position = document.querySelector('#diffFilePosition')
     position.textContent = count ? `${page.position + 1} / ${count}` : '0 files'
     position.setAttribute(
@@ -1022,6 +1137,7 @@ const diffViewer = (() => {
       d.files,
       value,
       d.hideViewed ? d.viewed : null,
+      d,
     )
     if (d.hits) {
       d.hitCount = 0
@@ -1067,11 +1183,20 @@ const diffViewer = (() => {
       )
     }
   }
-  function clearFilter(d) {
+  function clearFilter(d, all = false) {
     const field = document.querySelector('#diffFilter')
     field.value = ''
+    if (all) d.fileKind = document.querySelector('#diffKind').value = ''
     filterFiles(d, '')
     field.focus({ preventScroll: true })
+  }
+  function toggleFileOptions(d) {
+    d.optionsOpen = !d.optionsOpen
+    const toggle = document.querySelector('[data-h=diff-options]')
+    toggle.setAttribute('aria-expanded', String(d.optionsOpen))
+    document.querySelector('#diffFileOptions').hidden = !d.optionsOpen
+    const focus = d.optionsOpen ? document.querySelector('#diffKind') : toggle
+    focus.focus({ preventScroll: !d.optionsOpen })
   }
   function moveFile(d, step) {
     const files = d.visibleFiles
@@ -1143,8 +1268,24 @@ const diffViewer = (() => {
     const filter = target.id === 'diffFilter'
     const file = target.closest('.patch-files button')
     const location = target.matches('[data-h=diff-location]')
-    const reading =
-      !event.shiftKey && (file || location || target.matches('.patch'))
+    const source = file || location || target.matches('.patch')
+    const reading = !event.shiftKey && source
+    if (
+      key === 'F3' &&
+      (source || target.id === 'diffFind') &&
+      d.search.trim()
+    ) {
+      event.preventDefault()
+      event.stopPropagation()
+      moveMatch(d, event.shiftKey ? -1 : 1)
+      if (location)
+        (
+          document.querySelector(
+            '.current-hit [data-h=diff-location][tabindex="0"]',
+          ) || document.querySelector('.patch')
+        )?.focus({ preventScroll: true })
+      return
+    }
     if (location && event.shiftKey && key === 'Enter') {
       event.preventDefault()
       event.stopPropagation()
@@ -1164,7 +1305,10 @@ const diffViewer = (() => {
       moveFile(d, key === 'ArrowDown' ? 1 : -1)
     else if (file && (key === 'Home' || key === 'End'))
       choose(d, key === 'Home' ? d.visibleFiles[0] : d.visibleFiles.at(-1))
-    else if (filter && key === 'Escape' && d.fileFilter) clearFilter(d)
+    else if (filter && key === 'Escape' && (d.fileFilter || d.fileKind))
+      clearFilter(d, !d.fileFilter)
+    else if (key === 'Escape' && target.closest('#diffFileOptions'))
+      toggleFileOptions(d)
     else if (filter && key === 'Enter')
       document.querySelector('.patch')?.focus()
     else if (reading && (key === 'j' || key === 'k'))
@@ -1200,6 +1344,20 @@ const diffViewer = (() => {
       if (target.matches('[data-h=diff-location]')) selectNumber(target)
     })
     view.addEventListener('change', ({ target }) => {
+      if (target.id === 'diffSnapshot' && target.value) {
+        const location = snapshotLocation(d, target.value)
+        target.value = ''
+        if (location && !model.busy)
+          return historyWorkspace.finder('tree', undefined, location)
+      }
+      if (target.id === 'diffKind' || target.id === 'diffSort') {
+        if (target.id === 'diffKind') d.fileKind = target.value
+        else {
+          d.fileSort = target.value
+          d.ordered = fileOrder(d.files, d.fileSort)
+        }
+        filterFiles(d, d.fileFilter)
+      }
       if (target.id === 'diffScope') {
         d.scope = target.value
         d.match = 0
@@ -1260,7 +1418,21 @@ const diffViewer = (() => {
     } else if (action === 'diff-hunk-prev' || action === 'diff-hunk-next') {
       moveHunk(d, action === 'diff-hunk-next' ? 1 : -1)
     } else if (action === 'diff-clear') {
-      clearFilter(d)
+      clearFilter(d, true)
+    } else if (action === 'diff-options') {
+      toggleFileOptions(d)
+    } else if (action === 'diff-paths' && d.visibleFiles.length) {
+      const paths = pathList(d)
+      if (!paths)
+        return toast(
+          'Filter out paths with line breaks or unreadable characters before copying.',
+        )
+      const count = d.visibleFiles.length
+      return copyWorkspaceText(
+        paths,
+        'Paths',
+        `Copied ${count} matching path${count === 1 ? '' : 's'}${d.clipped ? ' from the available file list' : ''}.`,
+      )
     } else if (action === 'diff-show-viewed') {
       const filter = document.querySelector('#diffHideViewed')
       filter.click()
@@ -1301,6 +1473,9 @@ const diffViewer = (() => {
     linePath,
     pairs,
     sections,
+    fileKind,
+    fileOrder,
+    pathList,
     matchingFiles,
     filePage,
     changedSpan,

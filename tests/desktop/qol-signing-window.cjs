@@ -121,9 +121,11 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     const field =
       kind === 'compare'
         ? 'trustedFingerprint'
-        : kind === 'matches'
-          ? 'matchPreview'
-          : 'signingQuery'
+        : kind === 'paste'
+          ? 'identityLine'
+          : kind === 'matches'
+            ? 'matchPreview'
+            : 'signingQuery'
     await expect(
       `document.activeElement.id==='${field}' && !document.activeElement.form`,
     )
@@ -136,6 +138,58 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     win.setSize(820, 640)
     await expect('innerWidth < 850')
     await fits()
+    await click('[data-signing=copyIdentity]')
+    await expect(
+      'document.querySelector("#toast").textContent === "Identity copied."',
+    )
+    await open('paste')
+    await expect('document.querySelector("#useIdentity").disabled')
+    await fill(
+      '#identityLine',
+      'Nadia Iqbal <nadia@example.test>\nMira Chen <mira@example.test>',
+    )
+    await click('#useIdentity')
+    await expect(
+      'document.querySelector("#useIdentity").disabled && document.querySelector("#signingDialog").open',
+    )
+    await fill('#identityLine', 'Nadia & "team" <nadia@example.test>')
+    await expect(
+      'document.querySelector("#identityPreview bdi").textContent === \'Nadia & "team"\' && document.querySelector("#pasteCount").textContent === "0 loaded commits"',
+    )
+    await fill('#identityLine', 'Nadia Iqbal <nadia@example.test>\n')
+    await changed('#pasteRule', 'committer')
+    await expect(
+      'document.querySelector("#pasteCount").textContent === "3 loaded commits"',
+    )
+    assert.equal(await value('#identityName'), 'Mira Chen')
+    assert.equal(await value('#matchField'), match)
+    await shot('signing-paste-identity-small')
+    await click('#useIdentity')
+    await closed()
+    assert.equal(await value('#identityName'), 'Nadia Iqbal')
+    assert.equal(await value('#identityEmail'), 'nadia@example.test')
+    assert.equal(await value('#matchField'), 'committer')
+    assert.equal(await value('#fingerprint'), ssh)
+    await expect('document.activeElement.id === "identityName"')
+    await changed('#matchField', match)
+    await open('identities')
+    await changed('#identityFilter', 'git')
+    await expect(
+      'document.querySelectorAll("#signingResults [role=option]").length === 1 && document.querySelector("#signingResults").innerText.includes("Mira Chen")',
+    )
+    await fill('#signingQuery', 'Nadia')
+    await expect(
+      '!document.querySelector("#signingResults [role=option]") && document.querySelector("#signingResults").innerText.includes("All identities")',
+    )
+    await changed('#identityFilter', 'history')
+    await expect(
+      'document.querySelector("#signingResults .signing-counts").textContent === "Author 3 · Committer 3 · Either 3"',
+    )
+    await shot('signing-identity-sources-small')
+    await fill('#signingQuery', '')
+    await changed('#identityFilter', 'git')
+    await click('#signingResults [role=option]')
+    await closed()
     await open('identities')
     await expect(
       'document.querySelectorAll("#signingResults [role=option]").length>1',
@@ -208,6 +262,14 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     assert.equal(await value('#identityEmail'), 'nadia@example.test')
     await fill('#identityName', ' Nadia Iqbal')
     await expect(
+      'document.querySelector("[data-signing=copyIdentity]").disabled',
+    )
+    await changed('#matchField', 'author')
+    await expect(
+      'document.querySelector("[data-signing=copyIdentity]").disabled',
+    )
+    await changed('#matchField', 'either')
+    await expect(
       'document.querySelector("#identityMatches").innerText.includes("whitespace")',
     )
     assert.equal(await value('#identityName'), ' Nadia Iqbal')
@@ -218,6 +280,9 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     assert.equal(await value('#fingerprint'), ssh)
     await expect(
       'document.activeElement.id==="identityName" && !document.querySelector("[data-signing=trim]") && !!document.querySelector(".match-counts")',
+    )
+    await expect(
+      '!document.querySelector("[data-signing=copyIdentity]").disabled',
     )
     const longName = '<img src=x>'.padEnd(4096, 'A')
     await fill('#identityName', longName)
@@ -314,12 +379,22 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await closed()
     await open('keys')
     assert.equal(await value('#keyFilter'), 'all')
+    await click('#keyDetails')
+    await expect(
+      'document.querySelector("#keyReference code").textContent === document.querySelector("#fingerprint").value && document.querySelector("#signingResults").innerText.includes("Same fingerprint as draft") && document.activeElement.id==="signingQuery"',
+    )
     await changed('#keyFilter', 'gpg')
     await expect(
       'document.querySelectorAll("#signingResults code").length===1 && document.querySelector("#signingResults").innerText.includes("GnuPG keyring")',
     )
     const localGpg = await js(
       'document.querySelector("#signingResults code").textContent',
+    )
+    await expect(
+      'document.querySelector("#signingResults").innerText.includes("Different fingerprint format or length")',
+    )
+    await expect(
+      'Array.from(document.querySelectorAll("#signingDialog, .signing-query, #signingResults")).every(el=>el.scrollWidth<=el.clientWidth+1)',
     )
     await fill('#signingQuery', ssh)
     await expect(
@@ -375,6 +450,33 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     assert.equal(await value('#fingerprint'), '0123')
     await fill('#fingerprint', grouped)
     assert.equal(await value('#localKey'), gpg)
+    await click('[data-signing=copyFingerprint]')
+    await expect(
+      'document.querySelector("#toast").textContent === "Fingerprint copied."',
+    )
+    await open('identities')
+    await changed('#identityFilter', 'keyEmail')
+    await expect(
+      'document.querySelector("#signingResults").innerText.includes("history-key@example.test") && !document.querySelector("#signingResults").innerText.includes("mira@example.test")',
+    )
+    await key('Escape')
+    await closed()
+    const differentDigit = (gpg[0] === '0' ? '1' : '0') + gpg.slice(1)
+    await fill('#fingerprint', differentDigit)
+    await open('keys')
+    await changed('#keyFilter', 'gpg')
+    await click('#keyDetails')
+    await expect(
+      'document.querySelectorAll("#signingResults mark").length === 1 && document.querySelector("#signingResults").innerText.includes("1 of 40 characters differ")',
+    )
+    assert.equal(
+      await js('document.querySelector("#signingResults code").textContent'),
+      gpg,
+    )
+    await key('Escape')
+    await closed()
+    assert.equal(await value('#fingerprint'), differentDigit)
+    await fill('#fingerprint', grouped)
     await open('compare')
     await fill('#trustedFingerprint', gpg)
     await expect(
@@ -416,6 +518,21 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     assert.equal(before.fingerprint, ssh)
     await click('[data-action=useDiscovered]')
     await click('[data-action=testSign]')
+    await expect('!!document.querySelector(".key-proof")')
+    await open('paste')
+    assert.equal(await value('#identityLine'), '')
+    await fill('#identityLine', 'Nadia Iqbal <nadia@example.test>')
+    await click('#cancelPaste')
+    await closed()
+    await open('paste')
+    assert.equal(await value('#identityLine'), '')
+    await fill('#identityLine', before.name + ' <' + before.email + '>')
+    await click('#useIdentity')
+    await closed()
+    await open('keys')
+    await click('#keyDetails')
+    await key('Escape')
+    await closed()
     await expect('!!document.querySelector(".key-proof")')
     await open('matches')
     await changed(
@@ -484,6 +601,20 @@ async function review({ js, click, fill, waitFor, shot, ids, clipboardText }) {
     await key('#reviewPosition', 'Enter')
   }
   await ready()
+  assert.equal(
+    await js('document.querySelectorAll("#reviewDetail .review-match").length'),
+    1,
+  )
+  assert.match(
+    await field('#reviewDetail', '.innerText'),
+    /Original signature header · OpenPGP/,
+  )
+  await click('#reviewDetail [aria-label="Copy author identity"]')
+  await waitFor(
+    () => clipboardText() === 'History Match <history-match@example.test>',
+  )
+  await click('#copyReviewedMatches')
+  await waitFor(() => clipboardText() === ids.join('\n'))
   await key('#reviewList', 'v')
   assert.equal(
     await field('#reviewProgress', '.textContent'),
@@ -493,6 +624,12 @@ async function review({ js, click, fill, waitFor, shot, ids, clipboardText }) {
     await field('#reviewList [aria-selected=true] .review-check', '.hidden'),
     false,
   )
+  await click('#reviewUnviewed')
+  assert.equal(await selected(), ids[0])
+  await key('#reviewDetail', 'N', { shiftKey: true })
+  assert.equal(await selected(), ids[50])
+  await key('#reviewList', 'n')
+  assert.equal(await selected(), ids[0])
   await click('#reviewHideViewed')
   assert.equal(await selected(), ids[0])
   await fill('#reviewQuery', ids[51])
@@ -569,6 +706,172 @@ async function review({ js, click, fill, waitFor, shot, ids, clipboardText }) {
   assert.ok(await field('#reviewViewed', '.checked'))
   await key('#reviewDetail', 'v')
   assert.equal(await field('#reviewViewed', '.checked'), false)
+
+  const change = (id, value) =>
+    js(`{
+    const el = document.querySelector('#${id}')
+    el.value = ${JSON.stringify(value)}
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  }`)
+  const history = require('../../desktop/history.cjs')
+  const graph = history.graph
+  const reads = []
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  // Hold the first query for cancellation. Split one real page early so
+  // continuation, retry and selection retention run in a small repository.
+  let failMore = true
+  let finishMore
+  const moreGate = new Promise((resolve) => {
+    finishMore = resolve
+  })
+  try {
+    history.graph = async (workspace, options) => {
+      reads.push(options)
+      if (reads.length === 1) await gate
+      if (options.offset && failMore) {
+        failMore = false
+        await moreGate
+        throw new Error('Temporary <img src=x> failure')
+      }
+      const page = await graph(workspace, options)
+      if (options.filter === 'author' && !options.offset)
+        return { ...page, more: true, rows: page.rows.slice(0, 2) }
+      return page
+    }
+    await change('reviewKind', '')
+    await change('reviewField', 'grep')
+    await fill('#reviewQuery', 'signed with DIFFERENT key')
+    assert.equal(reads.length, 0)
+    assert.ok(await field('#copyReviewedId', '.disabled'))
+    await key('#reviewQuery', 'Enter')
+    await waitFor(() =>
+      js(
+        '!!document.querySelector("#signingReview #cancelRead:not([hidden])")',
+      ),
+    )
+    assert.ok(await field('#closeReview', '.disabled'))
+    await key('#reviewQuery', 'Escape')
+    release()
+    await waitFor(() =>
+      field('#reviewFeedback', '.innerText.includes("Read canceled")'),
+    )
+    assert.equal(
+      await field('#reviewQuery', '.value'),
+      'signed with DIFFERENT key',
+    )
+    assert.equal(await field('#signingReview', '.open'), true)
+    assert.equal(
+      await js('document.querySelector(".busy-line #cancelRead").hidden'),
+      true,
+    )
+    await click('#reviewSearch')
+    await ready()
+    assert.equal(await selected(), ids[51])
+    assert.equal(await field('#reviewCount', '.innerText'), '1 of 1')
+    assert.equal(
+      await field('#reviewList .review-subject', '.textContent'),
+      'signed with different key',
+    )
+    assert.equal(reads[1].scope, ids[51])
+    await change('reviewKind', 'recreate')
+    assert.match(
+      await field('#reviewDetail', '.innerText'),
+      /No matching commits/,
+    )
+    await change('reviewKind', '')
+    await ready()
+    assert.equal(await selected(), ids[51])
+    assert.equal(reads.length, 2)
+    await change('reviewField', 'author')
+    await fill('#reviewQuery', 'Other Contributor')
+    await key('#reviewQuery', 'Enter')
+    await ready()
+    assert.equal(await selected(), ids[49])
+    assert.equal(await field('#reviewSearch', '.textContent'), 'Find more')
+    assert.equal(
+      await js(
+        'document.querySelectorAll("#reviewDetail .review-match").length',
+      ),
+      0,
+    )
+    await click('#reviewDetail [aria-label="Copy committer identity"]')
+    await waitFor(
+      () =>
+        clipboardText() ===
+        'Other Contributor <other-contributor@example.test>',
+    )
+    await click('#reviewSearch')
+    await waitFor(() =>
+      field('#reviewList', '.getAttribute("aria-busy")==="true"'),
+    )
+    assert.equal(
+      await js(
+        'document.querySelectorAll("#reviewDetail [data-person]:disabled").length',
+      ),
+      2,
+    )
+    finishMore()
+    await waitFor(() =>
+      field(
+        '#reviewFeedback',
+        '.textContent.includes("Temporary <img src=x> failure")',
+      ),
+    )
+    assert.equal(
+      await js(
+        'document.querySelectorAll("#reviewDetail [data-person]:enabled").length',
+      ),
+      2,
+    )
+    assert.ok(await js('!document.querySelector("#reviewFeedback img")'))
+    assert.equal(await selected(), ids[49])
+    assert.equal(await field('#reviewCount', '.textContent'), 'of 2')
+    assert.equal(await field('#reviewRestart', '.hidden'), false)
+    await click('#reviewRestart')
+    await waitFor(() =>
+      field('#reviewList', '.getAttribute("aria-busy")==="false"'),
+    )
+    assert.equal(reads.at(-1).offset, 0)
+    assert.equal(reads.at(-1).snapshot, '')
+    assert.equal(await selected(), ids[49])
+    await click('#reviewSearch')
+    await waitFor(() => field('#reviewCount', '.textContent==="of 50"'))
+    assert.equal(reads.at(-1).offset, 2)
+    assert.ok(reads.at(-1).snapshot)
+    assert.equal(await selected(), ids[49])
+    await click('#copyReviewedPage')
+    await waitFor(() => clipboardText() === ids.slice(1, 51).join('\n'))
+    await click('#reviewHideViewed')
+    assert.equal(await field('#reviewCount', '.textContent'), 'of 49')
+    assert.equal(
+      await field('#reviewProgress', '.textContent'),
+      'Viewed 1 of 52 listed',
+    )
+    await shot('signing-search-small')
+    assert.ok(
+      await js(
+        '["#signingReview", ".review-search", ".review-controls"].every(s => { const el = document.querySelector(s); return el.scrollWidth <= el.clientWidth+1 })',
+      ),
+    )
+    await change('reviewField', 'committer')
+    await fill('#reviewQuery', 'history-match@example.test')
+    await key('#reviewQuery', 'Enter')
+    await ready()
+    assert.equal(await field('#reviewCount', '.textContent'), 'of 2')
+    assert.equal(await selected(), ids[0])
+    await key('#reviewQuery', 'Escape')
+    assert.equal(await field('#reviewCount', '.textContent'), 'of 51')
+    assert.equal(await field('#reviewQuery', '.value'), '')
+    assert.equal(await js('document.activeElement.id'), 'reviewQuery')
+    assert.equal(reads.length, 7)
+  } finally {
+    release()
+    finishMore()
+    history.graph = graph
+  }
 }
 
 if (require.main === module)

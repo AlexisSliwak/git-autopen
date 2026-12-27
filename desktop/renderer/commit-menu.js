@@ -51,6 +51,8 @@ function showCommitMenu(viewport, state, point, range, choose) {
       data.head !== focus && ['head', 'Go to HEAD', 'git-branch', 'H'],
     !!state.selectionView && ['showContext', 'Reveal in graph', 'git-branch'],
     !state.selectionView &&
+      state.query && ['revealResult', 'Show in history', 'git-branch'],
+    !state.selectionView &&
       !state.query &&
       !!state.matches &&
       state.matches.length < data.rows.length &&
@@ -94,7 +96,53 @@ function showCommitMenu(viewport, state, point, range, choose) {
         return `<button type="button" role="menuitem" tabindex="-1" data-row-action="${action}">${glyph(graphic)}${escape(label)}${key ? '<kbd>' + key + '</kbd>' : ''}</button>`
       })
       .join('')}</div>`
-  const buttons = Array.from(menu.querySelectorAll('button'))
+  openGraphMenu(viewport.parentElement, menu, point, (action) => {
+    if (state.focus === focus) choose(action)
+  })
+}
+
+// A merge has ordered parents. A fork can have many loaded children. Only
+// draw one page of the choices, without reading each commit's full message.
+function showRelativeMenu(state, relation, ids, choose) {
+  const focus = state.focus
+  const label = relation === 'parents' ? 'Parents' : 'Loaded children'
+  const menu = document.createElement('dialog')
+  menu.className = 'commit-menu relative-menu'
+  menu.setAttribute('closedby', 'any')
+  menu.setAttribute('aria-label', label + ' of ' + focus.slice(0, 12))
+  const size = 10
+  const pageLink = (start, title) =>
+    `<button type="button" role="menuitem" tabindex="-1" data-start="${start}">${title}</button>`
+  function draw(start) {
+    const slice = ids.slice(start, start + size)
+    menu.innerHTML = `<div role="menu" aria-label="${label}">
+      <div class="menu-title">${label} of ${focus.slice(0, 8)} · ${start + 1}–${start + slice.length} of ${ids.length}</div>
+      ${slice
+        .map((id, i) => {
+          const row = state.byId.get(id)
+          const subject = row
+            ? commitGraph.subject(row.message)
+            : 'Open history from this commit'
+          return `<button type="button" role="menuitem" tabindex="-1" data-row-action="${id}" title="${escape(subject)} · ${id}"><span>${start + i + 1}</span><code>${id.slice(0, 8)}</code><bdi>${escape(subject)}</bdi></button>`
+        })
+        .join('')}
+      ${start ? pageLink(start - size, 'Previous page') : ''}
+      ${start + size < ids.length ? pageLink(start + size, 'Next page') : ''}
+    </div>`
+    if (menu.open) menu.querySelector('button').focus()
+  }
+  draw(0)
+  menu.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-start]')
+    if (button) draw(Number(button.dataset.start))
+  })
+  // The graph can be hidden while the expanded inspector opens this menu.
+  openGraphMenu(document.getElementById('historySplit'), menu, null, (id) => {
+    if (state.focus === focus) choose(id)
+  })
+}
+
+function openGraphMenu(host, menu, point, choose) {
   menu.addEventListener('pointermove', (event) => {
     const button = event.target.closest('button')
     if (button && button !== document.activeElement)
@@ -102,6 +150,7 @@ function showCommitMenu(viewport, state, point, range, choose) {
   })
   menu.addEventListener('keydown', (event) => {
     event.stopPropagation()
+    const buttons = Array.from(menu.querySelectorAll('button'))
     const index = buttons.indexOf(document.activeElement)
     const next = {
       ArrowDown: (index + 1) % buttons.length,
@@ -123,16 +172,18 @@ function showCommitMenu(viewport, state, point, range, choose) {
     const button = event.target.closest('button[data-row-action]')
     if (!button || !menu.open) return
     menu.close()
-    if (!model.busy && state.focus === focus) choose(button.dataset.rowAction)
+    if (!model.busy) choose(button.dataset.rowAction)
   })
-  viewport.parentElement.append(menu)
+  host.append(menu)
   menu.showModal()
-  const rect = menu.getBoundingClientRect()
-  menu.style.left =
-    Math.max(6, Math.min(point.x, innerWidth - rect.width - 6)) + 'px'
-  menu.style.top =
-    Math.max(6, Math.min(point.y, innerHeight - rect.height - 6)) + 'px'
-  buttons[0].focus()
+  if (point) {
+    const rect = menu.getBoundingClientRect()
+    menu.style.left =
+      Math.max(6, Math.min(point.x, innerWidth - rect.width - 6)) + 'px'
+    menu.style.top =
+      Math.max(6, Math.min(point.y, innerHeight - rect.height - 6)) + 'px'
+  }
+  menu.querySelector('button').focus()
 }
 
 // Resolve text locally and preview the graph's own subjects. Pasted labels

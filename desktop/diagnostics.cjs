@@ -15,6 +15,7 @@ const events = new Set([
   'clearRecent',
   'forgetRecent',
   'pinRecent',
+  'movePin',
   'labelRecent',
   'keys',
   'discover',

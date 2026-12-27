@@ -270,6 +270,27 @@
   min-width: 0;
   gap: 15px;
 }
+.source-row {
+  display: flex;
+  align-items: center;
+}
+.source-row .source {
+  flex: 1;
+  padding-right: 4px;
+  gap: 6px;
+}
+.source-row .icon-button {
+  width: 26px;
+  height: 26px;
+  padding: 5px;
+  color: var(--dim);
+}
+.source-row:is(:hover, :focus-within) .icon-button:enabled {
+  color: var(--text);
+}
+.source-row .icon-button:disabled {
+  visibility: hidden;
+}
 .graph-nav {
   display: flex;
   align-items: center;
@@ -476,6 +497,11 @@
 }
 .filter-days {
   flex-wrap: wrap;
+}
+#historyDates {
+  width: 82px;
+  color: var(--muted);
+  background: var(--inset);
 }
 .filter-summary > div {
   display: grid;
@@ -702,6 +728,26 @@
 }
 .commit-menu::backdrop {
   background: transparent;
+}
+.relative-menu {
+  inset: 0;
+  margin: auto;
+  width: min(460px, calc(100vw - 12px));
+}
+.relative-menu button code {
+  color: var(--accent);
+  font: 11px var(--mono);
+}
+.relative-menu button span {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 2ch;
+  text-align: right;
+}
+.relative-menu button bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .commit-menu .menu-title,
 .commit-menu button {

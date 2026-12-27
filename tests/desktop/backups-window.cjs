@@ -28,6 +28,12 @@ async function exercise({
     js(`Array.from(document.querySelectorAll('#tipComparison thead code'),
     (el) => el.textContent)`)
 
+  await click('[data-page=workspace]')
+  await text('Show saved tip')
+  await click('[data-action=showLastBackup]')
+  await expect(
+    'document.activeElement.closest(".backup-item")?.querySelector(".backup-badge")?.innerText.includes("Undo source")',
+  )
   await click('.backup-item:last-child ' + inspect)
   await text('Archive revision 246')
   await expect('!document.querySelector("[data-action=comparePreviousBackup]")')
@@ -38,6 +44,17 @@ async function exercise({
   await expect(
     `document.querySelector('.backup-previous code').textContent === '${edited.slice(0, 12)}'`,
   )
+  await click('[data-action=olderBackup]')
+  await expect(`document.querySelector('#backupPreview pre')?.textContent === 'Reviewed archive' &&
+    document.querySelector('#backupQuery').value === '' &&
+    document.querySelectorAll('.backup-item').length === 3`)
+  await click('[data-action=newerBackup]')
+  await expect(`document.querySelector('#backupPreview pre')?.textContent === 'Archive revision 246' &&
+    !document.querySelector('[data-action=newerBackup]')`)
+  await click('[data-action=restoreBackupFilters]')
+  await expect(`document.querySelector('#backupQuery').value === '${original}' &&
+    document.querySelectorAll('.backup-item').length === 2 &&
+    document.activeElement.matches('[data-action=inspectBackup][aria-expanded=true]')`)
   await click(previous)
   await text('No file changes')
   await open()
@@ -66,6 +83,27 @@ async function exercise({
     !!document.querySelector('[data-action=comparePreviousBackup]')`)
   await click(inspect)
   await click('[data-action=clearBackups]')
+  await text('3 backups')
+  await click('[data-action=backupFilters]')
+  await click('#distinctBackups')
+  await expect('document.querySelectorAll(".backup-item").length === 2')
+  assert.deepEqual(
+    await js(
+      'Array.from(document.querySelectorAll(".backup-item .backup-meta + .backup-id code"), el => el.textContent)',
+    ),
+    [original, edited],
+  )
+  await click('#latestBackup')
+  await expect(
+    '!document.querySelector("#distinctBackups").checked && document.querySelectorAll(".backup-item").length === 1',
+  )
+  await click('#distinctBackups')
+  await expect(
+    '!document.querySelector("#latestBackup").checked && document.querySelectorAll(".backup-item").length === 2',
+  )
+  await shot('backup-distinct')
+  await click('[data-action=clearBackups]')
+  await click('[data-action=backupFilters]')
   await text('3 backups')
 
   // An unexpected detail response must never be shown under a different ID.

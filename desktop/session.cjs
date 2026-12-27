@@ -210,7 +210,16 @@ class Session {
     this.history = historyView(value)
   }
   async pinRecent(win, repository, dir, pinned) {
-    const next = this.workspace.nextPins(dir, pinned)
+    return this.savePins(win, repository, this.workspace.nextPins(dir, pinned))
+  }
+  async movePin(win, repository, dir, position) {
+    return this.savePins(
+      win,
+      repository,
+      this.workspace.movedPins(dir, position),
+    )
+  }
+  async savePins(win, repository, next) {
     if (next && !(await this.save(win, repository, { pins: next })))
       throw new Error(
         'The pin change could not be saved. Check disk space and access to your application data folder, then try again.',

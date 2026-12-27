@@ -13,8 +13,31 @@
 #profileForm .form-grid > * {
   min-width: 0;
 }
-.identity-choices {
+.identity-choices,
+.identity-transfer {
   grid-column: 1 / -1;
+}
+.identity-transfer,
+.identity-transfer .link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.identity-transfer {
+  flex-wrap: wrap;
+  gap: 2px 14px;
+}
+.identity-choices .identity-transfer {
+  margin-top: 6px;
+}
+.identity-transfer .link,
+#keyInfo .identity-transfer .link {
+  padding-inline: 0;
+  margin: 0;
+}
+.identity-transfer .icon {
+  width: 13px;
+  height: 13px;
 }
 .signing-label,
 .signing-search,
@@ -175,6 +198,21 @@
   font-weight: 550;
   margin-top: 0;
 }
+#identityLine {
+  width: 100%;
+  resize: vertical;
+  min-height: 60px;
+  max-height: 25vh;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 10px 12px;
+  font: 13px/1.5 var(--mono);
+}
+#identityPreview bdi {
+  white-space: pre-wrap;
+  color: var(--text);
+}
 .match-rule-preview,
 .match-review h3,
 .match-review li,
@@ -316,6 +354,42 @@
   font-weight: 550;
   color: var(--ink);
 }
+.signing-count label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  cursor: pointer;
+}
+#keyDetails {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--action);
+}
+#keyReference {
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--inset);
+  padding: 7px 10px;
+  border-radius: 6px;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+#keyReference code {
+  margin-left: 5px;
+  user-select: all;
+  color: var(--text);
+}
+#signingResults .signing-counts {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+#signingResults .key-alias {
+  padding-left: 8px;
+  border-left: 2px solid var(--line);
+}
 #signingResults {
   height: min(390px, 48vh);
   min-height: 0;
@@ -392,7 +466,8 @@
 .signing-compare .compare-label strong {
   font-weight: 550;
 }
-#draftFingerprint mark {
+#draftFingerprint mark,
+#signingResults code mark {
   background: var(--red-wash);
   color: var(--red);
   font-weight: 700;

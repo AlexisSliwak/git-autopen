@@ -67,6 +67,34 @@ async function exercise({
   })()`)
   await help('Edit messages, people and dates')
   await shot('quick-help')
+  await key('f')
+  await expect('document.activeElement.id === "helpQuery"')
+  await fill('#helpQuery', 'Ctrl+P')
+  await expect(
+    'document.querySelector("#helpText mark")?.textContent === "Ctrl/Cmd+P"',
+  )
+  await fill('#helpQuery', 'signature')
+  await expect('document.querySelector("#helpTopic").length > 1')
+  const firstHelp = await js('document.querySelector("#helpTopic").value')
+  await key('Enter', {})
+  assert.notEqual(
+    await js('document.querySelector("#helpTopic").value'),
+    firstHelp,
+  )
+  await key('F3', { shiftKey: true })
+  assert.equal(
+    await js('document.querySelector("#helpTopic").value'),
+    firstHelp,
+  )
+  await shot('quick-help-search')
+  await fill('#helpQuery', '<button id="forged">')
+  await expect(
+    '!document.querySelector("#forged") && document.querySelector("#helpGuide").disabled && document.querySelector("#helpCount").textContent === "0 topics"',
+  )
+  await key('Escape', {})
+  await expect(
+    'document.querySelector("#contextHelp").open && !document.querySelector("#helpQuery").value && document.querySelector("#helpTopic").selectedOptions[0].textContent === "Edit messages, people and dates"',
+  )
   await js(`{ const topic = document.querySelector('#helpTopic')
     topic.selectedIndex = 0
     topic.dispatchEvent(new Event('change', {bubbles: true}))
@@ -78,6 +106,16 @@ async function exercise({
   assert.deepEqual(
     await js(
       '[document.activeElement.id,document.activeElement.selectionStart,document.activeElement.selectionEnd,document.activeElement.selectionDirection]',
+    ),
+    ['edit-message', 5, 9, 'backward'],
+  )
+  await key('l')
+  await expect('document.activeElement.id === "locationPath"')
+  await fill('#locationPath', 'Cancel this path')
+  await click('[data-action=cancelLocation]')
+  assert.deepEqual(
+    await js(
+      '[document.activeElement.id, document.activeElement.selectionStart, document.activeElement.selectionEnd, document.activeElement.selectionDirection]',
     ),
     ['edit-message', 5, 9, 'backward'],
   )
@@ -94,6 +132,26 @@ async function exercise({
   )
   await click('[data-page=workspace]')
   await text('Saved locally')
+  await expect(
+    'document.querySelector(".last-history .view-focus")?.innerText.includes("Workspace draft source")',
+  )
+  await click('[data-action=copyHistoryView]')
+  await waitFor(() => clipboardText().includes('Focused commit'))
+  assert.match(clipboardText(), /HEAD \(main\) · [a-f0-9]{40}/)
+  assert.match(
+    clipboardText(),
+    /Focused commit · [a-f0-9]{40} Workspace draft source/,
+  )
+  assert.doesNotMatch(
+    clipboardText(),
+    /Keep this private text|@example|history-match/,
+  )
+  await click('.last-history .view-focus')
+  await expect(
+    'document.querySelector("#edit-message")?.value === "Keep this private text"',
+  )
+  await click('[data-page=workspace]')
+  await text('Last history view')
   await shot('draft-overview')
   await click('[data-action=copyPath]')
   const state = await js('window.autopen.state()')
@@ -132,6 +190,40 @@ async function exercise({
     await expect(
       'document.activeElement.id==="trackedQuery" && document.querySelectorAll(".tracked-row").length===25',
     )
+    await key('ArrowDown', {})
+    await expect('document.activeElement.dataset.row === "0"')
+    await click('#trackedRows [data-row="23"]')
+    await js('document.querySelector(\'#trackedRows [data-row="24"]\').focus()')
+    await key('ArrowDown', {})
+    await expect(
+      'document.activeElement.dataset.row === "0" && document.querySelector("#trackedCount").textContent.includes("26–27")',
+    )
+    await js(
+      `document.querySelector('#trackedRows [data-row="1"]').dispatchEvent(new MouseEvent('click', {bubbles:true, shiftKey:true}))`,
+    )
+    await expect(
+      'document.querySelector("#trackedPicked").textContent === "4 selected"',
+    )
+    await click('#trackedCopySelected')
+    await waitFor(() => clipboardText().split('\n').length === 4)
+    await expect(
+      'document.querySelector("#trackedCount").textContent.includes("Selection copied")',
+    )
+    await js(`{
+      document.querySelector('#trackedCopySelected').click()
+      document.querySelector('#trackedRows [data-row="0"]').click()
+    }`)
+    await expect(
+      'document.querySelector("#trackedPicked").textContent === "3 selected"',
+    )
+    await expect(
+      'document.querySelector("#trackedCount").textContent === "26–27 of 27"',
+    )
+    await click('#trackedRows [data-row="0"]')
+    await click('#trackedPrevious')
+    await expect(
+      'document.querySelectorAll("#trackedRows :checked").length === 2',
+    )
     await click('#trackedNext')
     await expect(
       'document.querySelector("#trackedCount").textContent.includes("26–27 of 27")',
@@ -140,6 +232,14 @@ async function exercise({
     await fill('#trackedQuery', 'file-26 NEW')
     await expect(
       'document.querySelectorAll(".tracked-row").length===1 && document.querySelector("#trackedRows").innerText.includes("new & renamed.txt")',
+    )
+    await expect(
+      'document.querySelector("#trackedPicked").textContent.includes("outside filter")',
+    )
+    await click('#trackedClear')
+    await click('#trackedAll')
+    await expect(
+      'document.querySelector("#trackedPicked").textContent === "1 selected"',
     )
     await click('#trackedCopy')
     await waitFor(() => clipboardText().includes('Staged rename'))
@@ -158,11 +258,20 @@ async function exercise({
     await expect(
       'document.querySelector("#trackedCopy").disabled && document.querySelector("#trackedRows").innerText.includes("No matches")',
     )
+    await expect(
+      'document.querySelector("#trackedPicked").textContent.includes("1 outside filter") && !document.querySelector("#trackedCopySelected").disabled',
+    )
     await key('Escape', {})
     await expect(
       '!document.querySelector("#trackedQuery").value && document.querySelector("#trackedCount").textContent.includes("1–25 of 26")',
     )
     await shot('tracked-changes')
+    await click('#trackedAll')
+    await expect(
+      'document.querySelector("#trackedPicked").textContent === "27 selected · 1 outside filter"',
+    )
+    await click('#trackedCopySelected')
+    await waitFor(() => clipboardText().split('\n').length === 27)
   } finally {
     move('new & renamed.txt', 'file-26.txt')
     await change('original')
@@ -170,6 +279,9 @@ async function exercise({
   await click('#trackedRefresh')
   await expect(
     'document.querySelector("#trackedRows").innerText.includes("No tracked changes") && document.querySelector("#trackedScope").value==="unstaged"',
+  )
+  await expect(
+    'document.querySelector("#trackedSelection").hidden && document.querySelector("#trackedCopySelected").disabled',
   )
   await click('#trackedCheck')
   await text('Repository checks passed')
@@ -357,6 +469,15 @@ async function exercise({
     )
   }
   await fill('#guideQuery', 'Ctrl+Tab')
+  await key('F3', {})
+  await expect(
+    'document.activeElement === document.querySelector(".guide-block:not([hidden]) summary")',
+  )
+  await key('F3', { shiftKey: true })
+  await expect(
+    'document.activeElement === Array.from(document.querySelectorAll(".guide-block:not([hidden]) summary")).at(-1)',
+  )
+  await key('Escape', {})
   assert.equal(
     await js(
       'document.querySelector(".guide-block:not([hidden]) mark").textContent',
@@ -956,6 +1077,31 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
   )
   await fill('#folderQuery', path.basename(first))
   await shot('recent-same-name')
+  const secondPin = '#folderRows [data-action=pinRecent][data-index="0"]'
+  await click(secondPin)
+  await expect(
+    'document.querySelectorAll("#folderRows .pin-order").length === 2',
+  )
+  const position = '#folderRows .pin-order[data-index="0"]'
+  assert.equal(await js(`document.querySelector('${position}').value`), '2')
+  await js(`{
+    const select = document.querySelector('${position}')
+    select.value = '1'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  }`)
+  await expect(
+    `document.activeElement.matches('${position}') && document.activeElement.value === '1'`,
+  )
+  assert.deepEqual(await entries(), initial)
+  assert.equal(await current(), second)
+  assert.equal(
+    await js('document.querySelector("#folderQuery").value'),
+    path.basename(first),
+  )
+  await shot('pin-order')
+  await click(secondPin)
+  await expect('!document.querySelector("#folderRows .pin-order")')
+  assert.deepEqual(await entries(), initial.slice().reverse())
   const readable = (selector) =>
     js(`(() => {
     const paths=[...document.querySelectorAll(${JSON.stringify(selector)})]

@@ -24,19 +24,74 @@ const trackedFiles = (() => {
     })
   }
 
+  // Different paths can share the same clipped display text. Keep row
+  // identities only until the next successful status read.
+  function selection() {
+    const selected = new Set()
+    let anchor
+    function set(row, checked) {
+      if (checked) selected.add(row)
+      else selected.delete(row)
+    }
+    return {
+      has: (row) => selected.has(row),
+      items: (rows) => rows.filter((row) => selected.has(row)),
+      get size() {
+        return selected.size
+      },
+      toggle(rows, index, checked, extend = false) {
+        const start = extend && anchor ? rows.indexOf(anchor) : -1
+        if (start < 0) {
+          anchor = rows[index]
+          set(anchor, checked)
+        } else {
+          for (let i = Math.min(start, index); i <= Math.max(start, index); i++)
+            set(rows[i], checked)
+        }
+      },
+      all(rows, checked) {
+        for (const row of rows) set(row, checked)
+        anchor = undefined
+      },
+      resetAnchor() {
+        anchor = undefined
+      },
+      clear() {
+        selected.clear()
+        anchor = undefined
+      },
+    }
+  }
+  function copyText(rows) {
+    const text = rows
+      .map(({ label, paths }) => label + ' · ' + paths)
+      .join('\n')
+    if (text.length > 2 * 1024 * 1024)
+      throw new Error(
+        'Too much text to copy. Select fewer paths and try again.',
+      )
+    return text
+  }
+
   async function show() {
     if (!model.repo || model.busy) return
     const dialog = document.querySelector('#trackedFiles')
     dialog.innerHTML = `<div class="modal-head">
       <h2 id="trackedHeading">Tracked changes</h2>
       <button type="button" class="icon-button" id="trackedClose" aria-label="Close tracked changes">${icon('x')}</button></div>
-      <p>Review changes to tracked files before rewriting. Untracked files are ignored. This view leaves Git unchanged.</p>
+      <p>All tracked changes block a rewrite. Select paths to copy their status. Untracked files are ignored.</p>
       <div class="tracked-tools">
         <label class="list-filter">${glyph('search')}<input type="search" id="trackedQuery" placeholder="Filter paths" aria-label="Filter tracked paths" maxlength="256" autocomplete="off" spellcheck="false" autofocus></label>
         <select id="trackedScope" aria-label="Filter by change status">${scopes.map(([scope, name]) => `<option value="${scope}">${name}</option>`).join('')}</select>
         <button type="button" class="button mini" id="trackedRefresh">${icon('refresh-cw')}Refresh</button>
       </div>
       <p class="modal-error" role="alert" id="trackedError"></p>
+      <div id="trackedSelection" class="tracked-tools" hidden>
+        <label class="current-backups"><input type="checkbox" id="trackedAll">Select matches</label>
+        <span class="grow" role="status" id="trackedPicked"></span>
+        <button type="button" class="button mini quiet" id="trackedClear">Clear selection</button>
+        <button type="button" class="button mini" id="trackedCopySelected" title="Copy selected changes across all filters and pages">${icon('copy')}Copy selected</button>
+      </div>
       <div id="trackedRows" tabindex="0" role="region" aria-label="Tracked paths"></div>
       <div class="tracked-tools">
         <span role="status" class="grow" id="trackedCount"></span>
@@ -53,17 +108,52 @@ const trackedFiles = (() => {
     const prev = dialog.querySelector('#trackedPrevious')
     const next = dialog.querySelector('#trackedNext')
     const copy = dialog.querySelector('#trackedCopy')
+    const tools = dialog.querySelector('#trackedSelection')
+    const all = dialog.querySelector('#trackedAll')
+    const summary = dialog.querySelector('#trackedPicked')
+    const clear = dialog.querySelector('#trackedClear')
+    const copySelected = dialog.querySelector('#trackedCopySelected')
+    const picked = selection()
     const refresh = dialog.querySelector('#trackedRefresh')
     const check = dialog.querySelector('#trackedCheck')
     const close = dialog.querySelector('#trackedClose')
     let reading = false
     let snapshot,
+      matches = [],
       page = [],
+      copyRequest = 0,
       start = 0
+
+    function showCount(text) {
+      count.textContent = snapshot?.more ? text + ' · First 1,000 only' : text
+    }
+    function selectionChanged() {
+      // A delayed clipboard reply belongs to the selection that started it.
+      copyRequest++
+      showCount(
+        page.length
+          ? `${start + 1}–${start + page.length} of ${matches.length}`
+          : '0 matches',
+      )
+      const visible = picked.items(matches).length
+      const outside = picked.size - visible
+      tools.hidden = !snapshot?.rows.length
+      all.disabled = !matches.length
+      all.checked = !!matches.length && visible === matches.length
+      all.indeterminate = visible > 0 && !all.checked
+      clear.disabled = copySelected.disabled = !picked.size
+      summary.textContent = picked.size
+        ? picked.size +
+          ' selected' +
+          (outside ? ' · ' + outside + ' outside filter' : '')
+        : 'Shift-click to select a range'
+      for (const box of list.querySelectorAll('input'))
+        box.checked = picked.has(page[Number(box.dataset.row)])
+    }
 
     function render(offset = 0) {
       const rows = snapshot?.rows || []
-      const matches = filter(rows, query.value, scope.value)
+      matches = filter(rows, query.value, scope.value)
       start = Math.max(
         0,
         Math.min(
@@ -74,8 +164,8 @@ const trackedFiles = (() => {
       page = matches.slice(start, start + pageSize)
       list.innerHTML = page
         .map(
-          ({ label, paths, scope }) => `<div class="tracked-row ${scope}">
-        <span>${escape(label)}</span><bdi class="mono">${escape(paths)}</bdi></div>`,
+          ({ label, paths, scope }, i) => `<label class="tracked-row ${scope}">
+        <input type="checkbox" data-row="${i}"><span>${escape(label)}</span><bdi class="mono">${escape(paths)}</bdi></label>`,
         )
         .join('')
       if (!page.length)
@@ -87,25 +177,34 @@ const trackedFiles = (() => {
               ? 'No tracked changes found.'
               : 'No matches. Clear the path or change the status filter.'
       list.scrollTop = 0
-      const range = page.length
-        ? `${start + 1}–${start + page.length} of ${matches.length}`
-        : '0 matches'
-      count.textContent = snapshot?.more ? range + ' · First 1,000 only' : range
       prev.disabled = start === 0
       next.disabled = start + pageSize >= matches.length
       copy.disabled = !page.length
+      selectionChanged()
     }
     async function read() {
       if (reading) return
       // A status read must leave the underlying check result and focus intact.
       reading = true
-      for (const button of [close, check, refresh, prev, next, copy])
+      for (const button of [
+        close,
+        check,
+        refresh,
+        prev,
+        next,
+        copy,
+        clear,
+        copySelected,
+        all,
+        ...list.querySelectorAll('input'),
+      ])
         button.disabled = true
       list.setAttribute('aria-busy', 'true')
       error.textContent = ''
       count.textContent = 'Reading tracked changes…'
       try {
         snapshot = await api.trackedFiles()
+        picked.clear()
       } catch (cause) {
         error.textContent =
           cause.message + (snapshot ? ' Showing the previous result.' : '')
@@ -126,23 +225,45 @@ const trackedFiles = (() => {
         query.focus()
     }
     query.oninput = scope.onchange = () => {
+      picked.resetAnchor()
       start = 0
       if (!reading) render()
     }
     prev.onclick = () => render(start - pageSize)
     next.onclick = () => render(start + pageSize)
     refresh.onclick = read
-    copy.onclick = async () => {
-      const selected = page
-      try {
-        await api.copy(
-          page.map(({ label, paths }) => label + ' · ' + paths).join('\n'),
-        )
-        if (selected === page) count.textContent = 'Page copied.'
-      } catch (cause) {
-        if (selected === page) count.textContent = cause.message
-      }
+    list.onclick = (event) => {
+      const box = event.target
+      if (reading || !box.matches('input[data-row]')) return
+      picked.toggle(
+        matches,
+        start + Number(box.dataset.row),
+        box.checked,
+        event.shiftKey,
+      )
+      selectionChanged()
     }
+    all.onchange = () => {
+      picked.all(matches, all.checked)
+      selectionChanged()
+    }
+    clear.onclick = () => {
+      picked.clear()
+      selectionChanged()
+      query.focus()
+    }
+    async function copyRows(rows, message) {
+      const request = ++copyRequest
+      try {
+        await api.copy(copyText(rows))
+      } catch (cause) {
+        message = cause.message
+      }
+      if (request === copyRequest && !reading) showCount(message)
+    }
+    copy.onclick = () => copyRows(page, 'Page copied.')
+    copySelected.onclick = () =>
+      copyRows(picked.items(snapshot.rows), 'Selection copied.')
     check.onclick = () => {
       dialog.close()
       actions.checkRepository()
@@ -160,8 +281,28 @@ const trackedFiles = (() => {
       } else if (event.key === 'Escape' && query.value) {
         event.preventDefault()
         query.value = ''
+        picked.resetAnchor()
         render()
         query.focus()
+      } else if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        const target = event.target
+        const dir =
+          event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+        if (!dir || !(target === query || target.matches('input[data-row]')))
+          return
+        event.preventDefault()
+        const index =
+          target === query ? start : start + Number(target.dataset.row) + dir
+        if (index < 0 || (target === query && dir < 0)) return query.focus()
+        if (index >= matches.length) return
+        if (index < start || index >= start + pageSize)
+          render(Math.floor(index / pageSize) * pageSize)
+        list.querySelector(`[data-row="${index - start}"]`).focus()
       }
     }
     dialog.onclose = () => {
@@ -169,9 +310,9 @@ const trackedFiles = (() => {
       dialog.replaceChildren()
       dialog.onclose = dialog.onkeydown = dialog.oncancel = null
     }
-    dialog.showModal()
+    showWorkspaceDialog(dialog)
     await read()
   }
-  return { show, filter }
+  return { show, filter, selection, copyText }
 })()
 if (typeof module !== 'undefined') module.exports = trackedFiles

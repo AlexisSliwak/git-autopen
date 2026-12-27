@@ -10,18 +10,45 @@ const draftPreview = (() => {
     replace: 'Replacement',
   }
   const modes = Object.entries(messages)
+  const pathsText = (paths) =>
+    paths
+      .map((path) => (/[\r\n\t"]/.test(path) ? JSON.stringify(path) : path))
+      .join('\n')
+
+  // The editor retains a proposed split, squash and order across operations.
+  // Show them once, separately from the fields used by the current operation.
+  function inactiveStructure(history) {
+    if (!history) return []
+    const { ids, order, operation, groupMessage, paths } = history
+    const rows = []
+    if (ids.length === 1) {
+      if (operation === 'split') return rows
+      if (groupMessage) rows.push(['Unused first commit message', groupMessage])
+      if (paths.length)
+        rows.push([
+          'Unused first commit paths (' + paths.length + ')',
+          pathsText(paths),
+        ])
+    } else {
+      if (operation !== 'squash' && groupMessage)
+        rows.push(['Unused combined message', groupMessage])
+      if (
+        operation !== 'reorder' &&
+        ids.some((id, i) => order.at(-i - 1) !== id)
+      )
+        rows.push(['Unused order · oldest to newest', order.join('\n')])
+    }
+    return rows
+  }
   function fields(history, position, { emptyNotice = true } = {}) {
     const rows = []
     const { operation, groupMessage, overrides, common } = history
     if (operation === 'reorder')
       rows.push(['Oldest to newest', history.order.join('\n')])
     if (operation === 'split') {
-      const paths = history.paths.map((path) =>
-        /[\r\n\t"]/.test(path) ? JSON.stringify(path) : path,
-      )
       rows.push([
-        'Paths in first commit (' + paths.length + ')',
-        paths.join('\n'),
+        'Paths in first commit (' + history.paths.length + ')',
+        pathsText(history.paths),
       ])
       rows.push(['First commit message', groupMessage])
     } else if (operation === 'squash' && groupMessage) {
@@ -234,6 +261,7 @@ const draftPreview = (() => {
     const { profile } = draft
     const retained = inactiveMetadata(draft.history)
     const history = inactive ? retained : draft.history
+    const unused = inactive ? [] : inactiveStructure(history)
     const operation =
       history && escape(historyEditor.operations[draft.history.operation])
     const dialog = document.querySelector('#draftPreview')
@@ -415,6 +443,8 @@ const draftPreview = (() => {
         else if (!position && history.operation !== 'reorder')
           lines.push(['Selected commits', history.ids.join('\n')])
         body = `<dl>${rows(lines)}${rows(fields(history, position), results?.pattern)}</dl>`
+        if (!position && unused.length)
+          body += `<h3>Inactive structural edits</h3><dl>${rows(unused)}</dl>`
       }
       if (profile) {
         const profileRows = [
@@ -560,6 +590,14 @@ const draftPreview = (() => {
     if (!dialog.open) dialog.showModal()
     else (query ?? dialog.querySelector('[data-draft-inactive]')).focus()
   }
-  return { fields, inactiveMetadata, search, textParts, findEntry, show }
+  return {
+    fields,
+    inactiveMetadata,
+    inactiveStructure,
+    search,
+    textParts,
+    findEntry,
+    show,
+  }
 })()
 if (typeof module !== 'undefined') module.exports = draftPreview

@@ -472,6 +472,48 @@ test('hiding viewed commits can fill a page without scanning the rest of the rev
   assert.equal(last.next, null)
 })
 
+test('review search can check only the before or after values of changed fields', () => {
+  const s = selection(3)
+  const [first, second, third] = s.data.rows
+  s.byId = new Map(s.data.rows.map((row) => [row.id, row]))
+  s.review = reviewOf(s, [
+    {
+      id: first.id,
+      role: 'edit',
+      oldMessage: 'wrong: old body',
+      newMessage: 'correct: new body',
+    },
+    {
+      id: second.id,
+      role: 'edit',
+      subject: 'wrong: unchanged subject',
+      oldAuthor: 'A <wrong@example.test> · 1700000000 +0000',
+      author: 'A <right@example.test> · 1700000000 +0000',
+      oldCommitter: 'Shared <same@example.test>',
+      committer: 'B <right@example.test>',
+    },
+    { id: third.id, role: 'descendant', subject: 'wrong: descendant' },
+  ])
+  const before = structuredClone(s.review)
+  const matches = (query, side, kind) =>
+    editor.impactPage(s, { query, side, kind }).items.map((item) => item.id)
+  assert.deepEqual(matches('wrong'), [first.id, second.id, third.id])
+  assert.deepEqual(matches('wrong', 'before'), [first.id, second.id])
+  assert.deepEqual(matches('wrong', 'after'), [])
+  assert.deepEqual(matches('NEW BODY', 'after', 'messages'), [first.id])
+  assert.deepEqual(matches('new body', 'before'), [])
+  assert.deepEqual(matches('right@', 'after', 'people'), [second.id])
+  assert.deepEqual(matches('2023-11-14', 'after'), [second.id])
+  assert.deepEqual(matches('2023-11-14'), [second.id])
+  assert.deepEqual(matches('1700000000', 'before'), [second.id])
+  assert.deepEqual(matches('shared', 'before'), [second.id])
+  assert.deepEqual(matches('shared', 'after'), [])
+  assert.deepEqual(matches(first.id, 'after'), [])
+  assert.deepEqual(matches(first.id, 'all'), [first.id])
+  assert.deepEqual(matches('', 'before'), [first.id, second.id, third.id])
+  assert.deepEqual(s.review, before)
+})
+
 test('review progress follows only listed changes and leaves the entire reviewed plan intact', (t) => {
   const s = selection(151)
   const render = renderEditor(t, s)
@@ -820,6 +862,250 @@ test('revisiting a selected commit uses complete text and fresh group values unt
     { id, mode: 'reword', message: 'Personal' },
     { id: d.rows[1].id, mode: 'prefix', message: 'Batch: ' },
   ])
+})
+
+function subjectEditor(t, count = 4) {
+  const state = selection(count)
+  const render = renderEditor(t, state)
+  const { rows } = state.editor
+  const details = new Map()
+  for (const [i, row] of rows.entries()) {
+    row.message = 'Clipped graph subject ' + i
+    details.set(row.id, { ...row, message: 'Subject ' + i + '\n\nBody\n' })
+  }
+  const reads = []
+  global.api = {
+    detail: async (id) => {
+      reads.push(id)
+      return details.get(id)
+    },
+  }
+  global.run = (_, work) => work()
+  t.after(() => {
+    delete global.run
+    delete global.api
+  })
+  return {
+    state,
+    render,
+    reads,
+    details,
+    rows,
+    command: (action, index) =>
+      editor.command(
+        state,
+        action,
+        { dataset: { index: String(index) } },
+        () => {},
+      ),
+    input: (index, value) =>
+      editor.input(state, { dataset: { subjectIndex: String(index) }, value }),
+  }
+}
+
+test('editing subjects preserves complete messages, group values and existing individual edits', async (t) => {
+  const { state, render, details, rows, command, input } = subjectEditor(t)
+  const d = state.editor
+  d.common.trailer = 'Refs: #20'
+  const [first, second, third, fourth] = rows
+  const body =
+    '\r\n\r\n  Déjà vu 📝\r\n\r\nSigned-off-by: A <a@example.test>\r\n\r\n'
+  details.get(first.id).message = 'One' + body
+  const override = {
+    ...editor.create([details.get(second.id)]).common,
+    message: 'Custom\n\nRetain body edits',
+    textByMode: { prefix: 'Dormant' },
+    changeAuthor: true,
+    author: 'Other',
+    sign: 'renew',
+  }
+  d.overrides.set(second.id, override)
+  const before = structuredClone(editor.request(state))
+  await command('editSubjects')
+  assert.match(render(), /data-subject-index="0"/)
+  assert.doesNotMatch(render(), /Clipped graph subject|Signed-off-by/)
+  assert.equal(input(0, 'One'), false)
+  assert.equal(editor.snapshot(state), null)
+  assert.equal(input(0, 'Updated'), true)
+  assert.equal(input(1, 'Individual'), true)
+  assert.deepEqual(editor.request(state).edits, [
+    {
+      id: first.id,
+      mode: 'reword',
+      message: 'Updated' + body,
+      trailer: 'Refs: #20',
+    },
+    {
+      id: second.id,
+      mode: 'reword',
+      message: 'Individual\n\nRetain body edits',
+      author: 'Other',
+      email: second.email,
+      sign: 'renew',
+    },
+    { id: third.id, trailer: 'Refs: #20' },
+    { id: fourth.id, trailer: 'Refs: #20' },
+  ])
+  const saved = require('../../desktop/drafts.cjs').decodeDraft({
+    history: editor.snapshot(state),
+  }).history
+  const restored = { ...state, editor: editor.restore(saved, rows) }
+  assert.deepEqual(editor.request(restored), editor.request(state))
+  const matches = (editorState, query) =>
+    editor.scopePage(editorState, query).indices
+  assert.deepEqual(matches(restored.editor, 'updated'), [0])
+  assert.deepEqual(matches(restored.editor, 'Clipped graph subject 0'), [0])
+  assert.deepEqual(matches(restored.editor, 'INDIVIDUAL'), [1])
+  assert.deepEqual(matches(restored.editor, 'Retain body edits'), [])
+  assert.deepEqual(matches(restored.editor, 'Dormant'), [])
+  assert.equal(
+    restored.editor.overrides.get(second.id).textByMode.prefix,
+    'Dormant',
+  )
+  assert.equal(saved.scope, 'all')
+  assert.equal(input(0, 'One'), true)
+  await command('resetSubject', 1)
+  assert.deepEqual(editor.request(state), before)
+  assert.deepEqual([...d.overrides], [[second.id, override]])
+  await command('doneSubjects')
+  assert.doesNotMatch(render(), /data-subject-index/)
+  assert.deepEqual(matches(d, 'updated'), [])
+  assert.deepEqual(matches(d, 'Custom'), [1])
+  assert.equal(input(2, 'Late input'), false)
+  assert.deepEqual(editor.request(state), before)
+})
+
+test('subject pages read only their bounded range and leave the old page intact on failure', async (t) => {
+  const { state, render, rows, reads, command, input } = subjectEditor(t, 10000)
+  await command('editSubjects')
+  assert.deepEqual(
+    reads,
+    rows.slice(0, 8).map((row) => row.id),
+  )
+  assert.equal(input(0, 'First'), true)
+  const saved = structuredClone(editor.snapshot(state))
+  const detail = global.api.detail
+  global.api.detail = async (id) => (id === rows[10].id ? rows[2] : detail(id))
+  await assert.rejects(command('pageSubjects', 8), /unexpected commit/i)
+  assert.match(render(), /data-subject-index="0"/)
+  assert.deepEqual(editor.snapshot(state), saved)
+  global.api.detail = detail
+  await command('pageSubjects', 8)
+  assert.match(render(), /data-subject-index="15"/)
+  assert.equal(input(0, 'Late input'), false)
+  assert.equal(input(16, 'Wrong page'), false)
+  assert.equal(input(8, 'Ninth'), true)
+  await command('pageSubjects', 16)
+  await command('pageSubjects', 24)
+  assert.ok(state.editor.details.size <= 16)
+  await command('doneSubjects')
+  assert.deepEqual(editor.request(state).edits, [
+    { id: rows[0].id, mode: 'reword', message: 'First\n\nBody\n' },
+    { id: rows[8].id, mode: 'reword', message: 'Ninth\n\nBody\n' },
+  ])
+})
+
+test('subject edits cannot replace unsafe messages, other modes or skipped commits', async (t) => {
+  const { state, render, details, rows, command, input } = subjectEditor(t, 8)
+  const d = state.editor
+  for (const [i, flag] of [
+    'legacy',
+    'truncated',
+    'lossy',
+    'malformed',
+  ].entries())
+    details.get(rows[i].id).flags = [flag]
+  details.get(rows[4].id).message = 'Body\n\nNo final newline'
+  details.get(rows[5].id).message = 'Embedded\rcarriage return\n'
+  d.overrides.set(rows[6].id, { ...d.common, mode: 'prefix', message: 'WIP ' })
+  d.overrides.set(rows[7].id, {
+    ...d.common,
+    textByMode: { reword: 'Dormant' },
+  })
+  const before = structuredClone(editor.request(state))
+  await command('editSubjects')
+  assert.doesNotMatch(render(), /data-subject-index=/)
+  for (const i of rows.keys()) assert.equal(input(i, 'Anything'), false)
+  assert.equal(editor.snapshot(state), null)
+  assert.deepEqual(editor.request(state), before)
+  await command('doneSubjects')
+  d.common.mode = 'append'
+  d.common.message = 'Append something'
+  await command('editSubjects')
+  assert.doesNotMatch(render(), /data-subject-index=/)
+})
+
+test('a filtered page can edit shown subjects without disturbing hidden selections or the search', async (t) => {
+  const { state, rows, reads, render, command, input } = subjectEditor(t, 100)
+  const d = state.editor
+  const query = { query: 'subject 9', kind: 'group', offset: 8 }
+  d.scopeSearch = { ...query }
+  await command('editShownSubjects')
+  assert.deepEqual(
+    reads,
+    rows.slice(97).map((row) => row.id),
+  )
+  assert.doesNotMatch(render(), /data-h="pageSubjects"/)
+  assert.equal(input(90, 'Hidden'), false)
+  assert.equal(input(97, 'Included'), true)
+  assert.equal(input(98, 'Also included'), true)
+  assert.deepEqual(
+    editor.request(state).edits.map((entry) => entry.id),
+    [rows[97].id, rows[98].id],
+  )
+  await command('doneSubjects')
+  assert.deepEqual(d.scopeSearch, query)
+  assert.match(render(), /data-index="99"/)
+  assert.doesNotMatch(render(), /data-index="97"/)
+})
+
+test('subject validation returns to the right form without losing draft text', async (t) => {
+  const { state, rows, command, input, render } = subjectEditor(t)
+  const d = state.editor
+  d.common.changeAuthor = true
+  d.common.author = 'A'
+  d.common.email = 'incomplete'
+  await command('editSubjects')
+  assert.equal(
+    editor.prepare(state, () => {}),
+    undefined,
+  )
+  await Promise.resolve()
+  assert.match(render(), /id="edit-email"/)
+  assert.equal(d.scope, 'all')
+  d.common.email = 'a@example.test'
+  await command('editSubjects')
+  const huge = '📝'.repeat(262144)
+  assert.equal(input(1, huge), true)
+  assert.equal(
+    editor.prepare(state, () => {}),
+    undefined,
+  )
+  await Promise.resolve()
+  assert.equal(d.scope, rows[1].id)
+  assert.equal(d.overrides.get(d.scope).message, huge + '\n\nBody\n')
+  editor.input(state, { dataset: { field: 'message' }, value: 'Corrected' })
+  assert.equal(editor.request(state).edits[1].message, 'Corrected')
+})
+
+test('Enter at either end of an editable subject page moves once and never submits', () => {
+  const actions = []
+  const form = {
+    querySelectorAll: (selector) =>
+      selector.includes('subject-index')
+        ? [target]
+        : [
+            { click: () => actions.push('previous') },
+            { click: () => actions.push('next') },
+          ],
+  }
+  const target = { form, dataset: { subjectIndex: '42' } }
+  const enter = { key: 'Enter', target }
+  assert.equal(editor.key(enter), true)
+  assert.equal(editor.key({ ...enter, repeat: true }), true)
+  assert.equal(editor.key({ ...enter, shiftKey: true }), true)
+  assert.equal(editor.key({ ...enter, isComposing: true }), false)
+  assert.deepEqual(actions, ['next', 'previous'])
 })
 
 test('a signing draft can inspect its original message without requesting a reword', (t) => {
@@ -1490,6 +1776,8 @@ test('a large review yields during indexing, follows the latest query and stops 
       ...item,
       id: i.toString(16).padStart(40, '0'),
       subject: i === 94999 ? 'Final match' : '',
+      oldMessage: i === 94999 ? 'Before review' : '',
+      newMessage: i === 94999 ? 'Proposed title' : '',
     })),
   }
   s.review = review
@@ -1505,7 +1793,11 @@ test('a large review yields during indexing, follows the latest query and stops 
     htmlOptions: () => '',
     document: {
       querySelector: (selector) =>
-        selector === '#impactResults' ? results : null,
+        selector === '#impactResults'
+          ? results
+          : selector === '#impactFind'
+            ? {}
+            : null,
     },
     requestAnimationFrame: (action) => frames.push(action),
   }
@@ -1525,6 +1817,18 @@ test('a large review yields during indexing, follows the latest query and stops 
   assert.match(results.innerHTML, /1 match\./)
   query('missing')
   assert.equal(frames.length, 0)
+  assert.match(results.innerHTML, /No matching commits/)
+  const side = (value) =>
+    editor.input(s, { id: 'impactSide', value, dataset: {} })
+  query('proposed title')
+  side('before')
+  frames.shift()()
+  side('after')
+  assert.equal(frames.length, 1)
+  while (frames.length) frames.shift()()
+  assert.match(results.innerHTML, /1 match\./)
+  side('before')
+  while (frames.length) frames.shift()()
   assert.match(results.innerHTML, /No matching commits/)
   s.review = { ...review }
   editor.view(s)

@@ -5,6 +5,7 @@ const editor = require('../../desktop/renderer/editor.js')
 const {
   fields,
   inactiveMetadata,
+  inactiveStructure,
   search,
   textParts,
   findEntry,
@@ -28,6 +29,45 @@ function draft(edits) {
   )
   return decodeDraft({ history: editor.snapshot(state) }).history
 }
+
+test('unused structural drafts remain available without appearing as active edits', () => {
+  const history = draft([{}, {}, {}])
+  assert.deepEqual(inactiveStructure(history), [])
+  history.order = [history.ids[1], history.ids[2], history.ids[0]]
+  history.groupMessage = 'Original title\n\nBody <&>'
+  const before = structuredClone(history)
+  const message = ['Unused combined message', history.groupMessage]
+  const order = ['Unused order · oldest to newest', history.order.join('\n')]
+  assert.deepEqual(inactiveStructure(history), [message, order])
+  assert.deepEqual(fields(history, 0), [['Edits', 'No group changes']])
+  assert.deepEqual(history, before)
+  history.operation = 'reorder'
+  assert.deepEqual(inactiveStructure(history), [message])
+  history.operation = 'squash'
+  assert.deepEqual(inactiveStructure(history), [order])
+  history.operation = 'fixup'
+  assert.deepEqual(inactiveStructure(history), [message, order])
+  assert.deepEqual(inactiveStructure(null), [])
+})
+
+test('a dormant split shows the first message and quoted paths only once', () => {
+  const history = draft([{}, {}])
+  history.ids = history.ids.slice(0, 1)
+  history.order = history.ids
+  history.overrides = []
+  history.groupMessage = 'First commit'
+  history.paths = ['current', 'old\nname', 'renamed']
+  assert.deepEqual(inactiveStructure(history), [
+    ['Unused first commit message', 'First commit'],
+    ['Unused first commit paths (3)', 'current\n"old\\nname"\nrenamed'],
+  ])
+  history.operation = 'split'
+  assert.deepEqual(inactiveStructure(history), [])
+  assert.deepEqual(fields(history, 0), [
+    ['Paths in first commit (3)', 'current\n"old\\nname"\nrenamed'],
+    ['First commit message', 'First commit'],
+  ])
+})
 
 test('structural operations keep inactive group edits and overrides separately inspectable', async () => {
   const history = draft([{ mode: 'reword', message: 'Saved override' }, {}])

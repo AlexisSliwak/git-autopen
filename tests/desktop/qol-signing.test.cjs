@@ -14,6 +14,80 @@ const saved = {
   program: '/trusted/gpg',
 }
 
+test('pasting one Git identity preserves the exact pair and rejects ambiguous or damaged text', () => {
+  const input = 'Ana  É. Rivera <Ana+git@Example.test>'
+  for (const line of [input, input + '\n', input + '\r\n'])
+    assert.deepEqual(signing.parseIdentity(line), {
+      name: 'Ana  É. Rivera',
+      email: 'Ana+git@Example.test',
+    })
+  const limit = 'n'.repeat(4096)
+  assert.equal(signing.parseIdentity(limit + ' <a@b>').name, limit)
+  for (const text of [
+    '',
+    'Ana',
+    '<a@test>',
+    'Ana <invalid>',
+    'Ana <a@test> other',
+    'Ana <a@test>\nBob <b@test>',
+    'Ana\nBob <b@test>',
+    input + '\n\n',
+    'Ana <a@test> <b@test>',
+    'Ana < a@test>',
+    ' Ana <a@test>',
+    'Ana  <a@test>',
+    'A\tB <a@test>',
+    'A� <a@test>',
+    'A\ud800 <a@test>',
+    'A\u202eB <a@test>',
+    'A\u2028B <a@test>',
+    limit + 'n <a@test>',
+    'A <' + limit + '@test>',
+  ])
+    assert.equal(
+      signing.parseIdentity(text),
+      null,
+      JSON.stringify(text.slice(0, 80)),
+    )
+})
+
+test('source filters keep overlapping Git, history and OpenPGP identities distinct from SSH comments', () => {
+  const gpg = {
+    source: 'gpg',
+    fingerprint: saved.fingerprint,
+    label: name + ' <' + email + '>\nSam <sam@test>',
+  }
+  const ssh = { source: 'ssh-agent', label: 'Jo <jo@test>' }
+  const keys = {
+    name,
+    email,
+    keys: [gpg, ssh, { ...gpg, label: 'Jo <jo@test>', issue: 'Expired' }],
+  }
+  const options = signing.sources(keys, [
+    { name, email, count: 2 },
+    { name: 'Jo', email: 'jo@test', count: 1 },
+    { name: 'Other', email, count: 3 },
+    { name: 'Case', email: email.toUpperCase(), count: 1 },
+  ])
+  const filters = signing.identityFilters(options, gpg)
+  const names = (id) =>
+    filters.find((f) => f.id === id).items.map((o) => o.name)
+  assert.deepEqual(names('all'), [name, 'Jo', 'Other', 'Case', 'Sam'])
+  assert.deepEqual(names('git'), [name])
+  assert.deepEqual(names('history'), [name, 'Jo', 'Other', 'Case'])
+  assert.deepEqual(names('openpgp'), [name, 'Sam'])
+  assert.deepEqual(names('keyEmail'), [name, 'Other', 'Sam'])
+  for (const key of [ssh, undefined, { ...gpg, issue: 'Expired' }])
+    assert.equal(
+      signing.identityFilters(options, key).some((f) => f.id === 'keyEmail'),
+      false,
+    )
+  assert.deepEqual(
+    signing.identityFilters([options[0]], gpg).map((f) => f.id),
+    ['all'],
+  )
+})
+
 test('loaded counts keep author and committer pairs together, including overlap and exact case', () => {
   const rows = [
     ana,
@@ -203,6 +277,133 @@ test('signing review jumps require a whole position in the filtered result', () 
   assert.equal(review.targetIndex('1', 0), -1)
   for (const value of ['', '0', '-2', '2.5', '+1', '0x1', '2e1', '52', '1 2'])
     assert.equal(review.targetIndex(value, 51), -1)
+})
+
+test('signing search pages are bound to the original tip and count all Git hits, retaining only listed IDs in plan order', async () => {
+  const changes = Object.freeze(
+    Array.from({ length: 3 }, (_, i) =>
+      Object.freeze({
+        action: i ? 'sign' : 'replace',
+        id: String(i).repeat(64),
+      }),
+    ),
+  )
+  const plan = Object.freeze({
+    changes,
+    tip: changes[2].id,
+    newTip: 'a'.repeat(64),
+  })
+  const snapshot = 'b'.repeat(64)
+  const query = { filter: 'grep', query: 'hi <patch>' }
+  const requests = []
+  const graph = async (request) => {
+    requests.push(request)
+    return {
+      rows: request.offset
+        ? [
+            { ...changes[0], message: 'First' },
+            { ...changes[1], message: 'Second' },
+          ]
+        : [
+            { ...changes[2], message: 'Third' },
+            { id: 'c'.repeat(64), message: 'Outside plan' },
+          ],
+      snapshot,
+      more: !request.offset,
+    }
+  }
+  const first = await review.searchPage(plan, query, graph)
+  assert.deepEqual([...first.subjects], [[changes[2].id, 'Third']])
+  assert.equal(first.more, true)
+  const second = await review.searchPage(plan, query, graph, first)
+  const request = {
+    ...query,
+    scope: plan.tip,
+    order: 'topo',
+    offset: 0,
+    snapshot: '',
+  }
+  assert.deepEqual(requests, [request, { ...request, offset: 2, snapshot }])
+  assert.equal(second.more, false)
+  assert.equal(second.offset, 4)
+  assert.deepEqual(
+    review.filter(changes, '', '', null, second.subjects),
+    changes,
+  )
+  assert.deepEqual(
+    review.filter(
+      changes,
+      'sign',
+      '',
+      new Set([changes[2].id]),
+      second.subjects,
+    ),
+    [changes[1]],
+  )
+  assert.equal(second.subjects.get(changes[0].id), 'First')
+  assert.equal(second.subjects.size, 3)
+  const fresh = await review.searchPage(
+    plan,
+    { filter: 'committer', query: 'Another user' },
+    async (request) => {
+      assert.equal(request.offset, 0)
+      assert.equal(request.snapshot, '')
+      return { rows: [], snapshot, more: false }
+    },
+  )
+  assert.equal(fresh.subjects.size, 0)
+  assert.deepEqual(review.filter(changes, '', '', null, fresh.subjects), [])
+  assert.equal(second.subjects.size, 3)
+})
+
+test('a failed or stale continuation keeps previously found signing results intact', async () => {
+  const plan = {
+    tip: 'a'.repeat(40),
+    changes: [{ id: 'a'.repeat(40) }, { id: 'b'.repeat(40) }],
+  }
+  const query = { filter: 'author', query: 'Jo' }
+  const page = {
+    snapshot: 'f'.repeat(40),
+    rows: [{ id: plan.tip, message: 'First' }],
+    more: true,
+  }
+  const first = await review.searchPage(plan, query, async () => page)
+  for (const read of [
+    async () => {
+      throw new Error('Read canceled.')
+    },
+    async () => ({ ...page, rows: [], more: true }),
+    async () => ({ ...page, snapshot: 'e'.repeat(40) }),
+  ]) {
+    await assert.rejects(review.searchPage(plan, query, read, first))
+    assert.deepEqual([...first.subjects], [[plan.tip, 'First']])
+    assert.equal(first.offset, 1)
+  }
+})
+
+test('next unviewed wraps in the filtered order, bypassing the current entry and reviewed rows', () => {
+  const rows = Array.from({ length: 102 }, (_, i) => ({ id: String(i) }))
+  const viewed = new Set(rows.map((r) => r.id))
+  assert.equal(review.nextUnviewed(rows, viewed, 0, 1), -1)
+  assert.equal(review.nextUnviewed([], viewed, 0, -1), -1)
+  viewed.delete('49')
+  assert.equal(review.nextUnviewed(rows, viewed, 49, -1), -1)
+  viewed.delete('101')
+  assert.equal(review.nextUnviewed(rows, viewed, 49, 1), 101)
+  assert.equal(review.nextUnviewed(rows, viewed, 101, 1), 49)
+  assert.equal(review.nextUnviewed(rows, viewed, 0, -1), 101)
+  assert.equal(review.nextUnviewed(rows.slice(0, 51), viewed, 50, 1), 49)
+})
+
+test('copying matches fits all listed SHA-1 IDs and handles the exact SHA-256 clipboard limit', () => {
+  const sha1 = { id: 'a'.repeat(40) }
+  const sha256 = { id: 'b'.repeat(64) }
+  const limit = Math.floor((2 * 1024 * 1024 + 1) / 65)
+  assert.equal(review.fitsClipboard([]), false)
+  assert.equal(review.fitsClipboard(Array(40_000).fill(sha1)), true)
+  assert.equal(review.fitsClipboard(Array(limit).fill(sha256)), true)
+  assert.equal(review.fitsClipboard(Array(limit + 1).fill(sha256)), false)
+  assert.equal(review.fitsClipboard(Array(40_000).fill(sha256)), false)
 })
 
 test('local key filters distinguish signing sources, public copies and exact OpenPGP emails', () => {

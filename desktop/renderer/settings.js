@@ -73,14 +73,22 @@ function shortcutCommands({ global, defaultShortcuts = {} }) {
 function settingRow(id, label, hint, control, restore = '') {
   return `<div class="setting-row"><div><div class="setting-label"><h3>${escape(label)}</h3>${restore}</div>${hint ? '<p id="' + id + 'Hint">' + escape(hint) + '</p>' : ''}</div>${control}</div>`
 }
+const dependsOnChecks = ['autoDownload', 'notify']
 function switchRow(key, label, hint) {
   const on = model.preferences.global[key]
+  const dependent = dependsOnChecks.includes(key)
   return settingRow(
     key,
     label,
     hint,
-    `<button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${escape(label)}" aria-describedby="${key}Hint" data-switch="${key}"><span></span></button>`,
+    `<button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${escape(label)}" aria-describedby="${key}Hint${dependent ? ' ' + key + 'State' : ''}" data-switch="${key}"><span></span></button>`,
+    dependent
+      ? `<span id="${key}State" class="paused-setting">${pausedSetting(key, model.preferences.global) ? 'Paused' : ''}</span>`
+      : '',
   )
+}
+function pausedSetting(key, values) {
+  return dependsOnChecks.includes(key) && values[key] && !values.autoCheck
 }
 function selectRow(key, hint, local = false) {
   const { global, overrides, defaultGlobal } = model.preferences
@@ -362,18 +370,26 @@ function releaseNoteMatch(text, query, position = 0) {
   const term = query.trim()
   if (!term) return { count: 0 }
   const pattern = new RegExp(term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'), 'giu')
-  const hits = [...text.matchAll(pattern)]
-  const count = hits.length
+  // A one-letter search can match the entire 16K note. Hold only offsets
+  // instead of retaining a RegExp result object for every occurrence.
+  const offsets = []
+  let hit
+  while ((hit = pattern.exec(text))) offsets.push(hit.index, pattern.lastIndex)
+  const count = offsets.length / 2
   if (!count) return { count }
   const index = ((position % count) + count) % count
-  const start = hits[index].index
-  return { count, index, start, end: start + hits[index][0].length }
+  return {
+    count,
+    index,
+    start: offsets[index * 2],
+    end: offsets[index * 2 + 1],
+  }
 }
-function findNote(dialog, step = 0) {
+function findNote(dialog, step = 0, initial = 0) {
   const query = dialog.querySelector('#notesFind').value.trim()
   const body = dialog.querySelector('#notesText')
   const text = body.textContent
-  const position = step ? Number(body.dataset.index) + step : 0
+  const position = step ? Number(body.dataset.index) + step : initial
   const { count, index, start, end } = releaseNoteMatch(text, query, position)
   body.dataset.index = index ?? 0
   dialog.querySelector('#notesCount').textContent = !query
@@ -414,7 +430,7 @@ function refreshNoteControls(dialog) {
   toggle.ariaDisabled = String(!label)
   toggle.textContent = label || 'Offer unavailable'
 }
-function displayNotes(dialog, offered) {
+function displayNotes(dialog, offered, bookmark) {
   const source = releaseNoteSource(model, offered)
   if (!source) return
   dialog.dataset.offered = offered
@@ -426,7 +442,13 @@ function displayNotes(dialog, offered) {
   )
     dialog.querySelector('#notesFind').focus()
   refreshNoteControls(dialog)
-  findNote(dialog)
+  const restore =
+    bookmark &&
+    bookmark.title === source.title &&
+    bookmark.text === source.text &&
+    bookmark.query === dialog.querySelector('#notesFind').value
+  findNote(dialog, 0, restore ? bookmark.index : 0)
+  if (restore) dialog.querySelector('#notesText').scrollTop = bookmark.scroll
 }
 function showNotes(offered) {
   const dialog = document.querySelector('#releaseNotes')
@@ -438,6 +460,13 @@ function showNotes(offered) {
 function setupNotes(dialog) {
   const input = dialog.querySelector('#notesFind')
   const toggle = dialog.querySelector('#switchNotes')
+  const body = dialog.querySelector('#notesText')
+  // Keep just the other version's position for the lifetime of this dialog.
+  // A replaced offer can reuse a version number with different text.
+  let bookmark
+  dialog.onclose = () => {
+    bookmark = null
+  }
   dialog
     .querySelector('.notes-version')
     .insertAdjacentHTML('afterend', '<div id="notesOffer" role="status"></div>')
@@ -445,8 +474,16 @@ function setupNotes(dialog) {
     if (toggle.ariaDisabled === 'true') toggle.hidden = true
   }
   toggle.onclick = () => {
-    if (toggle.ariaDisabled !== 'true')
-      displayNotes(dialog, dialog.dataset.offered !== 'true')
+    if (toggle.ariaDisabled === 'true') return
+    const current = {
+      title: dialog.querySelector('#notesVersion').textContent,
+      text: body.textContent,
+      query: input.value,
+      index: Number(body.dataset.index),
+      scroll: body.scrollTop,
+    }
+    displayNotes(dialog, dialog.dataset.offered !== 'true', bookmark)
+    bookmark = current
   }
   for (const control of dialog.querySelectorAll('[data-notes-step]'))
     control.onclick = () => findNote(dialog, Number(control.dataset.notesStep))
@@ -458,7 +495,10 @@ function setupNotes(dialog) {
       input.focus()
       input.select()
     } else if (event.ctrlKey || event.metaKey) return
-    else if (event.target === input && event.key === 'Enter') {
+    else if (
+      (event.target === input && event.key === 'Enter') ||
+      (event.key === 'F3' && input.value.trim())
+    ) {
       event.preventDefault()
       findNote(dialog, event.shiftKey ? -1 : 1)
     } else if (event.key === 'Escape' && input.value) {
@@ -481,7 +521,7 @@ function updateSettings() {
     <div class="switch-pending" ${running === channel ? 'hidden' : ''}>${icon('history')}<span>${selected} selected. You’re still running ${labelChannel(running)}.</span></div>
     <div id="updateStatus" tabindex="-1" aria-label="Release status" role="group">${updateStatus()}</div>
   </section>
-  <section class="panel section">${panelHead('Update preferences', 'refresh-cw')}
+  <section class="panel section">${panelHead('Update preferences', 'refresh-cw', button('updateLog', 'View update activity', 'history', 'mini quiet'))}
     ${switchRow('autoCheck', 'Check automatically', 'Contact GitHub at startup and every six hours while open.')}
     ${switchRow('autoDownload', 'Download automatically', 'Only runs during automatic checks. You decide when to install. Older installers stay in Downloads until you remove them.')}
     ${switchRow('notify', 'Update notifications', 'Show a banner and a dot next to Settings when an automatic check finds an update.')}
@@ -492,10 +532,24 @@ function updateSettings() {
 function shortcutMatches(filter, current, original) {
   if (filter === 'customized') return current !== original
   if (filter === 'unassigned') return !current
+  if (filter === 'reassigned') return Object.hasOwn(builtInShortcuts, current)
   return true
+}
+function shortcutReference(preferences, filter, isMac = mac) {
+  const lines = []
+  const add = (key, name) => lines.push(shortcutLabel(key, isMac) + '\t' + name)
+  for (const { current, original, name } of shortcutCommands(preferences))
+    if (shortcutMatches(filter, current, original)) add(current, name)
+  if (!filter)
+    for (const [key, name] of Object.entries(builtInShortcuts))
+      if (!shortcutOwner(key, preferences.global.shortcuts)) add(key, name)
+  return lines.join('\n')
 }
 function filterShortcuts(filter) {
   content.querySelector('#shortcutFilter').value = filter
+  content.querySelector('[data-action=copyShortcuts]').textContent = filter
+    ? 'Copy shown shortcuts'
+    : 'Copy shortcuts'
   for (const { action, current, original } of shortcutCommands(
     model.preferences,
   )) {
@@ -588,6 +642,7 @@ function shortcutSettings() {
     ['', 'All commands'],
     ['customized', 'Customized'],
     ['unassigned', 'Unassigned'],
+    ['reassigned', 'Replaces built-in'],
   ]
   const requested = content.querySelector('#shortcutFilter')?.value || ''
   const filter = commands.some(({ current, original }) =>
@@ -625,8 +680,15 @@ function shortcutSettings() {
   })
   const controls =
     `<select id="shortcutFilter" aria-label="Filter shortcuts">${choices.join('')}</select>` +
-    `<button type="button" id="findShortcut" class="button mini" aria-pressed="false" aria-describedby="shortcutLookup">${glyph('search')}Find by key</button>` +
-    button('resetShortcuts', 'Restore shortcuts', 'refresh-cw', 'mini quiet')
+    `<div class="shortcut-actions"><button type="button" id="findShortcut" class="button mini" aria-pressed="false" aria-describedby="shortcutLookup">${glyph('search')}Find by key</button>` +
+    button(
+      'copyShortcuts',
+      filter ? 'Copy shown shortcuts' : 'Copy shortcuts',
+      null,
+      'mini quiet',
+    ) +
+    button('resetShortcuts', 'Restore shortcuts', 'refresh-cw', 'mini quiet') +
+    '</div>'
   return `<section class="panel shortcut-panel">${panelHead('Keyboard shortcuts', 'keyboard', controls)}
     <div class="shortcut-guidance">
       <p class="settings-note" id="shortcutLookup" role="status"></p>
@@ -636,8 +698,17 @@ function shortcutSettings() {
     ${items.join('')}</section>`
 }
 
-function diagnosticView(log, action = '', outcome = '', thisLaunch = false) {
+const updateEvents = new Set(['check', 'download', 'later', 'install'])
+function diagnosticView(
+  log,
+  action = '',
+  outcome = '',
+  thisLaunch = false,
+  query = '',
+) {
   const rows = log ? log.split('\n').reverse() : []
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const updates = action === '@updates'
   // A launch always records start. If it has rolled off, all remaining
   // events are newer. Use log order even when timestamps are identical.
   const start = thisLaunch
@@ -645,7 +716,7 @@ function diagnosticView(log, action = '', outcome = '', thisLaunch = false) {
     : -1
   // Keep a selected action even if it rolls out of the latest 80 records.
   // Refresh must never broaden a filtered clipboard export.
-  const actions = new Set(action ? [action] : [])
+  const actions = new Set(action && !updates ? [action] : [])
   const counts = { failed: 0, canceled: 0, complete: 0 }
   let latestFailure = ''
   let later = null
@@ -653,9 +724,15 @@ function diagnosticView(log, action = '', outcome = '', thisLaunch = false) {
     if (start >= 0 && index > start) return false
     const [, name, result] = line.split('  ')
     actions.add(name)
+    if (updates && !updateEvents.has(name)) return false
+    if (terms.length) {
+      const text = line.toLowerCase()
+      if (!terms.every((term) => text.includes(term))) return false
+    }
     if (result === 'failed') latestFailure ||= name
-    if (action && action !== name) return false
-    if (action && result === 'failed' && !later)
+    if (action && !updates && action !== name) return false
+    // A text filter can hide a retry. Only summarize a complete action history.
+    if (action && !updates && !terms.length && result === 'failed' && !later)
       later = { complete: counts.complete, canceled: counts.canceled }
     counts[result]++
     return !outcome || outcome === result
@@ -664,6 +741,7 @@ function diagnosticView(log, action = '', outcome = '', thisLaunch = false) {
     action,
     outcome,
     thisLaunch,
+    query,
     counts,
     latestFailure,
     later,
@@ -679,6 +757,7 @@ function currentDiagnostics() {
     content.querySelector('#diagnosticAction')?.value,
     content.querySelector('#diagnosticOutcome')?.value,
     content.querySelector('#diagnosticLaunch')?.checked,
+    content.querySelector('#diagnosticQuery')?.value,
   )
 }
 function visibleDiagnostics() {
@@ -690,13 +769,18 @@ function supportSummary({ running, version, channel }, shown = '') {
 }
 function diagnosticActions({ actions, action }) {
   return htmlOptions(
-    [['', 'All actions'], ...actions.map((name) => [name, name])],
+    [
+      ['', 'All actions'],
+      ['@updates', 'Update activity'],
+      ...actions.map((name) => [name, name]),
+    ],
     action,
   )
 }
-function latestFailureLink({ latestFailure: failure, action, outcome }) {
+function latestFailureLink({ latestFailure: failure, action, outcome, query }) {
   if (!failure) return ''
-  return `<button type="button" class="link" data-failed-action="${escape(failure)}" title="Show failed ${escape(failure)} events" ${action || outcome ? 'hidden' : ''}>Latest failure · ${escape(failure)}</button>`
+  const label = query.trim() ? 'Latest matching failure' : 'Latest failure'
+  return `<button type="button" class="link" data-failed-action="${escape(failure)}" title="Show failed ${escape(failure)} events" ${(action && action !== '@updates') || outcome ? 'hidden' : ''}>${label} · ${escape(failure)}</button>`
 }
 function diagnosticOutcomes({ counts, outcome }) {
   return htmlOptions(
@@ -713,6 +797,7 @@ function diagnosticReport({
   action,
   outcome,
   thisLaunch,
+  query,
   text,
   count,
   total,
@@ -722,7 +807,7 @@ function diagnosticReport({
   const empty = total
     ? 'No matching events. Change the filters to see more.'
     : 'No events yet.'
-  const filtered = action || outcome || thisLaunch
+  const filtered = action || outcome || thisLaunch || query.trim()
   const copyLabel = filtered ? 'Copy shown events' : 'Copy diagnostics'
   let context = ''
   if (later && outcome === 'failed') {
@@ -755,38 +840,48 @@ function updateDiagnosticReport(filters = currentDiagnostics()) {
   content.querySelector('#diagnosticOutcome').innerHTML =
     diagnosticOutcomes(filters)
   content.querySelector('#diagnosticLaunch').checked = filters.thisLaunch
+  const query = content.querySelector('#diagnosticQuery')
+  if (query.value !== filters.query) query.value = filters.query
   content.querySelector('.diagnostic-latest').innerHTML =
     latestFailureLink(filters)
   content.querySelector('#diagnosticReport').innerHTML =
     diagnosticReport(filters)
 }
-function showFailures(action, thisLaunch) {
-  updateDiagnosticReport(
-    diagnosticView(model.diagnostics, action, 'failed', thisLaunch),
-  )
+function revealDiagnostics(filters) {
+  updateDiagnosticReport(filters)
   content.querySelector('#diagnosticAction').focus()
   content
     .querySelector('#diagnosticReport')
     .scrollIntoView({ block: 'nearest' })
 }
-async function showUpdateFailures(action) {
+async function showUpdateLog(action) {
   await settingsSection('support')
   if (!model.error && model.page === 'settings' && model.section === 'support')
-    showFailures(action, true)
+    revealDiagnostics(
+      diagnosticView(
+        model.diagnostics,
+        action || '@updates',
+        action ? 'failed' : '',
+        true,
+      ),
+    )
 }
 function supportSettings() {
   const filters = currentDiagnostics()
+  const controls =
+    `<div class="diagnostic-latest">${latestFailureLink(filters)}</div>` +
+    button('refreshLog', 'Refresh', 'refresh-cw', 'mini quiet')
   return `<section class="panel">${panelHead('Help and feedback', 'book-open')}
     <div class="settings-foot"><p><strong id="supportBuild">${escape(supportSummary(model.update))}</strong><br>Open a GitHub issue in your browser. Review what you share before posting. No diagnostics are attached automatically.</p>
       <div class="actions">${button('bug', 'Report a bug', 'alert-circle', 'mini')}${button('idea', 'Suggest an improvement', 'plus', 'mini')}</div></div></section>
-    <section class="panel section">${panelHead('Diagnostic log', 'history', button('refreshLog', 'Refresh', 'refresh-cw', 'mini quiet'))}
+    <section class="panel section diagnostic-panel">${panelHead('Diagnostic log', 'history', controls)}
       <p class="settings-note">Last 80 events in UTC, newest first. Only the time, action and outcome are recorded. Paths, identities, keys, Git output and error text are excluded.</p>
       ${model.logWarning ? '<p class="settings-note issue">' + escape(model.logWarning) + '</p>' : ''}
       <div class="diagnostic-filters">
+        <label class="diagnostic-search">${glyph('search')}<input type="search" id="diagnosticQuery" aria-label="Filter events" placeholder="Filter by time or text…" title="Match words from the time, action or outcome in any order" aria-controls="diagnosticReport" autocomplete="off" spellcheck="false" maxlength="128" value="${escape(filters.query)}"></label>
         <select id="diagnosticAction" aria-label="Filter by action">${diagnosticActions(filters)}</select>
         <select id="diagnosticOutcome" aria-label="Filter by outcome">${diagnosticOutcomes(filters)}</select>
         <label class="diagnostic-launch"><input type="checkbox" id="diagnosticLaunch" ${filters.thisLaunch ? 'checked' : ''}>This launch</label>
-        <div class="diagnostic-latest">${latestFailureLink(filters)}</div>
       </div>
       <div id="diagnosticReport">${diagnosticReport(filters)}</div>
     </section>`
@@ -822,11 +917,7 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
     const customized = global[key] !== defaultGlobal[key]
     const values = [name(global[key])]
     if (customized) values.push('Default ' + name(defaultGlobal[key]))
-    if (
-      (key === 'autoDownload' || key === 'notify') &&
-      global[key] &&
-      !global.autoCheck
-    )
+    if (pausedSetting(key, global))
       values.push('Paused while automatic checks are off')
     if (hint) values.push(hint)
     add(section, label, selector, values.join(' · '), {
@@ -919,6 +1010,13 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
     '[data-action=runningNotes]',
     'Release notes for the running version',
   )
+  add(
+    'updates',
+    'View update activity',
+    '[data-action=updateLog]',
+    'Checks, downloads and installer actions from this session',
+    { keywords: 'update history log' },
+  )
   addGlobal(
     'updates',
     'autoCheck',
@@ -985,6 +1083,12 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
   )
   add(
     'shortcuts',
+    'Copy shortcuts',
+    '[data-action=copyShortcuts]',
+    'Copy a keyboard reference for all or filtered commands',
+  )
+  add(
+    'shortcuts',
     'Restore shortcuts',
     '[data-action=resetShortcuts]',
     'Reset all key bindings',
@@ -1005,6 +1109,12 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
   )
   add(
     'support',
+    'Filter events',
+    '#diagnosticQuery',
+    'Search the log by time, action or outcome',
+  )
+  add(
+    'support',
     'This launch',
     '#diagnosticLaunch',
     'Show only events since Git Autopen last started',
@@ -1022,7 +1132,14 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
 async function focusSetting(section, selector) {
   const input = content.querySelector('#settingsQuery')
   if (input) input.value = ''
-  await settingsSection(section)
+  // Stepping within the open section needs no IPC or page replacement.
+  // In particular, leave an expanded installer digest and log filters intact.
+  if (
+    model.section !== section ||
+    model.error ||
+    !content.querySelector('#settingsReturn')
+  )
+    await settingsSection(section)
   if (model.error || model.page !== 'settings' || model.section !== section)
     return
   revealSetting(selector)
@@ -1031,7 +1148,9 @@ function revealSetting(selector) {
   const target = content.querySelector(selector)
   if (target?.closest('.shortcut-row[hidden]')) filterShortcuts('')
   target?.focus({ preventScroll: true })
-  target?.scrollIntoView({ block: 'center' })
+  const row = target?.closest('.setting-row')
+  if (row) row.scrollIntoView({ block: 'nearest' })
+  else target?.scrollIntoView({ block: 'center' })
 }
 function matchingSettings(query, entries) {
   const normalize = (text) =>
@@ -1039,6 +1158,7 @@ function matchingSettings(query, entries) {
       .toLowerCase()
       .replaceAll('⌘', 'cmd ')
       .replaceAll('⇧', 'shift ')
+      .replace(/['’]/g, '')
       .replace(/[+\s]+/g, ' ')
       .trim()
       .replace(/\bcontrol /g, 'ctrl ')
@@ -1052,18 +1172,77 @@ function matchingSettings(query, entries) {
   )?.[0]
   const rest = chord ? normalized.replace(chord, '').trim() : normalized
   const terms = /^(ctrl|cmd) /.test(rest) ? [rest] : rest.split(' ')
-  return entries.filter(({ key, label, hint, section, keywords, scope }) => {
-    if (chord && (!key || normalize(key) !== chord)) return false
-    const text = normalize([label, hint, sections[section], keywords].join(' '))
-    return terms.every((term) => {
-      if (scope && term === 'global') return scope === 'global'
-      if (scope && (term === 'project' || term === 'worktree'))
-        return scope === 'project'
-      return text.includes(term)
-    })
-  })
+  const matches = entries.filter(
+    ({ key, label, hint, section, keywords, scope }) => {
+      if (chord && (!key || normalize(key) !== chord)) return false
+      const text = normalize(
+        [label, hint, sections[section], keywords].join(' '),
+      )
+      return terms.every((term) => {
+        // UTC names a time zone, even when hints mention an outcome.
+        if (term === 'utc') return /\butc\b/.test(text)
+        if (scope && term === 'global') return scope === 'global'
+        if (scope && (term === 'project' || term === 'worktree'))
+          return scope === 'project'
+        return text.includes(term)
+      })
+    },
+  )
+  // "Check for updates" should open that control even if a channel hint
+  // contains all three words. Keep the other matches in section order.
+  const exact = matches.findIndex(
+    ({ label }) => normalize(label) === normalized,
+  )
+  if (exact > 0) matches.unshift(...matches.splice(exact, 1))
+  return matches
 }
 
+// Prefer the named setting over its former position. If a reset removes a
+// match, step from the gap it left instead of skipping the following match.
+function settingNeighbors(destinations, { query, label, index: saved }) {
+  const matches = matchingSettings(query, destinations)
+  const count = matches.length
+  const index = matches.findIndex((entry) => entry.label === label)
+  if (!count) return { index, count, previous: -1, next: -1 }
+  let pivot = index
+  if (index < 0) {
+    const position = destinations.findIndex((entry) => entry.label === label)
+    pivot =
+      position < 0
+        ? Math.min(Number(saved), count)
+        : matches.filter((entry) => destinations.indexOf(entry) < position)
+            .length
+  }
+  return {
+    index,
+    count,
+    previous: (pivot + count - 1) % count,
+    next: (pivot + Number(index >= 0)) % count,
+  }
+}
+function settingPosition({ count, index }) {
+  if (index >= 0) return `${index + 1} of ${count}`
+  return count + (count === 1 ? ' match left' : ' matches left')
+}
+function settingsTrail(back, entries) {
+  if (!back) return ''
+  const position = settingNeighbors(entries, back)
+  const step = (direction, label, shortcut, graphic) =>
+    `<button type="button" class="icon-button" data-setting-step="${direction}" aria-label="${label}" title="${label} (${shortcut})" aria-keyshortcuts="${shortcut}" aria-disabled="${position.next === position.index}">${glyph(graphic)}</button>`
+  return `<button type="button" id="settingsReturn" class="link" title="Back to results (Alt+Left)" aria-keyshortcuts="Alt+ArrowLeft" data-query="${escape(back.query)}" data-label="${escape(back.label)}" data-index="${escape(back.index)}">${glyph('previous')}Back to results</button>
+    <bdi>${escape(back.query)}</bdi>
+    ${step('previous', 'Previous setting', 'Shift+F3', 'up')}
+    <span id="settingPosition" role="status">${settingPosition(position)}</span>
+    ${step('next', 'Next setting', 'F3', 'down')}`
+}
+function stepSetting(direction) {
+  const back = content.querySelector('#settingsReturn')
+  if (!back) return false
+  const position = settingNeighbors(settingsDestinations(), back.dataset)
+  if (position.next === position.index) return false
+  openSettingResult(position[direction], back.dataset.query)
+  return true
+}
 function settingResults(query, destinations = settingsDestinations()) {
   if (!query.trim()) return ''
   const entries = matchingSettings(query, destinations)
@@ -1094,26 +1273,28 @@ function settingResults(query, destinations = settingsDestinations()) {
 function searchSettings(input) {
   const results = content.querySelector('#settingsResults')
   const searching = !!input.value.trim()
-  content.querySelector('#settingsReturn').hidden = true
+  content.querySelector('#settingsTrail').replaceChildren()
   results.hidden = !searching
   content.querySelector('#settingsBody').hidden = searching
   results.innerHTML = settingResults(input.value)
 }
-async function openSettingResult(index) {
-  const query = content.querySelector('#settingsQuery').value
+async function openSettingResult(
+  index,
+  query = content.querySelector('#settingsQuery').value,
+) {
   const entry = matchingSettings(query, settingsDestinations())[index]
   if (!entry) return
   await entry.open()
-  const back = content.querySelector('#settingsReturn')
-  if (!back || model.error || model.section !== entry.section) return
-  back.dataset.query = query
-  back.dataset.label = entry.label
-  back.dataset.index = index
-  back.hidden = false
+  const trail = content.querySelector('#settingsTrail')
+  if (!trail || model.error || model.section !== entry.section) return
+  trail.innerHTML = settingsTrail(
+    { query, label: entry.label, index },
+    settingsDestinations(),
+  )
 }
 function returnToSettingsResults() {
   const back = content.querySelector('#settingsReturn')
-  if (!back || back.hidden) return false
+  if (!back) return false
   const { query, label, index } = back.dataset
   const input = content.querySelector('#settingsQuery')
   input.value = query
@@ -1140,11 +1321,25 @@ function refreshSettingsPolicy(previous) {
     return
   const count = content.querySelector('.settings-customized span')
   if (!count) return
+  for (const key of dependsOnChecks) {
+    const badge = document.getElementById(key + 'State')
+    const label = pausedSetting(key, permissions) ? 'Paused' : ''
+    if (badge && badge.textContent !== label) badge.textContent = label
+  }
   const build = content.querySelector('#supportBuild')
   if (build && previous?.channel !== channel)
     build.textContent = supportSummary(model.update)
   const entries = settingsDestinations()
   count.textContent = entries.filter((entry) => entry.customized).length
+  const back = content.querySelector('#settingsReturn')
+  if (back) {
+    const position = settingNeighbors(entries, back.dataset)
+    const indicator = content.querySelector('#settingPosition')
+    const label = settingPosition(position)
+    if (indicator.textContent !== label) indicator.textContent = label
+    for (const button of content.querySelectorAll('[data-setting-step]'))
+      button.ariaDisabled = String(position.next === position.index)
+  }
   const input = content.querySelector('#settingsQuery')
   if (!input.value.trim()) return
   const results = content.querySelector('#settingsResults')
@@ -1209,6 +1404,24 @@ function settingsKey(event) {
       input.focus()
       input.select()
     }
+    return
+  }
+  if (
+    event.key === 'F3' &&
+    !event.repeat &&
+    stepSetting(event.shiftKey ? 'previous' : 'next')
+  ) {
+    event.preventDefault()
+    return
+  }
+  if (
+    event.target.id === 'diagnosticQuery' &&
+    event.key === 'Escape' &&
+    event.target.value
+  ) {
+    event.preventDefault()
+    event.target.value = ''
+    updateDiagnosticReport()
     return
   }
   if (
@@ -1280,6 +1493,8 @@ function settingsClick(event) {
     openSettingResult(Number(settingIndex))
   } else if (item.id === 'settingsReturn') {
     returnToSettingsResults()
+  } else if (item.dataset.settingStep) {
+    stepSetting(item.dataset.settingStep)
   } else if (showBinding) revealSetting(`[data-binding="${showBinding}"]`)
   else if (action === 'showCustomized') {
     const input = content.querySelector('#settingsQuery')
@@ -1297,17 +1512,30 @@ function settingsClick(event) {
       model.preferences.defaultShortcuts[restoreBinding],
     )
   else if (action === 'copyDigest') copyDigest()
+  else if (action === 'copyShortcuts')
+    copyWorkspaceText(
+      shortcutReference(
+        model.preferences,
+        content.querySelector('#shortcutFilter').value,
+      ),
+      'Shortcuts',
+    )
   else if (action === 'copySupport')
     copyWorkspaceText(
       supportSummary(model.update, visibleDiagnostics()),
       'Support summary',
     )
-  else if (item.dataset.updateFailure)
-    showUpdateFailures(item.dataset.updateFailure)
+  else if (action === 'updateLog' || item.dataset.updateFailure)
+    showUpdateLog(item.dataset.updateFailure)
   else if (item.dataset.failedAction)
-    showFailures(
-      item.dataset.failedAction,
-      content.querySelector('#diagnosticLaunch').checked,
+    revealDiagnostics(
+      diagnosticView(
+        model.diagnostics,
+        item.dataset.failedAction,
+        'failed',
+        content.querySelector('#diagnosticLaunch').checked,
+        content.querySelector('#diagnosticQuery').value,
+      ),
     )
   else if (action === 'allOutcomes') {
     const outcome = content.querySelector('#diagnosticOutcome')
@@ -1338,7 +1566,7 @@ function settingsView() {
   const query = previous?.dataset.tab === model.section ? previous.value : ''
   const back =
     previous?.dataset.tab === model.section && !query
-      ? content.querySelector('#settingsReturn:not([hidden])')?.dataset
+      ? content.querySelector('#settingsReturn')?.dataset
       : null
   const hint = shortcutOwner('F') ? '' : `<kbd>${shortcutLabel('F')}</kbd>`
   const entries = settingsDestinations()
@@ -1346,12 +1574,12 @@ function settingsView() {
   const customized = `<button type="button" class="settings-customized" data-action="showCustomized" title="Review changed preferences, shortcuts and project overrides">Customized <span>${count}</span></button>`
   return `<div class="settings-heading">
     ${title('Settings', 'Manage Git Autopen on this device.')}
-    <button type="button" id="settingsReturn" class="link" title="Back to results (Alt+Left)" aria-keyshortcuts="Alt+ArrowLeft" ${back ? `data-query="${escape(back.query)}" data-label="${escape(back.label)}" data-index="${escape(back.index)}"` : 'hidden'}>${glyph('previous')}Back to results</button>
     <label class="settings-search">${glyph('search')}
       <input id="settingsQuery" data-tab="${model.section}" type="search" placeholder="Find a setting…" aria-label="Find a setting" aria-controls="settingsResults" spellcheck="false" autocomplete="off" maxlength="128" value="${escape(query)}">${hint}
     </label>
   </div>
   <section id="settingsResults" aria-label="Matching settings" class="panel" ${query.trim() ? '' : 'hidden'}>${settingResults(query, entries)}</section>
+  <nav id="settingsTrail" aria-label="Search matches">${settingsTrail(back, entries)}</nav>
   <div id="settingsBody" ${query.trim() ? 'hidden' : ''}>
     <nav class="settings-nav" aria-label="Settings sections">${tabs}${customized}</nav>
     ${renderSection[model.section]()}
@@ -1362,7 +1590,9 @@ if (typeof module !== 'undefined') {
   module.exports = {
     settingsDestinations,
     matchingSettings,
+    settingNeighbors,
     shortcutCombination,
+    shortcutReference,
     diagnosticView,
     releaseNoteMatch,
     releaseNoteSource,
@@ -1378,9 +1608,11 @@ if (typeof module !== 'undefined') {
   root.addEventListener('click', settingsClick)
   root.addEventListener('input', (event) => {
     if (event.target.id === 'settingsQuery') searchSettings(event.target)
+    if (event.target.id === 'diagnosticQuery') updateDiagnosticReport()
   })
   root.addEventListener('change', (event) => {
-    if (event.target.closest('.diagnostic-filters')) updateDiagnosticReport()
+    if (event.target.matches('.diagnostic-filters select, #diagnosticLaunch'))
+      updateDiagnosticReport()
     if (event.target.id === 'shortcutFilter')
       filterShortcuts(event.target.value)
   })

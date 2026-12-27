@@ -17,7 +17,7 @@
   align-items: center;
   flex-wrap: wrap;
   padding: 7px 10px 4px;
-  gap: 4px 10px;
+  gap: 4px;
   min-width: 0;
 }
 .diff-file-bar label,
@@ -36,7 +36,7 @@
 }
 .diff-file-bar label {
   position: relative;
-  flex: 1 1 122px;
+  flex: 1 1 104px;
 }
 .diff-file-bar label .glyph {
   position: absolute;
@@ -46,7 +46,8 @@
   pointer-events: none;
 }
 #diffFilter,
-#diffFile {
+.diff-file-bar select,
+#diffSnapshot {
   min-width: 0;
   color: var(--ink);
   background: var(--panel);
@@ -65,9 +66,36 @@
   color: var(--dim);
 }
 #diffFilter:hover,
-#diffFile:hover,
+.diff-file-bar select:hover,
+#diffSnapshot:hover,
 #diffFind:hover {
   border-color: var(--accent);
+}
+.diff-file-bar [data-h='diff-options']:is(.active, [aria-expanded='true']),
+#diffFileOptions select:has(option:checked:not([value=''])) {
+  color: var(--accent);
+  background: var(--accent-wash);
+  border-color: var(--accent-line);
+}
+#diffFileOptions {
+  display: flex;
+  gap: 4px;
+  flex: 1 0 100%;
+  min-width: 0;
+}
+#diffFileOptions:has(~ .diff-file-nav button[hidden]) {
+  order: 1;
+}
+#diffFileOptions select {
+  flex: 1 1 0;
+  padding-inline: 2px;
+}
+#diffFileOptions #diffSort {
+  flex-grow: 1.2;
+}
+#diffSnapshot {
+  width: 70px;
+  padding-inline: 4px;
 }
 .diff-file-nav {
   flex: 1 0 auto;
@@ -133,10 +161,10 @@
   grid-column: 2;
 }
 .patch-title {
-  gap: 6px;
+  gap: 4px;
 }
 .patch-title > span:first-child {
-  min-width: min(100%, 104px);
+  min-width: min(100%, 86px);
 }
 .diff-hunks {
   gap: 2px;
@@ -244,14 +272,16 @@
   .diff-file-bar {
     padding: 6px 10px;
     border-right: none;
-    gap: 6px;
   }
   .diff-file-bar label {
-    flex: 1 1 120px;
+    flex: 1 1 100px;
   }
   #diffFile {
     flex: 2 1 145px;
     max-width: none;
+  }
+  #diffFileOptions {
+    order: 1;
   }
   .diff-file-nav {
     flex: none;
@@ -269,7 +299,7 @@
     gap: 5px;
   }
 }
-@container panel (max-width: 455px) {
+@container panel (max-width: 500px) {
   .diff-tools,
   .compare-bar,
   .divergence,
@@ -313,8 +343,11 @@
   .diff-file-nav {
     order: 1;
   }
-  #diffFile {
+  #diffFileOptions {
     order: 2;
+  }
+  #diffFile {
+    order: 3;
     flex-basis: 100%;
   }
   .diff-hunks {
@@ -329,5 +362,27 @@
   }
   .diff-body {
     min-height: 270px;
+  }
+  .diff-body:has(#diffFileOptions:not([hidden])) {
+    min-height: 304px;
+  }
+}
+@container panel (max-width: 380px) {
+  /* Keep the path and totals together above the revision and hunk controls. */
+  .patch-title {
+    gap: 2px 3px;
+  }
+  .patch-title > span:first-child {
+    flex-basis: calc(100% - 120px);
+  }
+  .patch-title .diff-hunks {
+    flex: 1 0 110px;
+  }
+  .patch-title > .icon-button,
+  #diffSnapshot {
+    order: 2;
+  }
+  #diffSnapshot {
+    margin-left: auto;
   }
 }

@@ -59,11 +59,15 @@ Trace desktop/renderer/history.js, graph.js, commit-menu.js, finder.js, diff.js 
 
 Exercise tests/desktop/qol-*.test.cjs and the matching window workflows. Check hidden selection counts, selection undo, stale snapshot results, both paths of renames and clipping in patch and blame views. Page and filter a large edit, override one commit and split by file. Verify that review filters never narrow the approved plan and oversized selections leave the recoverable draft intact. Test inclusive author and committer dates around midnight in local time and UTC. Jump across a Blame page and a long patch, then change endpoints and check that viewed marks clear. Return from a review to one override and require a fresh preview. Try Skip and Rejoin with unused text, edit a joined squash message and move a filtered split page. Search across listed patches without matching clipped tails or notices. Select a range across Blame pages and compare the copied line endings with the source.
 
+Compare a sidebar ref against the focused commit. Follow a parent and a hidden child, reveal a Git result past the first ten pages and return to the original search. Verify date presets across a time change and a selection with hidden rows.
+
 Cancel Find older matches and move a ref during paging. Paste copied summaries
 with hidden rows, ambiguous prefixes and a carriage return in a subject.
 Check that one bad ID leaves the selection intact. Shift-click both sides of
-a rename after blank context lines and verify the Blame revision, path and
-line. Undo and redo split and reorder changes. After Back to edit, try Apply
+a rename after blank context lines and verify the Files revision, path and
+line before choosing Blame. Open a literal name ending in a colon and digits.
+Search and copy a sorted set of paths. Return to a recent file range and
+check that origin search stays on the displayed Blame page. Edit several subjects across pages, preserving CRLF, trailers, skipped rows and previous overrides. Cancel a page read and inspect the surviving edits. Compare before-only and after-only searches. Undo and redo split and reorder changes. After Back to edit, try Apply
 through the preload in an isolated fixture with confirmation stubbed to cancel.
 It must require a fresh preview without prompting. A canceled confirmation
 while the review stays open should keep the plan.
@@ -93,7 +97,7 @@ Use tests/desktop/history.test.cjs, tests/desktop/workspace.test.cjs, tests/desk
 
 **Trace** the profile form through desktop/renderer/signing.js, the main-process picker, src/engine.rs and src/signing.rs Selection::save/test/public_key. Follow src/gpg.rs, src/gpg/key.rs and src/ssh.rs through Profile::ready, signing and verification. The historical driver uses src/lib.rs configure. History reloads via Git::load_profile and Profile::decode; it does not repeat setup discovery. Both setup discovery and the loaded-profile runtime boundary check Windows GnuPG path compatibility before execution: an extended drive/UNC path is normalized only when its canonical target equals the ordinary path target; unsupported device or unrepresentable verbatim paths fail closed because Git forwarding can select a different executable. Profile serialization itself remains pure and native-path preserving.
 
-Check identity counts and examples for each match field, including one commit matching both roles. Exclude clipped or lossy identities. Verify key filters and fingerprint comparisons leave the selected key alone until explicitly chosen. Restore a saved key and its source together and require a new signing test result before showing proof. Change methods, move an SSH key pair and refresh discovery. A matching fingerprint at a different path requires an explicit choice. Compare the saved profile before and after cancelling.
+Check identity counts and examples for each match field, including one commit matching both roles. Copy an identity and paste it into a draft without changing the key. Reject ambiguous or multiline input. Exclude clipped or lossy identities. Verify key filters and fingerprint comparisons leave the selected key alone until explicitly chosen. Restore a saved key and its source together and require a new signing test result before showing proof. Change methods, move an SSH key pair and refresh discovery. A matching fingerprint at a different path requires an explicit choice. Compare the saved profile before and after cancelling.
 
 - In src/gpg/agent.rs, GnuPG makes the first signature. For a batch, check the signing subkey or primary against the keygrip and packet template before reusing the adjacent `gpg-connect-agent` helper. Unsupported setup or an inquiry can return signing to GnuPG. A signing refusal or lost active connection must fail. Check packet assembly in src/gpg/packet.rs against an independent verifier.
 - Follow SshSigningSession into src/ssh/agent.rs over a Unix socket or Windows named pipe. Check that a file key or unavailable direct connection uses `ssh-keygen -Y sign`. An agent refusal must not prompt a retry through another signer.
@@ -110,7 +114,7 @@ Trace these inputs to their consumers without dumping personal configuration or 
 | Input | Source and effective consumer | Investigation |
 | --- | --- | --- |
 | Folder selection | desktop/workspace.cjs open/request -> src/engine.rs -> src/git/repository.rs | The picker may resolve a subfolder. Move a nested checkout before confirmation and replace it with an identical clone. Check both repositories for profile, object and ref changes. |
-| Review and sign | desktop/workspace.cjs preview/apply -> native confirmation -> history::run_checked | Cancel preserves the preview. Apply consumes it and checks branch, tip, profile, counts and all original ID/action pairs. Trace the bounded list through desktop/renderer/signing-review.js. Reject altered rows and ignore stale detail replies. Check warnings with a second test key and a verified descendant whose parent changes. |
+| Review and sign | desktop/workspace.cjs preview/apply -> native confirmation -> history::run_checked | Cancel preserves the preview. Apply consumes it and checks branch, tip, profile, counts and all original ID/action pairs. Trace the bounded list through desktop/renderer/signing-review.js. Reject altered rows and ignore stale detail replies. Search from the original tip, including pages of matches outside the plan. Verify that canceled reads, ID copies and viewed marks cannot change the plan. Check warnings with a second test key and a verified descendant whose parent changes. |
 | Uncertain publication | src/git/transaction.rs -> recovery file in app data -> Workspace.open/acknowledge -> engine outcome | Lose the acknowledgement after a real commit. Inspect branch and backup across navigation and restart. Confirm a partial record blocks another apply and that failed backup reads cannot appear empty. |
 | Undo or redo | Workspace.reverse -> native confirmation -> history::reverse -> Git::publish_tip | Require the last confirmed in-memory result. Check repeated previews reuse the reader and still recheck the backup. Switch worktrees, change HEAD, alter the backup or dirty the checkout. Check the locked source ref, identical tree, fresh backup, matching receipt and clearing of reversal authority on reopen. |
 | Match field / stored version | Signing profile -> Profile::encode/decode -> history/commit parse_metadata | Author default for new setup, committer for legacy v1, explicit mode for v2 OpenPGP and v3 SSH. Change an external profile while editing and verify stale saves fail before writing. |
@@ -138,12 +142,12 @@ profiles, recent folders or pending records. Race saves from both channels and
 check recovery after a writer exits. On Windows, overlap permission reads
 with a save. A temporary reader should allow replacement after closing. A
 lasting lock must leave the previous file intact and release the writer lock.
-Check desktop/renderer/navigation.js, guide.js and backups.js against app.js. Trace Check repository through Workspace.checkRepository to Git::prepare_history_rewrite. Try an unfinished operation with a clean index and a moved branch tip. Check the six-entry status limit, staged and unstaged renames, escaped paths and retry. Verify that a successful check can invalidate a stale preview but never approve one. Search Actions with a custom shortcut, filter topics and compare two backups during an open review. Refresh after moving a pinned backup ref. Check the original plan and focus afterwards. Label, pin and remove recent folders. Give two folders the same label and verify selection still uses their exact paths. Try a failed save and check labels after eviction. Test latest backups with duplicate tips, date filters and a moved ref. Verify the last-opened workspace follows actual opens, independent of pin order.
+Check desktop/renderer/navigation.js, guide.js and backups.js against app.js. Trace Check repository through Workspace.checkRepository to Git::prepare_history_rewrite. Try an unfinished operation with a clean index and a moved branch tip. Check the six-entry status limit, staged and unstaged renames, escaped paths and retry. Verify that a successful check can invalidate a stale preview but never approve one. Search Actions with a custom shortcut, filter topics and compare two backups during an open review. Refresh after moving a pinned backup ref. Check the original plan and focus afterwards. Label, pin, reorder and remove recent folders. Give two folders the same label and verify selection still uses their exact paths. Try a failed save and check labels after eviction. Test latest and distinct backups with duplicate tips, date filters and a moved ref. Step across pages between dated tips and restore the original results. Verify the Overview source and copied view summary after a tip change. Verify the last-opened workspace follows actual opens, independent of pin order.
 In tests/desktop/qol-workspace-window.cjs cancel typed and dropped folder opens
 before any lookup. Compare the first six refusal entries with the separate
 1,000-row report in desktop/renderer/tracked-files.js. Check clipping, raw
-path escaping, a bare repository and an active merge. Closing the report or
-F1 help must preserve the warning and keyboard focus. Exercise
+path escaping, a bare repository and an active merge. Select rows across filters, cancel a refresh, then refresh successfully. Hidden selections belong only to the old report. Closing the report or
+F1 help must preserve the warning and keyboard focus. Search multiple help topics and return to an in-progress edit. Exercise
 desktop/renderer/commit-comparison.js with two History commits and with
 previous backup tips. Include tied dates, matching trees, messages differing
 only in line endings and a canceled detail read. Check that the pin survives.
@@ -159,7 +163,7 @@ drafts-window.cjs fixture, interrupt a preview and crash the renderer. Compare
 the recovered input, saved profile and refs. Move the tip before reopening,
 try malformed exports and verify an unresolved copy survives a failed restore.
 Check that only the active worktree's unreadable regular file can be revealed.
-Restore access and recheck. Autosave stays blocked until explicit recovery or discard. In desktop/renderer/draft-preview.js inspect an obsolete draft, search overrides and switch between a structural operation and retained metadata. Check whole-field copy, part copy above the clipboard limit, unchanged draft data and absence of a restored review.
+Restore access and recheck. Autosave stays blocked until explicit recovery or discard. In desktop/renderer/draft-preview.js inspect an obsolete draft, search overrides, verify unused paths and order, and switch between a structural operation and retained metadata. Check whole-field copy, part copy above the clipboard limit, unchanged draft data and absence of a restored review.
 Find a match spanning two text parts, copy the field and compare the original.
 Check recovery after a fetch moves the selection past its old page. Reword a
 restored batch override with a multiline body. Confirm profile-only recovery
@@ -171,12 +175,12 @@ choices. Lose a profile or branch write reply and verify Git before retrying.
 Deny receipt cleanup after a confirmed rewrite and verify the backup and Undo
 after inspection.
 Check that an imported executable hint cannot select a process. Inspect the
-serialized diagnostic log for raw input, paths and tool output. Check shortcut lookup without execution, explicit project overrides equal to global values and restoring a single setting. Match Latest failure and This launch to the copied entries. Follow a failed update to its diagnostic events and check for later success.
+serialized diagnostic log for raw input, paths and tool output. Check shortcut lookup and filtered copies without execution, explicit project overrides equal to global values and restoring a single setting. Traverse setting matches after a result changes. Match Latest failure and This launch to the copied entries. Follow a failed update to its diagnostic events and check for later success.
 
 Swap two conflicting shortcuts, then race a move against another settings
 writer. Check the bindings together after a restart. Remove an update offer
 while searching its release notes and verify that text and selection stay put.
-Compare the copied support summary with the filtered log and channel names.
+Switch release summaries and check the restored position. Compare the copied support summary with the searched events, update activity and channel names.
 
 Trace startup, six-hour and manual checks from preferences through
 desktop/controls.cjs, desktop/updater.cjs and desktop/releases.cjs to the exact

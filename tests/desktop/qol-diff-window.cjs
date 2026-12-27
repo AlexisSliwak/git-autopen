@@ -43,6 +43,62 @@ module.exports = async function checkDiff({
   const source = await js(`document.querySelector('${selected}').dataset.index`)
   const viewedCount = () =>
     js('document.querySelector("#diffViewedCount").innerText')
+  // Reorder the navigation, never the underlying patches or viewed marks.
+  const tools = button('diff-options')
+  const paths = button('diff-paths')
+  await click(tools)
+  await expect(`document.activeElement.id === 'diffKind' &&
+    document.querySelector('[data-h=diff-options]').ariaExpanded === 'true'`)
+  await changed('#diffSort', 'least')
+  assert.equal(await name(), 'timeline.ts')
+  await expect(`document.querySelector('#diffFilePosition').textContent === '1 / 2' &&
+    document.querySelector('.patch-files button:first-child').title === 'timeline.ts'`)
+  assert.ok(await key('#diffSort', 'Escape'))
+  await expect(`document.activeElement.dataset.h === 'diff-options' &&
+    document.activeElement.ariaExpanded === 'false' &&
+    document.activeElement.title.includes('Fewest lines') &&
+    document.querySelector('#diffFileOptions').hidden`)
+  await click(tools)
+  await click(paths)
+  await expect(
+    `document.querySelector('#toast').textContent === 'Copied 2 matching paths.'`,
+  )
+  assert.equal(clipboardText(), 'timeline.ts\ntimeline.test.ts')
+  await changed('#diffKind', 'added')
+  assert.equal(await name(), 'timeline.test.ts')
+  await expect(`document.querySelector('#diffSnapshot').options.length === 2 &&
+    document.querySelector('#diffSnapshot').options[1].value === 'new'`)
+  await click('#diffViewed')
+  await click('#diffHideViewed')
+  await expect(`document.querySelector('#patchView').innerText.includes('All matching files viewed') &&
+    document.querySelector('[data-h=diff-paths]').disabled`)
+  await changed('#diffKind', 'text')
+  assert.equal(await name(), 'timeline.ts')
+  await click(paths)
+  await expect(
+    `document.querySelector('#toast').textContent === 'Copied 1 matching path.'`,
+  )
+  assert.equal(clipboardText(), 'timeline.ts')
+  await context('10')
+  await expect(`document.querySelector('#diffKind').value === 'text' &&
+    document.querySelector('#diffSort').value === 'least' &&
+    !document.querySelector('#diffFileOptions').hidden &&
+    document.querySelector('#diffHideViewed').checked`)
+  await click('#diffHideViewed')
+  await changed('#diffKind', 'binary')
+  await expect(`document.querySelector('#patchView').innerText.includes('No matching files') &&
+    document.querySelector('[data-h=diff-paths]').disabled`)
+  await click(button('diff-clear'))
+  assert.equal(await js('document.querySelector("#diffKind").value'), '')
+  assert.ok(await key('.patch', 'j'))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.ok(await js('document.querySelector("#diffViewed").checked'))
+  await click('#diffViewed')
+  assert.ok(await key('.patch', 'j'))
+  await changed('#diffSort', '')
+  await click(tools)
+  await context('3')
+  assert.equal(await name(), 'timeline.ts')
   assert.ok(await key('.patch', 'j'))
   assert.equal(await name(), 'timeline.test.ts')
   assert.ok(await js('document.activeElement.matches(".patch")'))
@@ -271,6 +327,16 @@ module.exports = async function checkDiff({
     // Leave room for at least four source lines beside the graph.
     assert.ok(await js('document.querySelector(".patch").clientHeight >= 84'))
     await shot('diff-search-small')
+    await click(tools)
+    await changed('#diffSort', 'most')
+    await changed('#diffKind', 'modified')
+    await expect(`document.querySelector('#diffMatches').innerText === '1 of 1 in 1 file' &&
+      document.querySelector('#diffFileOptions').clientWidth > 0`)
+    await patchFits()
+    await shot('diff-filters-small')
+    await changed('#diffSort', '')
+    await changed('#diffKind', '')
+    await click(tools)
     assert.ok(await key('#diffFind', 'Escape'))
     assert.equal(
       await js('document.querySelector("#diffFind").value'),
@@ -318,6 +384,14 @@ module.exports = async function checkDiff({
       side === 1,
     )
     assert.equal(clipboardText(), 'timeline.ts:1')
+  }
+  for (const [i, side] of ['old', 'new'].entries()) {
+    await js('document.querySelector("#diffSnapshot").focus()')
+    await changed('#diffSnapshot', side)
+    await checkSnapshot(i)
+    await closeSnapshot()
+    await expect(`document.activeElement.id === 'diffSnapshot' &&
+      document.querySelector('#diffSnapshot').value === ''`)
   }
   // Opening the left side must not silently use the focused commit's tree.
   assert.ok(await key(number, 'Enter', { shiftKey: true }))
@@ -386,6 +460,27 @@ module.exports = async function checkDiff({
   await expect(`document.querySelectorAll('.diff-hit-count').length === 2 &&
     document.querySelector('.current-hit').classList.contains('del')`)
   await shot('diff-search')
+  await click(tools)
+  await changed('#diffSort', 'least')
+  assert.equal(await status(), '1 of 3 in 2 files')
+  assert.ok(await key('.patch', 'F3', { shiftKey: true }))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.equal(await status(), '3 of 3 in 2 files')
+  assert.ok(await key(number, 'F3'))
+  assert.equal(await name(), 'timeline.ts')
+  await expect(`document.activeElement.matches('${number}') &&
+    document.activeElement.closest('.current-hit').classList.contains('del')`)
+  assert.ok(await key(selected, 'F3'))
+  assert.equal(await status(), '2 of 3 in 2 files')
+  assert.ok(await key('#diffFind', 'F3', { shiftKey: true }))
+  assert.equal(await status(), '1 of 3 in 2 files')
+  await changed('#diffKind', 'modified')
+  assert.equal(await status(), '1 of 2 in 1 file')
+  await shot('diff-filters')
+  await changed('#diffKind', '')
+  await changed('#diffSort', '')
+  await click(tools)
+  assert.equal(await status(), '2 of 3 in 2 files')
   await scope('add')
   assert.equal(await status(), '2 of 2 in 2 files')
   await expect(`document.querySelector('.current-hit').classList.contains('add') &&
@@ -496,6 +591,116 @@ module.exports = async function checkDiff({
     await expect(`document.activeElement.matches('[data-h=diff-hunk-prev]') &&
       document.querySelector('#diffHunk').textContent === '1' &&
       document.querySelectorAll('.patch .code-line').length <= 1600`)
+
+    // A copied path list must never skip, split or replace a name. A
+    // different filter can still produce a usable, complete list.
+    Workspace.prototype.request = async function (action, ...args) {
+      if (action !== 'diff') return request.call(this, action, ...args)
+      const patch =
+        'diff --git a/bad b/bad\ndeleted file mode 100644\nindex 1..0\n' +
+        'diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n'
+      return [
+        '0',
+        patch,
+        '0',
+        '1',
+        '',
+        'bad\nname',
+        '-',
+        '-',
+        'timeline.ts',
+        'timeline.ts:2',
+      ]
+    }
+    await context('10')
+    await click(tools)
+    const previousCopy = clipboardText()
+    await click(paths)
+    await expect(`document.querySelector('#toast').textContent.includes('Filter out paths') &&
+      !document.querySelector('#diffSnapshot')`)
+    assert.equal(clipboardText(), previousCopy)
+    await changed('#diffKind', 'binary')
+    assert.equal(await name(), 'timeline.ts → timeline.ts:2')
+    await expect(`document.querySelector('#diffSnapshot').options.length === 3`)
+    await click(paths)
+    await expect(
+      `document.querySelector('#toast').textContent === 'Copied 1 matching path.'`,
+    )
+    assert.equal(clipboardText(), 'timeline.ts:2')
+    // The missing new name must never resolve to line 2 of the old file.
+    await changed('#diffSnapshot', 'old')
+    await expect(`document.querySelector('#blobLine')?.value === '1' &&
+      document.querySelector('.path-crumbs button').textContent === '${endpoints[0]}'`)
+    await closeSnapshot()
+    await changed('#diffSnapshot', 'new')
+    await expect(`document.querySelector('#finderError')?.textContent.includes('Path not found') &&
+      !document.querySelector('.blob-view')`)
+    await closeSnapshot()
+    await changed('#diffKind', '')
+    await click(tools)
+
+    // A late change should be visible immediately in both scrollable cells.
+    // Copy only displayed fields, preserving the warning and literal text.
+    Workspace.prototype.request = async function (action, ...args) {
+      const result = await request.call(this, action, ...args)
+      if (action === 'compare-details') {
+        for (const [offset, marker] of [
+          [12, '😀'],
+          [25, '😃'],
+        ])
+          result[offset] =
+            'A shared subject\n\n' +
+            'line\n'.repeat(1000) +
+            'Keep <b id=untrusted> ' +
+            marker +
+            ' unchanged\n'
+      }
+      return result
+    }
+    await click(button('compareDetails'))
+    await expect(`!!document.querySelector('#tipComparison .tip-warning') &&
+      !document.querySelector('#untrusted')`)
+    assert.deepEqual(
+      await js(`[...document.querySelectorAll('#tipComparison tbody tr:first-child mark')].map(mark => {
+        const cell = mark.parentElement.getBoundingClientRect()
+        const box = mark.getBoundingClientRect()
+        return box.top >= cell.top - 1 && box.bottom <= cell.bottom + 1 ? mark.textContent : null
+      })`),
+      ['😀', '😃'],
+    )
+    await shot('compare-late-change')
+    const { clipboard } = require('electron')
+    const write = clipboard.writeText
+    try {
+      clipboard.writeText = async () => {
+        throw new Error('Clipboard unavailable')
+      }
+      await click('#copyTipFields')
+      await expect(
+        `document.querySelector('#tipCopyStatus').textContent.includes('Clipboard unavailable')`,
+      )
+      assert.equal(clipboardText(), 'timeline.ts:2')
+    } finally {
+      clipboard.writeText = write
+    }
+    const copyFields = async () => {
+      await click('#copyTipFields')
+      await expect(
+        `document.querySelector('#tipCopyStatus').textContent === 'Fields copied.'`,
+      )
+      return clipboardText()
+    }
+    const differences = await copyFields()
+    assert.ok(differences.includes('Left commit · ' + endpoints[0]))
+    assert.ok(differences.includes('Right commit · ' + endpoints[1]))
+    assert.match(differences, /Some fields are shortened/)
+    assert.match(differences, /Keep <b id=untrusted> 😀 unchanged/)
+    assert.match(differences, /Keep <b id=untrusted> 😃 unchanged/)
+    assert.doesNotMatch(differences, /A shared subject|\nEncoding header\n/)
+    await click('#showMatchingTips')
+    assert.match(await copyFields(), /\nEncoding header\n/)
+    await click('#closeComparison')
+    await expect('!document.querySelector("#tipComparison")')
   } finally {
     Workspace.prototype.request = request
   }

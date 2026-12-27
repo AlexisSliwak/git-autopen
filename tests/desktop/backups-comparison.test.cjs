@@ -1,7 +1,11 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { compareDetails } = require('../../desktop/history.cjs')
-const { sorted, previousTip } = require('../../desktop/renderer/backups.js')
+const {
+  sorted,
+  previousTip,
+  nextTip,
+} = require('../../desktop/renderer/backups.js')
 const { tipFields } = require('../../desktop/renderer/commit-comparison.js')
 
 test('commit comparison binds both IDs and never returns a partial or reversed pair', async () => {
@@ -74,6 +78,26 @@ test('same-time saves and undated branches do not establish an earlier tip', () 
   const rows = sorted([peer, item, backup(1, 'c', 'other'), backup(0, 'd')])
   assert.equal(previousTip(rows, item), undefined)
   assert.equal(previousTip(rows, peer), undefined)
+})
+
+test('newer tip skips duplicate saves, unrelated branches and ambiguous times', () => {
+  const earliest = backup(1, 'a')
+  const current = backup(5, 'b')
+  const rows = sorted([
+    earliest,
+    backup(2, 'a'),
+    backup(3, 'b', 'other'),
+    current,
+    backup(6, 'c'),
+    backup(0, 'd'),
+  ])
+  assert.equal(nextTip(rows, earliest).ref, current.ref)
+  assert.equal(previousTip(rows, current).ref, backup(2, 'a').ref)
+  assert.equal(nextTip(rows, backup(6, 'c')), undefined)
+  assert.equal(nextTip(rows, backup(0, 'd')), undefined)
+  assert.equal(nextTip(rows, { ...earliest, tip: current.tip }), undefined)
+  const peer = { ...backup(5, 'd'), ref: current.ref.replace('-123', '-456') }
+  assert.equal(nextTip(sorted([...rows, peer]), earliest), undefined)
 })
 
 test('the nearest older timestamp must identify a single distinct tip', () => {

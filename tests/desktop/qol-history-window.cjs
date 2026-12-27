@@ -1,5 +1,113 @@
 const { strict: assert } = require('node:assert')
 
+async function exerciseNavigation({ js, click, fill, expect, changed, shot }) {
+  const press = (key, selector = '#graphViewport') =>
+    js(`(() => {
+      const el = document.querySelector('${selector}')
+      el.focus()
+      el.dispatchEvent(new KeyboardEvent('keydown', {key: '${key}', bubbles: true, cancelable: true}))
+    })()`)
+  const subject = (name) =>
+    expect(`document.querySelector('#commitSubject').textContent === '${name}'`)
+  const pick = (name) => click(`.relative-menu [title^="${name}"]`)
+  await press('Home')
+  // Browsing refs with the keyboard must not move the focused commit.
+  await press('ArrowDown', '[data-group=Branches]')
+  await expect(`document.activeElement.matches('.source[data-id=head]')`)
+  await press('ArrowDown', '.source[data-id=head]')
+  await expect(`document.activeElement.dataset.ref === 'refs/heads/contrast'`)
+  const ref = '.source[data-ref="refs/heads/contrast"]'
+  await press('ArrowRight', ref)
+  await expect(`document.activeElement.matches('${ref} + [data-h=compareRef]')`)
+  await press('ArrowLeft', ref + ' + [data-h=compareRef]')
+  await expect(`document.activeElement.dataset.ref === 'refs/heads/contrast'`)
+  await press('ArrowLeft', ref)
+  await expect(`document.activeElement.dataset.group === 'Branches'`)
+  await press('ArrowLeft', '[data-group=Branches]')
+  await press('ArrowDown', '[data-group=Branches]')
+  await expect(`document.activeElement.dataset.group === 'Remotes'`)
+  await press('ArrowRight', '[data-group=Branches]')
+  await press('Home', '[data-group=Branches]')
+  await expect(`document.activeElement.matches('.sources-head [data-h=refs]')`)
+  await press('End', '[data-group=Branches]')
+  await expect(`document.activeElement.dataset.ref === 'refs/tags/v1.4.0'`)
+  await subject('Snap timeline ticks to the beat grid')
+  await press('ArrowRight')
+  await expect(
+    `document.querySelector('#toast').textContent === 'No children in the loaded history.'`,
+  )
+  await press('ArrowLeft')
+  await subject('Preserve loop points on export')
+  await press('ArrowLeft')
+  await subject('Merge the waveform renderer')
+  await press('ArrowLeft')
+  await expect(`document.activeElement.matches('.relative-menu [data-row-action]') &&
+    document.activeElement.textContent.includes('Keep the selection while zooming')`)
+  await press('ArrowDown', '.relative-menu button')
+  await expect(
+    `document.activeElement.textContent.includes('Merge waveform color tokens')`,
+  )
+  await shot('history-parents')
+  await press('Escape', '.relative-menu button')
+  await expect(
+    '!document.querySelector(".relative-menu") && document.activeElement.id === "graphViewport"',
+  )
+  await subject('Merge the waveform renderer')
+  await click('[data-h=expand]')
+  await click('[data-h=parents]')
+  await expect(`document.querySelector('.relative-menu').offsetWidth > 0`)
+  await pick('Merge waveform color tokens')
+  await subject('Merge waveform color tokens')
+  await expect('document.activeElement.id === "graphViewport"')
+  await press('ArrowRight')
+  await subject('Merge the waveform renderer')
+  await fill('#historyQuery', 'Merge the waveform renderer')
+  await press('ArrowLeft')
+  await pick('Merge waveform color tokens')
+  await expect(`document.querySelector('[data-h=matchOnly]') &&
+    document.querySelector('#historyQuery').value === 'Merge the waveform renderer'`)
+  await subject('Merge waveform color tokens')
+  await press('Escape')
+  await subject('Merge the waveform renderer')
+  await fill('#historyQuery', 'Draw a waveform for each track')
+  await press('ArrowRight')
+  await expect(`document.querySelector('.relative-menu').getAttribute('aria-label').startsWith('Loaded children') &&
+    document.querySelectorAll('.relative-menu [data-row-action]').length === 2`)
+  await pick('Cache waveform peaks')
+  await subject('Cache waveform peaks between frames')
+  await press('Escape')
+  await subject('Draw a waveform for each track')
+  await fill('#historyQuery', '')
+
+  // Range shortcuts include a selected commit hidden by the text filter.
+  await press('Home')
+  await press(' ')
+  await click('[data-h=filters]')
+  const day = async () => {
+    await changed('#historyDates', 'focused')
+    const value = await js(`document.querySelector('#historyFrom').value`)
+    await changed('#historyDates', 'clear')
+    return value
+  }
+  const through = await day()
+  await press('End')
+  await press('ArrowLeft')
+  await expect(
+    `document.querySelector('#toast').textContent === 'This commit has no parent.'`,
+  )
+  await press(' ')
+  const from = await day()
+  assert.ok(from && through && from < through)
+  await fill('#historyQuery', 'Snap timeline ticks')
+  await changed('#historyDates', 'selection')
+  await expect(`document.querySelector('#historyFrom').value === '${from}' &&
+    document.querySelector('#historyThrough').value === '${through}' &&
+    document.querySelector('#graphCount').innerText.includes('2 selected · 1 hidden')`)
+  await click('[data-h=clearFilters]')
+  await click('[data-h=clear]')
+  await press('Home')
+}
+
 // The archive fixture has loaded a second page, with its root on that page.
 // Leave it loaded so the write and cancellation tests below still exercise it.
 async function exercise({
@@ -51,6 +159,25 @@ async function exercise({
   await count('1 commit')
   await text('Start the archive')
   const found = await focused()
+  await expect(
+    'document.querySelector("#historyDates [value=selection]").disabled',
+  )
+  await changed('#historyDates', 'focused')
+  await expect(`document.querySelector('#historyFrom').value &&
+    document.querySelector('#historyFrom').value === document.querySelector('#historyThrough').value &&
+    document.querySelector('#historyDates').value === ''`)
+  await count('1 commit')
+  await fill('#historyFrom', '2100-01-01')
+  await fill('#historyThrough', '2100-01-01')
+  await text('No matching commits')
+  await expect(
+    'document.querySelector("#historyDates [value=focused]").disabled',
+  )
+  await changed('#historyDates', 'clear')
+  await count('1 commit')
+  await expect(`!document.querySelector('#historyFrom').value &&
+    !document.querySelector('#historyThrough').value &&
+    document.querySelector('#historyPerson').value === ${JSON.stringify(process.env.AUTOPEN_TEST_EMAIL.toUpperCase())}`)
   assert.equal(await key('Enter', {}, '#historyPerson'), false)
   await expect('document.activeElement.id === "graphViewport"')
   await key(' ')
@@ -61,6 +188,10 @@ async function exercise({
   await fill('#historyQuery', 'Archive revision 24')
   await count('1 selected · 1 hidden')
   await fill('#historyPerson', 'HISTORY MATCH')
+  await changed('#historyDates', 'selection')
+  await count('1 selected · 1 hidden')
+  await expect(`document.querySelector('#historyFrom').value &&
+    document.querySelector('#historyFrom').value === document.querySelector('#historyThrough').value`)
   await fill('#historyFrom', '2023-11-13')
   await fill('#historyThrough', '2023-11-16')
   await text('8 of 247 loaded')
@@ -169,6 +300,53 @@ async function exercise({
   assert.equal(await focused(), match)
   await click(button('back'))
   await count('247 commits')
+  // A result can be hundreds of rows from the start of the source.
+  // A failed second page must leave both search and selection untouched.
+  await changed('#historySearchMode', 'grep')
+  await fill('#historyQuery', 'Start the archive')
+  await click('#commitSearch [type=submit]')
+  await count('1 commit')
+  await key(' ')
+  await count('1 selected')
+  const { Workspace } = require('../../desktop/workspace.cjs')
+  const request = Workspace.prototype.request
+  Workspace.prototype.request = async function (name, ...args) {
+    const fields = await request.call(this, name, ...args)
+    if (name === 'graph' && args[4] === '240')
+      fields[4] = '0'.repeat(fields[4].length)
+    return fields
+  }
+  try {
+    await click(button('revealResult'))
+    await text('History changed while loading more commits')
+    await count('1 selected')
+    assert.equal(await focused(), found)
+    await expect(
+      `document.querySelector('#historyQuery').value === 'Start the archive'`,
+    )
+  } finally {
+    Workspace.prototype.request = request
+  }
+  await key('F10', { shiftKey: true })
+  await click('[data-row-action=revealResult]')
+  await count('247 commits')
+  assert.equal(await focused(), found)
+  await expect(`document.activeElement.id === 'graphViewport' &&
+    document.querySelector('#historyScope').value === 'head' &&
+    document.querySelector('#historySearchMode').value === 'loaded' &&
+    !document.querySelector('#historyQuery').value`)
+  await click(button('back'))
+  await count('1 selected')
+  await expect(`document.querySelector('#historySearchMode').value === 'grep' &&
+    document.querySelector('#historyQuery').value === 'Start the archive'`)
+  await click(button('forward'))
+  await count('247 commits')
+  assert.equal(await focused(), found)
+  await click(button('back'))
+  await count('1 selected')
+  await click(button('back'))
+  await count('247 commits')
+  await key('Home')
   await key('PageDown')
   assert.ok((await scroll()) > 0)
   assert.notEqual(await focused(), head)
@@ -606,8 +784,6 @@ async function exercise({
   await key('End')
   await key(' ')
   await count('1 selected')
-  const { Workspace } = require('../../desktop/workspace.cjs')
-  const request = Workspace.prototype.request
   let changedPage = '240'
   Workspace.prototype.request = async function (name, ...args) {
     const fields = await request.call(this, name, ...args)
@@ -654,4 +830,4 @@ async function exercise({
   await key('Home')
 }
 
-module.exports = { exercise }
+module.exports = { exercise, exerciseNavigation }

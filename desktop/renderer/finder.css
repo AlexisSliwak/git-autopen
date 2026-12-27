@@ -221,7 +221,8 @@
   width: 28px;
   height: 28px;
 }
-#blobFind {
+#blobFind,
+#originFind {
   flex: 1;
   min-width: 0;
   height: 30px;
@@ -232,9 +233,42 @@
   border: 0;
   font-size: 12px;
 }
-#blobMatches {
+#blobMatches,
+#originMatches {
   margin-right: 4px;
   font-size: 11px;
+}
+.blob-option {
+  flex: none;
+  width: 27px;
+  height: 26px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font: 12px var(--mono);
+}
+.blob-option[data-find-option='wholeWord'] {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.blob-option:hover {
+  background: var(--hover);
+}
+.blob-option[aria-pressed='true'],
+#findOrigins[aria-expanded='true'] {
+  background: var(--accent-wash);
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+#finder #findOrigins {
+  min-height: 26px;
+  padding: 4px 6px;
+  white-space: nowrap;
+  font-size: 11px;
+}
+#finder #findOrigins .glyph {
+  width: 14px;
+  height: 14px;
 }
 #copyLocation .icon {
   width: 15px;
@@ -316,6 +350,12 @@
 }
 #finder .line-authors button:hover {
   background-color: var(--hover);
+}
+#finder .line-authors button.origin-match {
+  box-shadow: inset 3px 0 var(--green);
+}
+#finder .line-authors button.origin-match:not([tabindex='0'], :hover) {
+  background-color: var(--green-wash);
 }
 #finder ::highlight(finder-match) {
   color: var(--action-ink);

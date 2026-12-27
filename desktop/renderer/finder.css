@@ -242,7 +242,7 @@
 }
 #blobLine {
   padding: 6px 8px;
-  width: 76px;
+  width: 116px;
   height: 34px;
   color: var(--text);
   text-align: right;
@@ -257,9 +257,12 @@
 }
 #finder .blob-view pre {
   line-height: 21px;
+}
+#finder .blob-view pre,
+#finder .line-authors {
   background-image: linear-gradient(var(--accent-wash), var(--accent-wash));
   background-position: left var(--line-offset);
-  background-size: 100% 21px;
+  background-size: 100% var(--line-size);
   background-repeat: no-repeat;
 }
 #finder .blob-view pre:last-child {
@@ -300,6 +303,10 @@
 }
 #finder .line-authors button {
   grid-template-columns: 59px min(120px, 13vw) 43px;
+  background-color: transparent;
+}
+#finder .line-authors button:hover {
+  background-color: var(--hover);
 }
 #finder ::highlight(finder-match) {
   color: var(--action-ink);

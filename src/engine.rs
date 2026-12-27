@@ -182,11 +182,9 @@ fn dispatch(
                 [] => None,
                 _ => return Err("A local recovery path is required before signing.".into()),
             };
-            let result = history::run_checked(git, &profile, reviewed.is_some(), reviewed, batch)?;
-            let mut fields = result.review_fields(&profile)?;
-            if let Some((new_tip, backup)) = result.publication() {
-                fields.extend([new_tip.to_owned(), backup.to_owned()]);
-            }
+            let mut result =
+                history::run_checked(git, &profile, reviewed.is_some(), reviewed, batch)?;
+            let fields = result.desktop_fields(&profile)?;
             return emit(output, &fields).map_err(|error| result.output_error(error));
         }
         ("graph", [scope, order, filter, query, offset, snapshot]) => git.graph(

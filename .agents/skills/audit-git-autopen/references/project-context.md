@@ -26,7 +26,10 @@ each message and validates the separator even after complete headers. Retry
 interrupted reads and reject truncated bodies. Header size is unrestricted.
 Verify signed identity matches before propagating changes parent first. Track
 each visited ID, retaining entries and ordered parent indices only for changed
-commits during apply.
+commits during apply. Verify that the preview lists at most 10,000 original
+IDs per action, preserves parent-first order and issues no per-row Git query.
+Check both the displayed entries and the complete decision stream. Changing
+a decision beyond the display limit must invalidate Apply even at equal counts.
 
 **Apply** rereads changed objects in full, resolves parent indices and calls
 rewrite_commit in src/history/commit.rs. Check unchanged parent spelling, an
@@ -54,7 +57,7 @@ branch, backup and tips.
 
 Trace desktop/renderer/history.js, graph.js, commit-menu.js, finder.js, diff.js and editor.js through the sandboxed preload to desktop/main.cjs, desktop/history.cjs, desktop/workspace.cjs and src/engine.rs. Confirm only validated operations and IDs reach the bound repository. In src/git/browse.rs and src/git/navigate.rs, inspect query and snapshot binding, literal path handling, read limits and disabled external diff and text conversion tools. Exercise paged, shallow, detached, bare, orphaned, stashed and merged histories. Check tagged trees, byte-oriented names, binary files, symlinks, submodules, old reflog entries and ambiguous IDs. Render repository content as inert text. Detail reads may finish out of order. Check that menu commands distinguish single and group edits, comparison pins bind to IDs, and graph navigation rechecks snapshots before restoring selections.
 
-Exercise tests/desktop/qol-*.test.cjs and the matching window workflows. Check hidden selection counts, selection undo, stale snapshot results, both paths of renames and clipping in patch and blame views. Page and filter a large edit, override one commit and split by file. Verify that review filters never narrow the approved plan and oversized selections leave the recoverable draft intact. Test inclusive author and committer dates around midnight in local time and UTC. Jump across a Blame page and a long patch, then change endpoints and check that viewed marks clear. Return from a review to one override and require a fresh preview.
+Exercise tests/desktop/qol-*.test.cjs and the matching window workflows. Check hidden selection counts, selection undo, stale snapshot results, both paths of renames and clipping in patch and blame views. Page and filter a large edit, override one commit and split by file. Verify that review filters never narrow the approved plan and oversized selections leave the recoverable draft intact. Test inclusive author and committer dates around midnight in local time and UTC. Jump across a Blame page and a long patch, then change endpoints and check that viewed marks clear. Return from a review to one override and require a fresh preview. Try Skip and Rejoin with unused text, edit a joined squash message and move a filtered split page. Search across listed patches without matching clipped tails or notices. Select a range across Blame pages and compare the copied line endings with the source.
 
 Trace the request and review digest through src/history/edit/request.rs and
 src/history/edit.rs. In src/git/walk.rs check the ancestry path from a single
@@ -81,7 +84,7 @@ Use tests/desktop/history.test.cjs, tests/desktop/workspace.test.cjs, tests/desk
 
 **Trace** the profile form through desktop/renderer/signing.js, the main-process picker, src/engine.rs and src/signing.rs Selection::save/test/public_key. Follow src/gpg.rs, src/gpg/key.rs and src/ssh.rs through Profile::ready, signing and verification. The historical driver uses src/lib.rs configure. History reloads via Git::load_profile and Profile::decode; it does not repeat setup discovery. Both setup discovery and the loaded-profile runtime boundary check Windows GnuPG path compatibility before execution: an extended drive/UNC path is normalized only when its canonical target equals the ordinary path target; unsupported device or unrepresentable verbatim paths fail closed because Git forwarding can select a different executable. Profile serialization itself remains pure and native-path preserving.
 
-Check identity counts for each match field, including one commit matching both roles. Restore a saved key and its source together and require a new signing test result before showing proof. Change methods, move an SSH key pair and refresh discovery. A matching fingerprint at a different path requires an explicit choice. Compare the saved profile before and after cancelling.
+Check identity counts and examples for each match field, including one commit matching both roles. Exclude clipped or lossy identities. Verify key filters and fingerprint comparisons leave the selected key alone until explicitly chosen. Restore a saved key and its source together and require a new signing test result before showing proof. Change methods, move an SSH key pair and refresh discovery. A matching fingerprint at a different path requires an explicit choice. Compare the saved profile before and after cancelling.
 
 - In src/gpg/agent.rs, GnuPG makes the first signature. For a batch, check the signing subkey or primary against the keygrip and packet template before reusing the adjacent `gpg-connect-agent` helper. Unsupported setup or an inquiry can return signing to GnuPG. A signing refusal or lost active connection must fail. Check packet assembly in src/gpg/packet.rs against an independent verifier.
 - Follow SshSigningSession into src/ssh/agent.rs over a Unix socket or Windows named pipe. Check that a file key or unavailable direct connection uses `ssh-keygen -Y sign`. An agent refusal must not prompt a retry through another signer.
@@ -98,7 +101,7 @@ Trace these inputs to their consumers without dumping personal configuration or 
 | Input | Source and effective consumer | Investigation |
 | --- | --- | --- |
 | Folder selection | desktop/workspace.cjs open/request -> src/engine.rs -> src/git/repository.rs | The picker may resolve a subfolder. Move a nested checkout before confirmation and replace it with an identical clone. Check both repositories for profile, object and ref changes. |
-| Review and sign | desktop/workspace.cjs preview/apply -> native confirmation -> history::run_checked | Cancel preserves the preview. Apply consumes it and checks branch, tip, profile and counts including replacements and re-signatures. Check warnings with a second test key and a verified descendant whose parent changes. |
+| Review and sign | desktop/workspace.cjs preview/apply -> native confirmation -> history::run_checked | Cancel preserves the preview. Apply consumes it and checks branch, tip, profile, counts and all original ID/action pairs. Trace the bounded list through desktop/renderer/signing-review.js. Reject altered rows and ignore stale detail replies. Check warnings with a second test key and a verified descendant whose parent changes. |
 | Uncertain publication | src/git/transaction.rs -> recovery file in app data -> Workspace.open/acknowledge -> engine outcome | Lose the acknowledgement after a real commit. Inspect branch and backup across navigation and restart. Confirm a partial record blocks another apply and that failed backup reads cannot appear empty. |
 | Undo or redo | Workspace.reverse -> native confirmation -> history::reverse -> Git::publish_tip | Require the last confirmed in-memory result. Check repeated previews reuse the reader and still recheck the backup. Switch worktrees, change HEAD, alter the backup or dirty the checkout. Check the locked source ref, identical tree, fresh backup, matching receipt and clearing of reversal authority on reopen. |
 | Match field / stored version | Signing profile -> Profile::encode/decode -> history/commit parse_metadata | Author default for new setup, committer for legacy v1, explicit mode for v2 OpenPGP and v3 SSH. Change an external profile while editing and verify stale saves fail before writing. |
@@ -126,7 +129,7 @@ profiles, recent folders or pending records. Race saves from both channels and
 check recovery after a writer exits. On Windows, overlap permission reads
 with a save. A temporary reader should allow replacement after closing. A
 lasting lock must leave the previous file intact and release the writer lock.
-Check desktop/renderer/navigation.js, guide.js and backups.js against app.js. Trace Check repository through Workspace.checkRepository to Git::prepare_history_rewrite. Try an unfinished operation with a clean index and a moved branch tip. Check the reported blocker and verify that a successful check can invalidate a stale preview but never approve one. Search Actions with a custom shortcut, filter topics and compare two backups during an open review. Refresh after moving a pinned backup ref. Check the original plan and focus afterwards. Pin and remove recent folders. Verify the last-opened workspace follows actual opens, independent of pin order.
+Check desktop/renderer/navigation.js, guide.js and backups.js against app.js. Trace Check repository through Workspace.checkRepository to Git::prepare_history_rewrite. Try an unfinished operation with a clean index and a moved branch tip. Check the six-entry status limit, staged and unstaged renames, escaped paths and retry. Verify that a successful check can invalidate a stale preview but never approve one. Search Actions with a custom shortcut, filter topics and compare two backups during an open review. Refresh after moving a pinned backup ref. Check the original plan and focus afterwards. Label, pin and remove recent folders. Give two folders the same label and verify selection still uses their exact paths. Try a failed save and check labels after eviction. Test latest backups with duplicate tips, date filters and a moved ref. Verify the last-opened workspace follows actual opens, independent of pin order.
 Reopen a moved, replaced or cleared repository. Check desktop/session.cjs against disconnected displays, collapsed
 navigation, resized inspectors and diff layouts. Reopen a filtered, paged
 selection and pin with unchanged refs, then change a tag and repeat. Verify
@@ -138,7 +141,7 @@ drafts-window.cjs fixture, interrupt a preview and crash the renderer. Compare
 the recovered input, saved profile and refs. Move the tip before reopening,
 try malformed exports and verify an unresolved copy survives a failed restore.
 Check that only the active worktree's unreadable regular file can be revealed.
-Restore access and recheck. Autosave stays blocked until explicit recovery or discard. In desktop/renderer/draft-preview.js inspect an obsolete draft, copy a shortened message and confirm the full clipboard value, unchanged draft file and absence of a restored review.
+Restore access and recheck. Autosave stays blocked until explicit recovery or discard. In desktop/renderer/draft-preview.js inspect an obsolete draft, search overrides and switch between a structural operation and retained metadata. Check whole-field copy, part copy above the clipboard limit, unchanged draft data and absence of a restored review.
 Check recovery after a fetch moves the selection past its old page. Reword a
 restored batch override with a multiline body. Confirm profile-only recovery
 keeps the entire draft in a separate file. Close immediately after typing.
@@ -149,7 +152,7 @@ choices. Lose a profile or branch write reply and verify Git before retrying.
 Deny receipt cleanup after a confirmed rewrite and verify the backup and Undo
 after inspection.
 Check that an imported executable hint cannot select a process. Inspect the
-serialized diagnostic log for raw input, paths and tool output. Check the Latest failure filter against the copied entries.
+serialized diagnostic log for raw input, paths and tool output. Check shortcut lookup without execution, explicit project overrides equal to global values and restoring a single setting. Match Latest failure and This launch to the copied entries. Follow a failed update to its diagnostic events and check for later success.
 
 Trace startup, six-hour and manual checks from preferences through
 desktop/controls.cjs, desktop/updater.cjs and desktop/releases.cjs to the exact

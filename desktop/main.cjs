@@ -274,7 +274,7 @@ function register() {
           dir,
           dir === workspace.repo?.dir &&
             'The current folder will stay open. It will not reopen next time unless you choose it again.',
-          'No repository files, profiles or recovery records will be removed.',
+          'This also removes the folder’s label and pin. Repository files, profiles and recovery records stay in place.',
         ]
           .filter(Boolean)
           .join('\n\n'),
@@ -292,7 +292,7 @@ function register() {
         win,
         'Clear recent repositories',
         'Clear the recent list for this channel?',
-        'The current folder will stay open. It will not reopen next time unless you choose it again. No repository files or recovery records will be removed.',
+        'This clears recent folders, labels and pins. The current folder will stay open. It will not reopen next time unless you choose it again. Repository files and recovery records stay in place.',
         'Clear recent list',
       ))
     )

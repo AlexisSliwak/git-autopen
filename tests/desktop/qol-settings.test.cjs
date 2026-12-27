@@ -5,10 +5,12 @@ const {
   installerSize,
   matchingSettings,
   settingsDestinations,
+  shortcutCombination,
   updateCommandResult,
+  updateFailureAction,
   updatePolicy,
 } = require('../../desktop/renderer/settings.js')
-const { defaults } = require('../../desktop/preferences.cjs')
+const { Preferences, defaults } = require('../../desktop/preferences.cjs')
 
 function settings(repo, mac = false) {
   return settingsDestinations(
@@ -76,6 +78,127 @@ test('customizations include cleared shortcuts and explicit overrides, even when
   )
   assert.deepEqual(matchingSettings('worktree compact', choices), [custom[0]])
   assert.deepEqual(matchingSettings('Ctrl+K shortcut', choices), [custom[2]])
+})
+
+test('Customized compares global workspace and update settings with their own defaults', () => {
+  const store = new Preferences()
+  const preferences = {
+    ...store.view(),
+    global: {
+      ...defaults,
+      restore: false,
+      match: 'either',
+      dates: 'utc',
+      density: 'compact',
+      channel: 'nightly',
+      autoCheck: true,
+      autoDownload: true,
+      notify: false,
+    },
+    overrides: { density: 'comfortable' },
+  }
+  assert.equal(Object.hasOwn(store.data, 'defaultGlobal'), false)
+  const entries = settingsDestinations({ repo: {}, preferences }, false)
+  const changed = matchingSettings('customized global', entries)
+  assert.deepEqual(
+    changed.map(({ label }) => label),
+    [
+      'Reopen last workspace',
+      'Global · New profile default',
+      'Global · Interface density',
+      'Global · History and backup dates',
+      'Release channel',
+      'Check automatically',
+      'Download automatically',
+      'Update notifications',
+    ],
+  )
+  for (const [index, pattern] of [
+    [0, /Off.*Default On/],
+    [1, /Author or committer.*Default Author/],
+    [2, /Compact.*Default Comfortable.*worktree uses Comfortable/],
+    [3, /UTC.*Default Local time/],
+    [4, /Nightly.*Default Stable/],
+    [5, /On.*Default Off/],
+    [6, /On.*Default Off/],
+    [7, /Off.*Default On/],
+  ])
+    assert.match(changed[index].hint, pattern)
+  assert.deepEqual(
+    matchingSettings('customized updates', entries),
+    changed.slice(4),
+  )
+  assert.deepEqual(matchingSettings('changed global', entries), changed)
+  assert.deepEqual(matchingSettings('paused', entries), [])
+  assert.deepEqual(
+    matchingSettings('customized project', entries).map((entry) => entry.label),
+    ['Project · Interface density'],
+  )
+  assert.deepEqual(
+    matchingSettings(
+      'customized',
+      settingsDestinations({ preferences }, false),
+    ).map(({ label }) => label),
+    changed.map(({ label }) => label),
+  )
+  assert.deepEqual(
+    matchingSettings(
+      'customized',
+      settingsDestinations(
+        { preferences: { ...preferences, global: defaults } },
+        false,
+      ),
+    ),
+    [],
+  )
+})
+
+test('search distinguishes enabled but paused permissions from active downloads', () => {
+  const preferences = new Preferences().view()
+  preferences.global.autoDownload = true
+  const entries = settingsDestinations({ preferences }, false)
+  assert.deepEqual(
+    matchingSettings('paused', entries).map(({ label }) => label),
+    ['Download automatically', 'Update notifications'],
+  )
+  assert.deepEqual(
+    matchingSettings('customized paused', entries).map(({ label }) => label),
+    ['Download automatically'],
+  )
+  assert.equal(matchingSettings('find by key', entries)[0].label, 'Find by key')
+  assert.equal(matchingSettings('this launch', entries)[0].label, 'This launch')
+  assert.equal(
+    matchingSettings('latest failure', entries)[0].label,
+    'Diagnostic log',
+  )
+  preferences.global.autoCheck = true
+  assert.deepEqual(
+    matchingSettings('paused', settingsDestinations({ preferences }, false)),
+    [],
+  )
+})
+
+test('key lookup and dispatch agree on shifted physical digits, commas and platform modifiers', () => {
+  for (const isMac of [true, false]) {
+    const primary = { metaKey: isMac, ctrlKey: !isMac }
+    const chord = (event) =>
+      shortcutCombination({ ...primary, ...event }, isMac)
+    assert.equal(chord({ key: 'p' }), 'P')
+    assert.equal(chord({ key: 'P', shiftKey: true }), 'Shift+P')
+    assert.equal(chord({ key: '!', code: 'Digit1', shiftKey: true }), 'Shift+1')
+    assert.equal(chord({ key: '<', code: 'Comma', shiftKey: true }), 'Shift+,')
+    assert.equal(chord({ key: ',' }), ',')
+    for (const ignored of [
+      { key: 'p', ctrlKey: false, metaKey: false },
+      { key: 'p', ctrlKey: true, metaKey: true },
+      { key: 'p', altKey: true },
+      { key: 'p', metaKey: !isMac, ctrlKey: isMac },
+      { key: 'F1' },
+      { key: 'Shift' },
+      { key: 'Dead' },
+    ])
+      assert.ok(!chord(ignored))
+  }
 })
 
 test('shortcut lookup finds the effective command, including built-ins, by name or key', () => {
@@ -202,6 +325,25 @@ test('installer sizes label binary units and never round small downloads to zero
   assert.equal(installerSize(3 * 524288), '1.5 MiB')
 })
 
+test('update failure links follow recorded actions and exclude compatibility and receipt warnings', () => {
+  assert.equal(
+    updateFailureAction({ phase: 'failed', error: 'Offline' }),
+    'check',
+  )
+  assert.equal(
+    updateFailureAction({ phase: 'available', error: 'Wrong size' }),
+    'download',
+  )
+  for (const status of [
+    { phase: 'available' },
+    { phase: 'downloading' },
+    { phase: 'checking' },
+    { phase: 'blocked', error: 'Incompatible' },
+    { phase: 'ready', error: 'Could not save receipt' },
+  ])
+    assert.equal(updateFailureAction(status), undefined)
+})
+
 test('a fast update event wins over the command’s older in-progress response', () => {
   const before = { phase: 'idle', channel: 'stable' }
   const preferences = {
@@ -265,6 +407,49 @@ test('diagnostics show newest first, match action and outcome exactly and copy o
   assert.ok(stale.actions.includes('preview'))
   assert.equal(stale.text, '')
   assert.deepEqual(stale.counts, { failed: 0, canceled: 0, complete: 0 })
+})
+
+test('This launch scopes actions, failures and clipboard rows to the last start, even on refresh', () => {
+  const at = '2026-12-21T01:02:03.000Z  '
+  const previous = at + 'previewEdits  failed'
+  const started = at + 'start  complete'
+  const failed = at + 'preview  failed'
+  const canceled = at + 'preview  canceled'
+  const completed = at + 'preview  complete'
+  const log = [
+    started,
+    previous,
+    failed,
+    started,
+    completed,
+    failed,
+    canceled,
+    completed,
+  ].join('\n')
+  const current = diagnosticView(log, '', '', true)
+  assert.equal(current.total, 8)
+  assert.equal(current.count, 5)
+  assert.equal(current.latestFailure, 'preview')
+  assert.deepEqual(current.actions, ['preview', 'start'])
+  assert.equal(
+    current.text,
+    [completed, canceled, failed, completed, started].join('\n'),
+  )
+  const failures = diagnosticView(log, 'preview', 'failed', true)
+  assert.deepEqual(failures.counts, { failed: 1, canceled: 1, complete: 2 })
+  assert.deepEqual(failures.later, { canceled: 1, complete: 1 })
+  assert.equal(failures.text, failed)
+  const stale = diagnosticView(log + '\n' + started, 'preview', 'failed', true)
+  assert.equal(stale.text, '')
+  assert.equal(stale.latestFailure, '')
+  assert.ok(stale.actions.includes('preview'))
+  assert.equal(stale.later, null)
+  assert.equal(diagnosticView(log, 'preview', 'failed').count, 2)
+  // The launch marker can roll off the bounded log. All remaining events
+  // still belong to this launch.
+  const full = Array(80).fill(completed).join('\n')
+  assert.equal(diagnosticView(full, '', '', true).text, full)
+  assert.equal(diagnosticView('', '', '', true).count, 0)
 })
 
 test('a complete shortcut search distinguishes S from Shift on both platforms', () => {

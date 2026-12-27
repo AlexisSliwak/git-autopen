@@ -41,6 +41,12 @@ async function exerciseFinder({
   const original = await js(
     'document.querySelector(".commit-row.focused").dataset.oid',
   )
+  const path = 'docs/nested/lines.txt'
+  const openLocation = async (location) => {
+    await fill('#jumpQuery', location)
+    await key('#jumpQuery', 'Enter')
+    await idle()
+  }
   // If an unresolved ID fails after the query changes, don't report a
   // problem with the new results.
   await fill('#jumpQuery', 'f'.repeat(40))
@@ -127,6 +133,108 @@ async function exerciseFinder({
   await expect('innerWidth < 850')
   await fits()
   await shot('finder-go-to-small')
+  // Go to can resolve a location before Files has ever read a directory.
+  // An edit during the first read must win, even if Git replies immediately.
+  await fill('#jumpQuery', path + ':402')
+  assert.equal(
+    await js('document.querySelector("#jump-0 small").textContent'),
+    'Files',
+  )
+  await js(`(() => {
+    const input = document.querySelector('#jumpQuery')
+    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true}))
+    input.value = '<img src=x>:4'
+    input.dispatchEvent(new Event('input', {bubbles:true}))
+    input.setSelectionRange(2, 5, 'backward')
+  })()`)
+  await idle()
+  assert.deepEqual(
+    await js(`[document.activeElement.id,document.activeElement.selectionStart,
+      document.activeElement.selectionEnd,document.querySelector('#jump-0 bdi').textContent,
+      !!document.querySelector('#jump-0 img'),document.querySelector('#finderError').textContent]`),
+    ['jumpQuery', 2, 5, '<img src=x>:4', false, ''],
+  )
+  await openLocation(path + ':402')
+  assert.equal(await value('#blobLine'), '402')
+  assert.ok(
+    await js(`document.querySelector('[data-mode=tree]').ariaPressed === 'true' &&
+    document.activeElement.matches('.blob-view') && document.activeElement.scrollTop > 0`),
+  )
+  const source = await js(
+    'document.querySelector(".blob-view pre:last-child").textContent',
+  )
+  const excerpt = (first, last) =>
+    source
+      .split('\n')
+      .slice(first - 1, last)
+      .join('\n') + '\n'
+  await copy('#copyLocation', path + ':402')
+  await key('.blob-view', 'ArrowDown', { shiftKey: true })
+  assert.equal(await value('#blobLine'), '402-403')
+  await copy('#copyLocation', path + ':402-403')
+  const location = clipboardText()
+  await copy('#copyLines', excerpt(402, 403))
+  await key('.blob-view', 'ArrowDown', { shiftKey: true })
+  await key('.blob-view', 'c', mod)
+  await idle()
+  assert.equal(clipboardText(), excerpt(402, 404))
+  // Native text selection keeps its exact characters and normal copy command.
+  assert.ok(
+    await js(`(() => {
+    const view = document.querySelector('.blob-view')
+    const text = view.lastElementChild.firstChild
+    const selection = document.getSelection()
+    selection.setBaseAndExtent(text, 3, text, 8)
+    const nativeCopy = view.dispatchEvent(new KeyboardEvent('keydown',
+      ${JSON.stringify({ key: 'c', ...mod, bubbles: true, cancelable: true })}))
+    const retained = selection.toString() === text.data.slice(3, 8)
+    selection.removeAllRanges()
+    return nativeCopy && retained
+  })()`),
+  )
+  await click('#blameFile')
+  await idle()
+  assert.equal(await value('#blobLine'), '402-404')
+  await key('.blob-view', 'p', mod)
+  assert.equal(await value('#jumpQuery'), path + ':402')
+  await openLocation(path + ':806')
+  assert.equal(await value('#jumpQuery'), path + ':806')
+  assert.match(
+    await js('document.querySelector("#finderError").textContent'),
+    /1 to 805/,
+  )
+  await click('#finder [data-mode=tree]')
+  assert.equal(await value('#blobLine'), '402-404')
+  assert.equal(
+    await js(
+      `document.querySelector('.line-authors [tabindex="0"]').dataset.line`,
+    ),
+    '404',
+  )
+  await key('.blob-view', 'p', mod)
+  await openLocation(location)
+  assert.equal(await value('#blobLine'), '402-403')
+  await copy('#copyLines', excerpt(402, 403))
+  await fits()
+  await shot('finder-range-small')
+  // A range shorter than the viewport should be visible in its entirety.
+  await fill('#blobLine', '397-407')
+  await key('#blobLine', 'Enter')
+  const bounds = await js(`(() => {
+    const view = document.querySelector('.blob-view')
+    const text = view.lastElementChild
+    const height = parseFloat(getComputedStyle(text).lineHeight)
+    const top = text.getBoundingClientRect().top - view.getBoundingClientRect().top
+    return { first: top + 396 * height, last: top + 407 * height, height: view.clientHeight }
+  })()`)
+  assert.ok(
+    bounds.first >= 0 && bounds.last <= bounds.height + 1,
+    JSON.stringify(bounds),
+  )
+  await click('#finderClose')
+  await expect('!document.querySelector("#finder").childElementCount')
+  await click('[data-h=finder]')
+  await expect('document.activeElement.id === "jumpQuery"')
   await click('#finder [data-mode=actions]')
   await expect(
     'document.activeElement.id === "jumpQuery" && !!document.querySelector("#finder [data-pick]")',
@@ -216,7 +324,6 @@ async function exerciseFinder({
     await js('document.querySelector("#finderError").textContent'),
     /snapshot root/,
   )
-  const path = 'docs/nested/lines.txt'
   // A delayed reply must not take us away from a new search.
   await fill('#jumpQuery', path)
   await js(`(() => {
@@ -231,14 +338,30 @@ async function exerciseFinder({
     await js('document.querySelectorAll("#finder [data-pick]").length'),
     2,
   )
+  await openLocation('timeline.ts:2')
+  assert.equal(await value('#blobLine'), '2')
+  await copy('#copyLocation', 'timeline.ts:2')
+  await click('#folderUp')
+  assert.equal(await value('#jumpQuery'), '')
+  assert.equal(
+    await js('document.querySelector(".jump-item.chosen bdi").textContent'),
+    'timeline.ts',
+  )
+  await openLocation(path + ':4-3')
+  assert.match(
+    await js('document.querySelector("#finderError").textContent'),
+    /1 to 805/,
+  )
+  assert.equal(await value('#jumpQuery'), path + ':4-3')
   await fill('#jumpQuery', path)
   await key('#jumpQuery', 'Enter')
   await idle()
   await expect('!!document.querySelector(".blob-view")')
   await fits()
   await copy('#copyPath', path)
-  const source = await js(
-    'document.querySelector(".blob-view pre:last-child").textContent',
+  assert.equal(
+    await js('document.querySelector(".blob-view pre:last-child").textContent'),
+    source,
   )
   assert.equal(
     source.replaceAll('\r\n', '\n'),
@@ -259,6 +382,18 @@ async function exerciseFinder({
     const y = gutter.getBoundingClientRect().top + parseFloat(getComputedStyle(gutter).lineHeight) * 3.5
     gutter.dispatchEvent(new MouseEvent('click', { detail:1, clientY:y, bubbles:true }))
   })()`)
+  assert.equal(await value('#blobLine'), '4')
+  await js(`(() => {
+    const gutter = document.querySelector('.blob-view pre:first-child')
+    const y = gutter.getBoundingClientRect().top + parseFloat(getComputedStyle(gutter).lineHeight) * 1.5
+    gutter.dispatchEvent(new MouseEvent('click', { detail:1, shiftKey:true, clientY:y, bubbles:true }))
+  })()`)
+  assert.equal(await value('#blobLine'), '2-4')
+  await copy('#copyLines', excerpt(2, 4))
+  await copy('#copyLocation', path + ':2-4')
+  await key('.blob-view', 'ArrowDown', { shiftKey: true })
+  assert.equal(await value('#blobLine'), '3-4')
+  await key('.blob-view', 'ArrowDown')
   assert.equal(await value('#blobLine'), '4')
   await key('.blob-view', 'ArrowDown')
   assert.equal(await value('#blobLine'), '5')
@@ -336,6 +471,42 @@ async function exerciseFinder({
     /Initialize the desktop workspace/,
   )
   await copy('#copyLocation', path + ':404')
+  // Select across a Blame page boundary. Only the active page needs
+  // attribution. Copy uses source text from both pages, never the gutter.
+  await goLine('399-401')
+  assert.equal(await value('#blobLine'), '399-401')
+  assert.equal(
+    await js('document.querySelector(".line-authors button").dataset.line'),
+    '401',
+  )
+  await copy('#copyLines', excerpt(399, 401))
+  // An edited line range supersedes a pending read without changing the
+  // last selection or stealing focus from the field.
+  await js(`(() => {
+    const input = document.querySelector('#blobLine')
+    input.focus()
+    input.value = '20-21'
+    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}))
+    input.value = '399-402'
+    input.dispatchEvent(new Event('input', {bubbles:true}))
+  })()`)
+  await idle()
+  assert.deepEqual(
+    await js(`[document.activeElement.id, document.activeElement.value,
+    document.querySelector('.line-authors [tabindex="0"]').dataset.line, document.querySelector('#finderError').textContent]`),
+    ['blobLine', '399-402', '401', ''],
+  )
+  await key('#blobLine', 'Enter')
+  assert.equal(await value('#blobLine'), '399-402')
+  await js(`document.querySelector('.line-authors [data-line="401"]').dispatchEvent(
+    new MouseEvent('click', { detail:1, shiftKey:true, bubbles:true }))`)
+  assert.equal(await value('#blobLine'), '399-401')
+  await key('.line-authors [tabindex="0"]', 'ArrowUp', { shiftKey: true })
+  await idle()
+  assert.equal(await value('#blobLine'), '399-400')
+  assert.equal(await js('document.activeElement.dataset.line'), '400')
+  await copy('#copyLocation', path + ':399-400')
+  await goLine(404)
   await fill('#blobFind', 'Line 805')
   assert.equal(await value('#blobLine'), '404')
   assert.equal(

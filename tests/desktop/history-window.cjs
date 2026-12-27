@@ -633,7 +633,7 @@ async function exercise({
   await text('4 selected')
   await click('.graph-footer ' + button('edit'))
   await text('Edit 4 commits')
-  await editQoL.batch({ js, click, fill, changed, expect, fits })
+  await editQoL.batch({ js, click, fill, changed, expect, fits, shot })
   await changed('#edit-scope', hash)
   await text('Changing a field here creates an individual override.')
   await changed('#edit-scope', 'all')
@@ -642,7 +642,7 @@ async function exercise({
   await click('#previewEdits')
   await text('READ-ONLY PREVIEW')
   await text('batch: Snap timeline ticks')
-  await editQoL.review({ js, click, fill, changed, expect, fits })
+  await editQoL.review({ js, click, fill, changed, expect, fits, shot })
   assert.equal(
     await js('document.querySelector(".edit-stats strong").innerText'),
     '4',
@@ -734,6 +734,8 @@ async function exercise({
   await require('./qol-diff-window.cjs')({
     win,
     js,
+    clipboardText,
+    shot,
     click,
     fill,
     changed,

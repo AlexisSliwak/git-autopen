@@ -38,13 +38,122 @@ async function fixture(t) {
     const save = () => session.save(win, restore ? workspace.session() : null)
     const pin = (dir, pinned) =>
       session.pinRecent(win, restore ? workspace.session() : null, dir, pinned)
-    return { workspace, session, save, pin }
+    const label = (dir, value) =>
+      session.labelRecent(win, restore ? workspace.session() : null, dir, value)
+    return { workspace, session, save, pin, label }
   }
   return { dirs, calls, restart, ...(await restart()) }
 }
 
 const pinnedDirs = (state) =>
   state.recent.filter((entry) => entry.pinned).map((entry) => entry.dir)
+
+test('local labels identify recent folders without renaming, reordering or opening them', async (t) => {
+  const { dirs, calls, restart } = await fixture(t)
+  const { workspace, session, save, pin, label } = await restart(
+    'stable',
+    false,
+  )
+  const [first, second] = dirs
+  await workspace.open(first)
+  await workspace.open(second)
+  await pin(first, true)
+  const state = workspace.state()
+  const [updated] = await Promise.all([
+    label(first, '  Parser <test> ✨  '),
+    save(),
+  ])
+  const expected = [
+    state.recent[0],
+    { ...state.recent[1], label: 'Parser <test> ✨' },
+  ]
+  assert.deepEqual(updated.recent, expected)
+  assert.equal(updated.repo.dir, second)
+  assert.deepEqual(await readJSON(workspace.storage), [second, first])
+  const data = await readJSON(session.file)
+  assert.equal(data.repository, null)
+  assert.deepEqual(Object.keys(data.recentLabels), data.pinnedRecent)
+  assert.ok(!JSON.stringify(data).includes(first))
+  const reopened = await restart()
+  assert.deepEqual(reopened.workspace.state().recent, expected)
+  assert.equal(calls.length, 2)
+  const nightly = await restart('nightly')
+  await nightly.workspace.open(first)
+  assert.equal(nightly.workspace.state().recent[0].label, undefined)
+  await reopened.label(first, '')
+  assert.deepEqual((await restart()).workspace.state().recent, state.recent)
+})
+
+test('labels require an exact recent path and short, single-line text, including on disk', async (t) => {
+  const {
+    dirs: [dir, other],
+    workspace,
+    label,
+    session,
+    restart,
+  } = await fixture(t)
+  await workspace.open(dir)
+  await assert.rejects(label(other, 'A'), /recent repository/)
+  for (const value of [
+    null,
+    ['test'],
+    42,
+    'a'.repeat(65),
+    '\ud800',
+    'a\nb',
+    'a\0b',
+    'a\u202eb',
+    'a\u2028b',
+  ]) {
+    await assert.rejects(label(dir, value), /label/i)
+  }
+  const text = '🎨'.repeat(32)
+  assert.equal((await label(dir, text)).recent[0].label, text)
+  const data = await readJSON(session.file)
+  const [hash] = Object.keys(data.recentLabels)
+  for (const recentLabels of [
+    null,
+    [],
+    'invalid',
+    { [dir]: 'wrong' },
+    { [hash]: 'bad\nlabel' },
+    { [hash]: 7 },
+    { [hash]: 'a'.repeat(65) },
+    { ['b'.repeat(64)]: 'other' },
+  ]) {
+    await writeJSON(session.file, { ...data, recentLabels })
+    const next = await restart()
+    assert.deepEqual(next.workspace.state().recent, [
+      { dir, name: path.basename(dir) },
+    ])
+    assert.equal(next.session.warning, '')
+  }
+})
+
+test('a failed label write leaves the old label in place and forgetting or evicting clears it', async (t) => {
+  const { dirs, workspace, session, label, save, restart } = await fixture(t)
+  const [first, second] = dirs
+  await workspace.open(first)
+  await label(first, 'Original')
+  await fs.rename(session.file, session.file + '.saved')
+  await fs.mkdir(session.file)
+  await assert.rejects(label(first, 'Changed'), /label.*could not be saved/i)
+  assert.equal(workspace.state().recent[0].label, 'Original')
+  await fs.rmdir(session.file)
+  await label(first, 'Retry')
+  assert.equal((await restart()).workspace.state().recent[0].label, 'Retry')
+  await workspace.open(second)
+  await label(second, 'Other')
+  await workspace.forget(second)
+  await workspace.open(second)
+  for (const dir of dirs.slice(2, 9)) await workspace.open(dir)
+  await workspace.open(first)
+  await save()
+  assert.deepEqual((await readJSON(session.file)).recentLabels, {})
+  assert.ok(
+    (await restart()).workspace.state().recent.every((entry) => !entry.label),
+  )
+})
 
 test('pins preserve MRU order and reopen only the last bound worktree', async (t) => {
   const {

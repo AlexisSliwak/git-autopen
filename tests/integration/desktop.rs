@@ -41,6 +41,52 @@ fn fields(result: Output) -> Vec<String> {
         .collect()
 }
 
+fn signing_token(fields: &[String]) -> String {
+    fields[..12].join("\n")
+}
+
+// Build a long chain with one Git process. The first commits match and the
+// remaining changes only propagate new parent IDs.
+fn signing_chain(context: &TestContext, matching: usize, descendants: usize) {
+    let mut import = String::new();
+    for index in 1..=matching + descendants {
+        let (name, email) = if index <= matching { MATCHING } else { OTHER };
+        import.push_str(&format!(
+            "commit refs/heads/main\nmark :{index}\ncommitter {name} <{email}> 1700000000 +0000\ndata 1\nx\n"
+        ));
+        if index > 1 {
+            import.push_str(&format!("from :{}\n", index - 1));
+        }
+        import.push('\n');
+    }
+    import.push_str("done\n");
+    context
+        .git(["fast-import", "--quiet", "--done"])
+        .checked_with_input(import.as_bytes(), "import signing preview");
+}
+
+#[test]
+fn large_signing_preview_bounds_each_action_separately_and_keeps_full_counts() {
+    let context = TestContext::configured("author");
+    signing_chain(&context, 10_001, 1);
+    let tip = context.rev_parse("HEAD");
+    let plan = fields(engine(&context, &["preview"]));
+    assert_eq!(
+        &plan[3..10],
+        ["10002", "10001", "0", "10001", "1", "0", "0"]
+    );
+    assert_eq!(plan.len(), 12 + 10_000 + 1);
+    assert_ne!(plan[10], plan[11]);
+    assert!(plan[12..10_012].iter().all(|row| row.starts_with("sign ")));
+    assert_eq!(plan[10_012], format!("recreate {tip}"));
+    assert_eq!(
+        plan[10_011],
+        format!("sign {}", context.rev_parse("HEAD~2"))
+    );
+    assert!(signing_token(&plan).len() < 1024);
+    context.assert_unpublished(&tip);
+}
+
 #[test]
 fn repository_check_reports_the_first_blocker_without_signing_or_writing() {
     let c = TestContext::new();
@@ -77,10 +123,11 @@ fn reviewed_plan_is_bound_to_profile_branch_tip_and_counts() {
     let context = TestContext::configured("author");
     let old = context.commit("before preview", MATCHING, MATCHING);
     let preview = fields(engine(&context, &["preview"]));
-    let token = preview.join("\n");
+    let token = signing_token(&preview);
     assert_eq!(preview[0], "refs/heads/main");
     assert_eq!(preview[1], old);
     assert_eq!(preview[6], "1");
+    assert_eq!(&preview[12..], [format!("sign {old}")]);
 
     context.git_ok(["switch", "-c", "other-branch"]);
     assert_refused(&engine(&context, &["apply", &token]), "Preview again");
@@ -95,17 +142,21 @@ fn reviewed_plan_is_bound_to_profile_branch_tip_and_counts() {
     context.assert_unpublished(&newer);
 
     let fresh = fields(engine(&context, &["preview"]));
+    assert_eq!(
+        &fresh[12..],
+        [format!("sign {old}"), format!("recreate {newer}")]
+    );
     let mut changed_counts = fresh.clone();
     changed_counts[6] = "0".into();
     assert_refused(
-        &engine(&context, &["apply", &changed_counts.join("\n")]),
+        &engine(&context, &["apply", &signing_token(&changed_counts)]),
         "Preview again",
     );
     context.assert_unpublished(&newer);
-    let applied = fields(engine(&context, &["apply", &fresh.join("\n")]));
-    assert_eq!(&applied[..10], &fresh);
-    let tip = &applied[10];
-    let backup = &applied[11];
+    let applied = fields(engine(&context, &["apply", &signing_token(&fresh)]));
+    assert_eq!(&applied[..12], &fresh[..12]);
+    let tip = &applied[12];
+    let backup = &applied[13];
     assert_eq!(&context.rev_parse("HEAD"), tip);
     assert_eq!(
         fields(engine(&context, &["outcome", &fresh[0], backup])),
@@ -561,6 +612,7 @@ fn electron_checks_the_confirmed_publication_when_recovery_cleanup_fails() {
 #[test]
 fn electron_inspects_uncertain_publication_through_the_window() {
     let context = TestContext::configured("author");
+    signing_chain(&context, 1, 50);
     let second = generate_key(
         &context.gpg_program,
         &context.gpg_home,
@@ -603,7 +655,7 @@ fn moved_or_replaced_checkout_cannot_redirect_a_reviewed_plan() {
     let id = &open(&context, &nested)[0];
     let preview = fields(desktop(&context, &nested).args(["preview", id]).run());
     assert_eq!(preview, fields(engine(&context, &["preview"])));
-    let token = preview.join("\n");
+    let token = signing_token(&preview);
     let receipt = context.root.join("pending");
     let check = || {
         for args in [
@@ -668,11 +720,11 @@ fn desktop_selection_supports_linked_worktrees_and_bare_repositories() {
         assert_eq!(plan[1], tip);
         let applied = fields(
             desktop(&context, directory)
-                .args(["apply", id, &plan.join("\n")])
+                .args(["apply", id, &signing_token(&plan)])
                 .arg(context.root.join(format!("receipt-{branch}")))
                 .run(),
         );
-        assert_ne!(applied[10], tip);
+        assert_ne!(applied[12], tip);
         assert_eq!(
             stdout_text(
                 &context
@@ -680,7 +732,7 @@ fn desktop_selection_supports_linked_worktrees_and_bare_repositories() {
                     .checked("read new tip")
             )
             .trim(),
-            applied[10]
+            applied[12]
         );
         assert_eq!(context.rev_parse("HEAD"), tip);
     }
@@ -694,38 +746,48 @@ fn desktop_review_discloses_and_binds_replaced_and_recreated_signatures() {
         &context.gpg_home,
         "Other Key <other@example.test>",
     );
-    context.commit("unsigned", MATCHING, MATCHING);
-    context.signed_commit_with_fingerprint("different key", MATCHING, MATCHING, &second);
+    let unsigned = context.commit("unsigned", MATCHING, MATCHING);
+    let foreign =
+        context.signed_commit_with_fingerprint("different key", MATCHING, MATCHING, &second);
     let tip = context.signed_commit("valid but parent changes", MATCHING, MATCHING);
     let before = context.all_objects();
     let plan = fields(engine(&context, &["preview"]));
-    assert_eq!(&plan[3..], ["3", "3", "1", "3", "0", "1", "1"]);
-    for index in [8, 9] {
+    assert_eq!(&plan[3..10], ["3", "3", "1", "3", "0", "1", "1"]);
+    assert_eq!(plan[10].len(), 64);
+    assert_eq!(plan[10], plan[11]);
+    assert_eq!(
+        &plan[12..],
+        [
+            format!("sign {unsigned}"),
+            format!("replace {foreign}"),
+            format!("resign {tip}")
+        ]
+    );
+    for index in [8, 9, 10, 11] {
         let mut altered = plan.clone();
-        altered[index] = "0".into();
+        altered[index] = "0".repeat(plan[index].len());
         assert_refused(
-            &engine(&context, &["apply", &altered.join("\n")]),
+            &engine(&context, &["apply", &signing_token(&altered)]),
             "Preview again",
         );
         context.assert_unpublished(&tip);
     }
     assert_eq!(context.all_objects(), before);
-    let applied = fields(engine(&context, &["apply", &plan.join("\n")]));
-    assert_eq!(&applied[..10], &plan);
+    let applied = fields(engine(&context, &["apply", &signing_token(&plan)]));
+    assert_eq!(&applied[..12], &plan[..12]);
     for oid in context.commits_oldest_first() {
         context.assert_signed(&oid);
     }
-    assert_eq!(
-        &fields(engine(&context, &["preview"]))[5..],
-        ["3", "0", "0", "0", "0"]
-    );
+    let again = fields(engine(&context, &["preview"]));
+    assert_eq!(&again[5..10], ["3", "0", "0", "0", "0"]);
+    assert_eq!(again.len(), 12);
 }
 
 #[test]
 fn pending_record_blocks_publication_and_lost_acknowledgement_preserves_both_refs() {
     let context = TestContext::configured("author");
     let original = context.commit("pending", MATCHING, MATCHING);
-    let plan = fields(engine(&context, &["preview"])).join("\n");
+    let plan = signing_token(&fields(engine(&context, &["preview"])));
     let record = context.root.join("publication");
     fs::write(&record, "prior attempt").unwrap();
     assert_refused(&engine(&context, &["apply", &plan]), "recovery record");

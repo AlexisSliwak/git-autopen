@@ -104,7 +104,7 @@ const diffViewer = (() => {
     const end = /[\uD800-\uDBFF]/.test(text[maxLine - 1])
       ? maxLine - 1
       : maxLine
-    return text.slice(0, end) + ' … [long line clipped]'
+    return text.slice(0, end)
   }
   // Only scan beyond the visible window on an explicit request, never while
   // the user types. Keep just the closest match outside that window.
@@ -121,6 +121,45 @@ const diffViewer = (() => {
       return true
     })
     return found
+  }
+  // An explicit search indexes the available patch once. A million hits
+  // need only one count and two jump targets per batch, never a DOM per file.
+  function searchFiles(parts, query) {
+    const term = query.trim().toLowerCase()
+    const hits = new Map()
+    if (!term) return hits
+    parts.forEach((section, index) => {
+      const pages = []
+      let count = 0
+      visitRows(section, 0, pages, (row, text) => {
+        const page = pages[Math.floor(row / batchSize)]
+        if (row % batchSize === 0) page.before = count
+        if (displayedText(text).toLowerCase().includes(term)) {
+          page.first ??= row
+          page.last = row
+          count++
+        }
+        return true
+      })
+      if (count) hits.set(index, { count, pages })
+    })
+    return hits
+  }
+  function pageMatch(pages, step, start = step > 0 ? 0 : pages.length - 1) {
+    for (let i = start; pages[i]; i += step) {
+      const row = step > 0 ? pages[i].first : pages[i].last
+      if (row !== undefined) return row
+    }
+  }
+  // The mounted matches are exhausted. Skip directly to the next batch
+  // with a hit, or wrap through the filtered file list in patch order.
+  function otherMatch({ hits, index, visibleFiles, start, limit }, step) {
+    const page = step > 0 ? (start + limit) / batchSize : start / batchSize - 1
+    const row = pageMatch(hits.get(index).pages, step, page)
+    if (row !== undefined) return { index, row }
+    const n = visibleFiles.length
+    const next = visibleFiles[(visibleFiles.indexOf(index) + step + n) % n]
+    return { index: next, row: pageMatch(hits.get(next).pages, step) }
   }
   function pairs(rows, previous) {
     const output = []
@@ -314,6 +353,10 @@ const diffViewer = (() => {
   function fileName(file) {
     return file.from ? file.from + ' → ' + file.path : file.path
   }
+  function linePath(file, side) {
+    const path = (side === 'old' && file.from) || file.path
+    return /[\r\n�]/.test(path) ? '' : path
+  }
   function lineText({ text, span }) {
     if (!span || span[0] === span[1]) return escape(displayedText(text))
     const [start, end] = span
@@ -332,14 +375,19 @@ const diffViewer = (() => {
       return `<div class="no-commits">${glyph('diff')}<h3>${diff.clipped ? 'File list incomplete' : 'No file changes'}</h3><p>${diff.clipped ? 'No complete file entry fits in this preview.' : diff.ignore ? 'Try showing whitespace changes.' : 'The compared trees have identical content.'}</p></div>`
     if (!diff.visibleFiles.length) {
       const term = diff.fileFilter.toLowerCase()
-      if (diff.hideViewed && files.some((file) => matchesPath(file, term))) {
-        const message = term
-          ? 'All matching files viewed'
-          : diff.clipped
-            ? 'All listed files viewed'
-            : 'All files viewed'
+      const matches = (file, i) =>
+        matchesPath(file, term) && (!diff.hits || diff.hits.has(i))
+      if (diff.hideViewed && files.some(matches)) {
+        const message =
+          term || diff.hits
+            ? 'All matching files viewed'
+            : diff.clipped
+              ? 'All listed files viewed'
+              : 'All files viewed'
         return `<div class="no-commits">${glyph('circle-check')}<h3>${message}</h3>${histButton('diff-show-viewed', 'Show viewed files', '', 'quiet')}</div>`
       }
+      if (diff.hits && !diff.hits.size)
+        return `<div class="no-commits">${glyph('search')}<h3>No matches in the available patches</h3>${histButton('diff-end-search', 'Return to file', '', 'quiet')}</div>`
       return `<div class="no-commits">${glyph('filter')}<h3>No matching files</h3>${histButton('diff-clear', 'Clear file filter', 'x', 'quiet')}</div>`
     }
     const part = parts[index]
@@ -363,10 +411,19 @@ const diffViewer = (() => {
         after.span = [span.start, span.rightEnd]
       }
     }
+    const paths = { old: linePath(file, 'old'), new: linePath(file, 'new') }
+    let firstNumber = true
+    const gutter = (number, side) => {
+      if (!number || !paths[side]) return `<span>${number ?? ''}</span>`
+      const tab = firstNumber ? 0 : -1
+      firstNumber = false
+      return `<button data-h="diff-location" data-side="${side}" tabindex="${tab}" title="Copy ${side} path:line" aria-label="Copy ${side} path and line ${number}">${number}</button>`
+    }
     const line = (row, side) => {
       if (!row) return '<div class="code-line blank"></div>'
       const marker = row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ''
-      return `<div class="code-line ${row.kind}" data-row="${row.index}">${side === 'right' ? '' : `<span>${row.left ?? ''}</span>`}${side === 'left' ? '' : `<span>${row.right ?? ''}</span>`}<em>${marker}</em><code>${lineText(row)}</code></div>`
+      const clipped = row.text.length > maxLine ? ' data-clipped' : ''
+      return `<div class="code-line ${row.kind}" data-row="${row.index}">${side === 'right' ? '' : gutter(row.left, 'old')}${side === 'left' ? '' : gutter(row.right, 'new')}<em>${marker}</em><code${clipped}>${lineText(row)}</code></div>`
     }
     const content = split
       ? grouped
@@ -451,7 +508,12 @@ const diffViewer = (() => {
       <div class="diff-tools">
         <div class="diff-search">
           <input type="search" id="diffFind" maxlength="4096" placeholder="Find in file" aria-label="Find in displayed patch" title="Enter for next match, Shift+Enter for previous" value="${escape(d.search)}">
-          <div class="diff-matches" hidden><span role="status" id="diffMatches" hidden></span>${histIcon('diff-previous', 'Previous matching line (Shift+Enter)', 'up')}${histIcon('diff-next', 'Next matching line (Enter)', 'down')}${histButton('diff-earlier-search', 'Find earlier', '', 'quiet', 'title="Find the last match before the shown lines" hidden')}${histButton('diff-more-search', 'Find later', '', 'quiet', 'title="Find the first match after the shown lines" hidden')}</div>
+          <div class="diff-matches" hidden>
+            <span role="status" id="diffMatches" hidden></span>
+            ${histIcon('diff-previous', 'Previous matching line (Shift+Enter)', 'up')}${histIcon('diff-next', 'Next matching line (Enter)', 'down')}
+            ${histButton('diff-search-files', 'Search files', '', 'quiet', 'aria-keyshortcuts="Alt+Enter"')}
+            ${histButton('diff-earlier-search', 'Find earlier', '', 'quiet', 'title="Find the last match before the shown lines" hidden')}${histButton('diff-more-search', 'Find later', '', 'quiet', 'title="Find the first match after the shown lines" hidden')}
+          </div>
         </div>
         <select id="diffContext" aria-label="Lines of context">${htmlOptions(
           [0, 3, 10, 30].map((n) => [String(n), n + ' lines']),
@@ -475,7 +537,15 @@ const diffViewer = (() => {
       <section id="patchView">${body(d)}</section></div>
     </section>`
   }
-  function find(d, reveal = true, row) {
+  function find(d) {
+    // Editing the query returns to the quick search over mounted lines.
+    if (d.hits) {
+      d.hits = null
+      filterFiles(d, d.fileFilter)
+    }
+    markMatches(d)
+  }
+  function markMatches(d, reveal = true, row) {
     const term = d.search.trim().toLowerCase()
     document.querySelectorAll('.patch .code-line').forEach((line) => {
       const hit =
@@ -521,29 +591,75 @@ const diffViewer = (() => {
       }
     }
   }
-  function moveMatch(d, step, reveal = true, row) {
-    // A context line appears on both sides of a split patch. Count it once.
-    const lines = document.querySelectorAll(
-      '.patch .hit:not(.code-pair > .context + .context)',
-    )
+  function searchControls(d, shown) {
     const status = document.querySelector('#diffMatches')
     status.hidden = status.parentElement.hidden = !d.search.trim()
+    const total = d.hits ? d.hitCount : shown
     for (const button of status.parentElement.querySelectorAll('.icon-button'))
-      button.hidden = lines.length < 2
+      button.hidden = !total || (total === 1 && !!shown)
+    const later = !!document.querySelector('.patch [data-h=diff-more]')
+    const earlier = !!document.querySelector('.patch [data-h=diff-earlier]')
     status.parentElement.querySelector('[data-h=diff-more-search]').hidden =
-      !document.querySelector('.patch [data-h=diff-more]')
+      !!d.hits || !later
     status.parentElement.querySelector('[data-h=diff-earlier-search]').hidden =
-      !document.querySelector('.patch [data-h=diff-earlier]')
-    const scope = document.querySelector('.patch[data-partial]')
-      ? ' in shown lines'
-      : ''
+      !!d.hits || !earlier
+    const scopeButton = status.parentElement.querySelector(
+      '[data-h=diff-search-files]',
+    )
+    const partial = !!document.querySelector('.patch[data-partial]')
+    scopeButton.hidden = !d.hits && d.files.length < 2 && !later && !earlier
+    scopeButton.textContent = d.hits
+      ? 'Exit results'
+      : d.files.length > 1
+        ? 'Search files'
+        : 'Search all lines'
+    scopeButton.title = d.hits
+      ? 'Return to the current file (Alt+Enter)'
+      : 'Find matching lines in all listed patches, excluding clipped text (Alt+Enter)'
+    document
+      .querySelector('#diffFind')
+      .setAttribute(
+        'aria-label',
+        d.hits ? 'Search listed patches' : 'Find in displayed patch',
+      )
+    const files = d.visibleFiles.length
+    const scope = d.hits
+      ? (files ? ` in ${files} file${files === 1 ? '' : 's'}` : '') +
+        (d.clipped ? ' (preview)' : '')
+      : partial
+        ? ' in shown lines'
+        : ''
+    return { status, total, scope }
+  }
+  function moveMatch(d, step, reveal = true, row) {
+    // A context line appears on both sides of a split patch. Count it once.
+    let lines = document.querySelectorAll(
+      '.patch .hit:not(.code-pair > .context + .context)',
+    )
+    // Split view interleaves replacements. Keep the patch-wide ordinal
+    // stable even if a newly displayed batch completes a replacement.
+    if (d.hits && d.split)
+      lines = [...lines].sort((a, b) => a.dataset.row - b.dataset.row)
+    if (
+      step &&
+      d.hits &&
+      d.visibleFiles.length &&
+      (d.match + step < 0 || d.match + step >= lines.length)
+    ) {
+      const next = otherMatch(d, step)
+      return choose(d, next.index, { row: next.row })
+    }
+    const { status, total, scope } = searchControls(d, lines.length)
     const previous = document.querySelector('.patch .current-hit')
     if (previous) {
       previous.classList.remove('current-hit')
       highlight(previous, '')
     }
     if (!lines.length) {
-      status.textContent = 'No matches' + scope
+      status.textContent =
+        (total
+          ? `${total} matching line${total === 1 ? '' : 's'}`
+          : 'No matches') + scope
       return
     }
     if (row !== undefined) {
@@ -557,8 +673,16 @@ const diffViewer = (() => {
     const current = lines[d.match]
     current.classList.add('current-hit')
     highlight(current, d.search.trim().toLowerCase())
-    status.textContent = `${d.match + 1} of ${lines.length}${scope}`
+    const file = d.hits?.get(d.index)
+    const before = file
+      ? file.offset + file.pages[d.start / batchSize].before
+      : 0
+    status.textContent = `${before + d.match + 1} of ${total}${scope}`
     if (reveal) {
+      selectNumber(
+        current.querySelector('[data-side="new"]') ||
+          current.querySelector('[data-side="old"]'),
+      )
       const tall = current.offsetHeight > current.closest('.patch').clientHeight
       const target = tall ? current.querySelector('strong') || current : current
       target.scrollIntoView({ block: 'nearest' })
@@ -588,9 +712,21 @@ const diffViewer = (() => {
         const file = d.files[index]
         const name = fileName(file)
         const viewed = d.viewed.has(index)
-        options.push([String(index), viewed ? '✓ ' + name : name])
+        const matches = d.hits?.get(index).count
+        const hits = matches
+          ? `${matches} matching line${matches === 1 ? '' : 's'}`
+          : ''
+        const detail = hits
+          ? `<span class="diff-hit-count" title="${hits}"><span aria-hidden="true">${matches}</span><span class="sr-only">${hits}</span></span>`
+          : file.added === null
+            ? 'Bin'
+            : totals([file])
+        options.push([
+          String(index),
+          (viewed ? '✓ ' : '') + name + (hits ? ` · ${hits}` : ''),
+        ])
         buttons.push(
-          `<button type="button" data-h="diff-file" data-index="${index}" tabindex="-1" aria-pressed="false" title="${escape(name)}">${viewed ? glyph('circle-check') + '<span class="sr-only">Viewed </span>' : glyph('file')}<bdi>${escape(name)}</bdi>${file.added === null ? 'Bin' : totals([file])}</button>`,
+          `<button type="button" data-h="diff-file" data-index="${index}" tabindex="-1" aria-pressed="false" title="${escape(name)}">${viewed ? glyph('circle-check') + '<span class="sr-only">Viewed </span>' : glyph('file')}<bdi>${escape(name)}</bdi>${detail}</button>`,
         )
       }
       boundary(page.next, 'Next files…')
@@ -684,7 +820,7 @@ const diffViewer = (() => {
     const saved = d.positions.get(d.index)
     const resume = !!patch && saved?.search === d.search
     if (d.search || !document.querySelector('#diffMatches').hidden)
-      find(d, !resume, resume ? saved.hit : revealRow)
+      markMatches(d, !resume, resume ? saved.hit : revealRow)
     if (!patch) return
     mounted.set(patch, d)
     d.positions.delete(d.index)
@@ -726,10 +862,26 @@ const diffViewer = (() => {
     document.querySelector('#patchView').innerHTML = body(d)
     mountPatch(d, revealRow)
   }
-  function choose(d, index, filtering = false) {
+  function showBatch(d, row) {
+    d.start = Math.max(0, Math.floor(row / batchSize) - 1) * batchSize
+    d.limit = 2 * batchSize
+    d.scrollTop = undefined
+  }
+  function choose(d, index, { filtering = false, row } = {}) {
     if (!d?.files[index] || (!filtering && !d.visibleFiles.includes(index)))
       return
+    if (
+      row !== undefined &&
+      d.index === index &&
+      row >= d.start &&
+      row < d.start + d.limit &&
+      document.querySelector('.patch')
+    ) {
+      if (filtering) renderFiles(d, true)
+      return moveMatch(d, 0, true, String(row))
+    }
     const changed =
+      row !== undefined ||
       d.index !== index ||
       !d.visibleFiles.length ||
       !document.querySelector('.patch')
@@ -738,19 +890,25 @@ const diffViewer = (() => {
       remember()
       d.index = index
       const saved = d.positions.get(index)
-      d.pages = saved?.pages ?? []
+      const hits = d.hits?.get(index)
+      d.pages = hits?.pages ?? saved?.pages ?? []
       d.start = saved?.start ?? 0
       d.limit = saved?.limit ?? batchSize
       d.scrollTop = undefined
       d.match = 0
       d.hunk = 0
+      if (hits && d.visibleFiles.length) {
+        row ??= pageMatch(hits.pages, 1)
+        d.positions.delete(index)
+        showBatch(d, row)
+      }
     }
     renderFiles(d, filtering)
     if (changed) {
-      replacePatch(d)
+      replacePatch(d, row?.toString())
       if (d.visibleFiles.length) {
         announce(fileName(d.files[index]))
-        if (active.matches('.patch, #diffViewed'))
+        if (active.matches('.patch, #diffViewed, [data-h=diff-location]'))
           document
             .querySelector(
               active.id === 'diffViewed' ? '#diffViewed' : '.patch',
@@ -761,19 +919,41 @@ const diffViewer = (() => {
           .querySelector('#patchView button')
           ?.focus({ preventScroll: true })
       }
-    }
+    } else if (filtering && d.hits) moveMatch(d, 0, false)
   }
-  function filterFiles(d, value) {
+  function filterFiles(d, value, { preferred = d.index, jump = false } = {}) {
     d.fileFilter = value
     d.visibleFiles = matchingFiles(
       d.files,
       value,
       d.hideViewed ? d.viewed : null,
     )
-    const index = d.visibleFiles.includes(d.index)
-      ? d.index
+    if (d.hits) {
+      d.hitCount = 0
+      d.visibleFiles = d.visibleFiles.filter((index) => {
+        const hit = d.hits.get(index)
+        if (!hit) return false
+        hit.offset = d.hitCount
+        d.hitCount += hit.count
+        return true
+      })
+    }
+    const index = d.visibleFiles.includes(preferred)
+      ? preferred
       : (d.visibleFiles[0] ?? d.index)
-    choose(d, index, true)
+    const row =
+      jump && d.visibleFiles.length
+        ? pageMatch(d.hits.get(index).pages, 1)
+        : undefined
+    choose(d, index, { filtering: true, row })
+  }
+  function toggleFileSearch(d) {
+    if (!d.search.trim()) return
+    const current = document.querySelector('.patch .current-hit')?.dataset.row
+    d.hits = d.hits ? null : searchFiles(d.parts, d.search)
+    filterFiles(d, d.fileFilter, { jump: !!d.hits })
+    if (!d.hits) moveMatch(d, 0, false, current)
+    document.querySelector('#diffFind').focus({ preventScroll: true })
   }
   function markViewed(d, viewed) {
     if (viewed) d.viewed.add(d.index)
@@ -782,8 +962,9 @@ const diffViewer = (() => {
       '(' + d.viewed.size + ')'
     if (d.hideViewed) {
       const position = d.visibleFiles.indexOf(d.index)
-      d.visibleFiles.splice(position, 1)
-      choose(d, d.visibleFiles[position] ?? d.visibleFiles[0] ?? d.index, true)
+      filterFiles(d, d.fileFilter, {
+        preferred: d.visibleFiles[position + 1] ?? d.visibleFiles[0],
+      })
     } else {
       renderFiles(d, true)
       announce(
@@ -803,19 +984,77 @@ const diffViewer = (() => {
     const position = files.indexOf(d.index)
     choose(d, files[(position + step + files.length) % files.length])
   }
+  // Use one Tab stop for both gutters. Follow the active search result
+  // without moving keyboard focus out of the search input.
+  function selectNumber(target) {
+    if (!target || target.tabIndex === 0) return
+    document.querySelector(
+      '.patch [data-h=diff-location][tabindex="0"]',
+    ).tabIndex = -1
+    target.tabIndex = 0
+  }
+  function moveNumber(target, key) {
+    const patch = target.closest('.patch')
+    if (key === 'Escape') {
+      patch.focus({ preventScroll: true })
+      return true
+    }
+    const horizontal = key === 'ArrowLeft' || key === 'ArrowRight'
+    const backwards = key === 'ArrowUp' || key === 'End'
+    const side = horizontal
+      ? key === 'ArrowLeft'
+        ? 'old'
+        : 'new'
+      : target.dataset.side
+    let row = target.closest('.code-pair, .patch > .code-line')
+    if (key === 'Home') row = patch.firstElementChild
+    else if (key === 'End') row = patch.lastElementChild
+    else if (key === 'ArrowUp' || key === 'ArrowDown')
+      row = backwards ? row.previousElementSibling : row.nextElementSibling
+    else if (!horizontal) return false
+    while (row) {
+      const number =
+        row.querySelector(`[data-side="${side}"]`) ||
+        row.querySelector('[data-h=diff-location]')
+      if (number) {
+        number.focus({ preventScroll: true })
+        number.scrollIntoView({ block: 'nearest' })
+        break
+      }
+      if (horizontal) break
+      row = backwards ? row.previousElementSibling : row.nextElementSibling
+    }
+    return true
+  }
   function key(d, event) {
-    if (
-      event.isComposing ||
-      event.altKey ||
-      event.metaKey ||
-      event.ctrlKey ||
-      model.busy
-    )
+    if (event.isComposing || event.metaKey || event.ctrlKey || model.busy)
       return
     const { target, key } = event
+    if (
+      !event.shiftKey &&
+      target.id === 'diffFind' &&
+      d.search.trim() &&
+      ((event.altKey &&
+        key === 'Enter' &&
+        !document.querySelector('[data-h=diff-search-files]').hidden) ||
+        (!event.altKey && key === 'Escape' && d.hits))
+    ) {
+      if (!event.repeat) toggleFileSearch(d)
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
+    if (event.altKey) return
     const filter = target.id === 'diffFilter'
     const file = target.closest('.patch-files button')
-    const reading = !event.shiftKey && (file || target.matches('.patch'))
+    const location = target.matches('[data-h=diff-location]')
+    const reading =
+      !event.shiftKey && (file || location || target.matches('.patch'))
+    if (!event.shiftKey && location && moveNumber(target, key)) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
     if (
       !event.shiftKey &&
       (filter || file) &&
@@ -850,6 +1089,9 @@ const diffViewer = (() => {
     })
     const view = document.querySelector('.diff-view')
     view.addEventListener('keydown', (event) => key(d, event))
+    view.addEventListener('focusin', ({ target }) => {
+      if (target.matches('[data-h=diff-location]')) selectNumber(target)
+    })
     view.addEventListener('change', ({ target }) => {
       if (target.id === 'diffViewed') markViewed(d, target.checked)
       if (target.id === 'diffHideViewed') {
@@ -871,9 +1113,7 @@ const diffViewer = (() => {
         `No ${earlier ? 'earlier' : 'later'} matches in the available lines.`,
       )
     } else {
-      d.start = Math.max(0, Math.floor(row / batchSize) - 1) * batchSize
-      d.limit = 2 * batchSize
-      d.scrollTop = undefined
+      showBatch(d, row)
       replacePatch(d, String(row))
     }
     document.querySelector('#diffFind').focus({ preventScroll: true })
@@ -890,6 +1130,15 @@ const diffViewer = (() => {
         ?.focus({ preventScroll: true })
     } else if (action === 'diff-previous' || action === 'diff-next') {
       moveMatch(d, action === 'diff-next' ? 1 : -1)
+    } else if (action === 'diff-search-files' || action === 'diff-end-search') {
+      toggleFileSearch(d)
+    } else if (action === 'diff-location') {
+      const path = linePath(d.files[d.index], button.dataset.side)
+      if (path)
+        return copyWorkspaceText(
+          path + ':' + button.textContent,
+          'Path and line',
+        )
     } else if (action === 'diff-file-prev' || action === 'diff-file-next') {
       moveFile(d, action === 'diff-file-next' ? 1 : -1)
     } else if (action === 'diff-hunk-prev' || action === 'diff-hunk-next') {
@@ -929,6 +1178,9 @@ const diffViewer = (() => {
     load,
     lines,
     findBeyond,
+    searchFiles,
+    otherMatch,
+    linePath,
     pairs,
     sections,
     matchingFiles,

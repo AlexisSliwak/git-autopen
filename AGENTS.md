@@ -49,7 +49,8 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   driver under `tests/support/driver/` exists for regression tests only.
 - Revalidate the repository binding before reusing an `autopen-engine serve`
   reader. Keep desktop writes in fresh processes and retire read workers after writes.
-- Check the recent folder and worktree binding before restoring a session.
+- Recent folder labels are display text only. Check the actual folder and
+  worktree binding before restoring a session.
   Restore graph selections only from a matching Git snapshot. Keep drafts
   separate from saved work and pending Git transactions. Capture live edits
   before closing or switching folders. Preserve them on cancellation or failure.
@@ -81,8 +82,10 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   worktree and Git directories. Apply must match the reviewed branch, tip, profile
   and counts, including replacements and re-signing. Disable lazy fetching
   on every Git subprocess; Git 2.45+ is required. Apply changes only the
-  checked-out branch and creates its backup. Keep setup repository-local; leave
-  other branches, tags, remotes, and future commit-signing behavior alone.
+  checked-out branch and creates its backup. Bind every signing action to its
+  original commit ID, including entries beyond the display limit. Keep setup
+  repository-local. Leave other branches, tags, remotes, and future
+  commit-signing behavior alone.
 - Preserve commit bytes outside reviewed fields and required parent and signature
   updates. Keep unknown headers, non-UTF-8 content and native paths lossless.
   For [selective edits](docs/history.md), bind the exact request and affected

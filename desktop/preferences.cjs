@@ -251,6 +251,7 @@ class Preferences {
     const overrides = this.data.projects[project] || {}
     return {
       global,
+      defaultGlobal: structuredClone(defaults),
       defaultShortcuts: { ...defaults.shortcuts },
       overrides,
       effective: { ...global, ...overrides },

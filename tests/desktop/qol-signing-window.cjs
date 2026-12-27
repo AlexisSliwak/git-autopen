@@ -118,7 +118,12 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
       return expect(
         'document.activeElement.matches("#signingDialog input[type=checkbox]") && !document.activeElement.form',
       )
-    const field = kind === 'compare' ? 'trustedFingerprint' : 'signingQuery'
+    const field =
+      kind === 'compare'
+        ? 'trustedFingerprint'
+        : kind === 'matches'
+          ? 'matchPreview'
+          : 'signingQuery'
     await expect(
       `document.activeElement.id==='${field}' && !document.activeElement.form`,
     )
@@ -158,6 +163,45 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await expect(
       'document.querySelector(".match-counts").textContent==="Author 3 · Committer 3 · Either 3"',
     )
+    await open('matches')
+    await expect(`(() => {
+      const group = document.querySelector('.match-review [data-role=both]')
+      return group.querySelectorAll('li').length === 3 &&
+        group.innerText.includes('Preserve loop points on export') &&
+        group.innerText.includes('Included') &&
+        document.querySelector('#useMatch').disabled &&
+        document.querySelector('#matchPreview').value === 'either'
+    })()`)
+    await changed('#matchPreview', 'committer')
+    assert.equal(await value('#matchField'), 'either')
+    await shot('signing-matches-small')
+    await expect(
+      'Array.from(document.querySelectorAll("#signingDialog, .match-review")).every(el=>el.scrollWidth<=el.clientWidth+1)',
+    )
+    await key('Escape')
+    await closed()
+    assert.equal(await value('#matchField'), 'either')
+    await open('matches')
+    await changed('#matchPreview', 'committer')
+    await click('#useMatch')
+    await closed()
+    assert.equal(await value('#matchField'), 'committer')
+    assert.equal(await value('#fingerprint'), ssh)
+    await expect('document.activeElement.id==="matchField"')
+    await changed('#matchField', 'either')
+    await fill('#identityName', 'NADIA IQBAL')
+    await fill('#identityEmail', 'Nadia@EXAMPLE.TEST')
+    await expect(
+      'document.querySelector("#identityMatches").innerText.includes("0 loaded commits match") && !document.querySelector("[data-signing=matches]")',
+    )
+    await open('email')
+    await expect(
+      'document.querySelector("#signingResults").innerText.includes("Different capitalization")',
+    )
+    await key('Enter')
+    await closed()
+    assert.equal(await value('#identityName'), 'Nadia Iqbal')
+    assert.equal(await value('#identityEmail'), 'nadia@example.test')
     await fill('#identityName', ' Nadia Iqbal')
     await expect(
       'document.querySelector("#identityMatches").innerText.includes("whitespace")',
@@ -243,7 +287,7 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
       )
     await fill('#trustedFingerprint', 'SHA256:' + different)
     await expect(
-      'document.querySelector("#fingerprintResult").innerText.includes("differ")',
+      'document.querySelector("#fingerprintResult").innerText.includes("differ") && !document.querySelector("#fingerprintChoice button")',
     )
     await fill('#trustedFingerprint', ssh)
     await expect(
@@ -257,7 +301,22 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await click('#signingDialog [aria-label=Close]')
     await closed()
     await open('keys')
+    assert.equal(await value('#keyFilter'), 'all')
+    await changed('#keyFilter', 'gpg')
+    await expect(
+      'document.querySelectorAll("#signingResults code").length===1 && document.querySelector("#signingResults").innerText.includes("GnuPG keyring")',
+    )
+    const localGpg = await js(
+      'document.querySelector("#signingResults code").textContent',
+    )
     await fill('#signingQuery', ssh)
+    await expect(
+      '!document.querySelector("#signingResults [role=option]") && !document.querySelector("#signingQuery").hasAttribute("aria-activedescendant")',
+    )
+    await key('Enter')
+    await expect('document.querySelector("#signingDialog").open')
+    await changed('#keyFilter', 'ssh-file')
+    assert.equal(await value('#signingQuery'), ssh)
     await expect(
       'document.querySelector("#signingResults code").textContent===document.querySelector("#fingerprint").value',
     )
@@ -265,8 +324,25 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await key('Escape')
     await closed()
     assert.equal(await value('#fingerprint'), ssh)
-    await click('[data-keytype=gpg]')
+    await open('compare')
+    await fill(
+      '#trustedFingerprint',
+      '0x' + localGpg.toLowerCase().match(/.{4}/g).join(' '),
+    )
+    await expect(
+      'document.querySelector("#fingerprintChoice button").textContent.includes("OpenPGP") && document.querySelector("#fingerprintChoice code").textContent===document.querySelector("#trustedFingerprint").value.slice(2).replaceAll(" ", "").toUpperCase()',
+    )
+    await key('Enter')
+    assert.equal(await value('#fingerprint'), ssh)
+    await shot('signing-fingerprint-small')
+    await fill('#trustedFingerprint', localGpg.slice(0, 16))
+    await expect('!document.querySelector("#fingerprintChoice button")')
+    await fill('#trustedFingerprint', localGpg)
+    await click('#fingerprintChoice button')
+    await closed()
+    await expect('document.activeElement.id==="localKey"')
     const gpg = await value('#fingerprint')
+    assert.equal(gpg, localGpg)
     const grouped = '0x' + gpg.toLowerCase().match(/.{4}/g).join(' ')
     await fill('#fingerprint', '0123')
     assert.equal(await value('#localKey'), '')
@@ -284,6 +360,13 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await closed()
     await fits()
     await click('[data-keytype=ssh]')
+    assert.equal(await value('#fingerprint'), ssh)
+    await click('[data-keytype=gpg]')
+    assert.equal(await value('#fingerprint'), grouped)
+    await open('keys')
+    await fill('#signingQuery', ssh)
+    await key('Enter')
+    await closed()
     assert.equal(await value('#fingerprint'), ssh)
     await click('[data-keytype=gpg]')
     assert.equal(await value('#fingerprint'), grouped)
@@ -310,6 +393,20 @@ async function exercise({ win, js, click, fill, changed, expect, fits, shot }) {
     await click('[data-action=useDiscovered]')
     await click('[data-action=testSign]')
     await expect('!!document.querySelector(".key-proof")')
+    await open('matches')
+    await changed(
+      '#matchPreview',
+      before.match === 'author' ? 'either' : 'author',
+    )
+    await click('#cancelMatch')
+    await closed()
+    await open('compare')
+    await fill('#trustedFingerprint', localGpg)
+    await key('Escape')
+    await closed()
+    await expect('!!document.querySelector(".key-proof")')
+    assert.equal(await value('#matchField'), before.match)
+    assert.deepEqual(await saved(), before)
     await open('review')
     await expect(
       'document.querySelectorAll(".signing-review input").length===1 && document.querySelector("#original-key code").textContent===document.querySelector("#draft-key code").textContent',

@@ -1,0 +1,82 @@
+/* Only the fields scroll. Keep the query and pager still as matches change. */
+#draftPreview[open] {
+  display: flex;
+  flex-direction: column;
+}
+#draftPreview:has(#draftQuery) {
+  height: min(560px, 85vh);
+}
+#draftPreview > p {
+  margin: 0;
+}
+#draftPreview > h3 {
+  margin-top: 12px;
+  padding-top: 13px;
+}
+#draftPreview .draft-switch {
+  margin-top: 6px;
+  font-size: 12px;
+}
+#draftPreview .draft-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+#draftPreview .draft-filter input {
+  padding-block: 8px;
+}
+#draftPreview .draft-pager {
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+#draftPreview #draftSearchHelp {
+  margin: 8px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.9;
+  text-align: center;
+}
+#draftPreview kbd:not(:first-child) {
+  margin-left: 10px;
+}
+#draftPreview .draft-details {
+  margin-inline: -4px;
+  padding-inline: 4px;
+  overflow: auto;
+  scroll-padding-block: 6px 38px;
+  scrollbar-gutter: stable;
+}
+#draftPreview dl > div {
+  align-items: flex-start;
+}
+#draftPreview dt {
+  padding-top: 7px;
+}
+#draftPreview [data-draft-copy] {
+  align-self: flex-start;
+}
+#draftPreview small {
+  margin: 4px 0;
+  line-height: 1.4;
+}
+#draftPreview .draft-parts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 6px;
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+#draftPreview .draft-parts button {
+  width: 26px;
+  height: 28px;
+}
+#draftPreview mark {
+  background: var(--amber-wash);
+  color: var(--amber);
+  box-shadow: inset 0 -2px var(--amber-line);
+}

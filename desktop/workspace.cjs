@@ -491,7 +491,12 @@ async function readRecovery(file) {
 
 const recentLimit = 8
 const pinLimit = recentLimit - 1
-const pinKey = (dir) => createHash('sha256').update(dir).digest('hex')
+const recentKey = (dir) => createHash('sha256').update(dir).digest('hex')
+const validLabel = (value) =>
+  typeof value === 'string' &&
+  value.length <= 64 &&
+  value.isWellFormed() &&
+  !/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(value)
 
 class Workspace {
   constructor(engine, storage) {
@@ -499,6 +504,7 @@ class Workspace {
     this.storage = storage
     this.recent = []
     this.pinned = new Set()
+    this.labels = new Map()
     this.recentWarning = ''
     this.close()
   }
@@ -516,6 +522,7 @@ class Workspace {
   async load() {
     this.recent = []
     this.pinned.clear()
+    this.labels.clear()
     this.recentWarning = ''
     try {
       const data = await readJSON(this.storage)
@@ -537,18 +544,42 @@ class Workspace {
           'The recent list could not be read. Choose a trusted folder with Open repository.'
     }
   }
-  restorePins(keys) {
-    // Pins may only match existing paths. Leave room for the next open.
+  restoreRecent(keys, labels) {
+    // Display metadata can only decorate paths already in the recent list.
     this.pinned = new Set(
       Array.isArray(keys)
         ? this.recent
-            .filter((dir) => keys.includes(pinKey(dir)))
+            .filter((dir) => keys.includes(recentKey(dir)))
             .slice(0, pinLimit)
         : [],
     )
+    this.labels.clear()
+    for (const dir of this.recent) {
+      const label = labels?.[recentKey(dir)]
+      if (validLabel(label) && label.trim()) this.labels.set(dir, label.trim())
+    }
   }
   pinKeys(pins = this.pinned) {
-    return [...pins].map(pinKey)
+    return [...pins].map(recentKey)
+  }
+  recentLabels(labels = this.labels) {
+    return Object.fromEntries(
+      Array.from(labels, ([dir, label]) => [recentKey(dir), label]),
+    )
+  }
+  nextLabels(dir, value) {
+    if (!this.recent.includes(dir))
+      throw new Error('Choose a recent repository.')
+    if (!validLabel(value))
+      throw new Error(
+        'Use a single-line label of up to 64 characters without control characters.',
+      )
+    const label = value.trim()
+    if (label === (this.labels.get(dir) || '')) return null
+    const next = new Map(this.labels)
+    if (label) next.set(dir, label)
+    else next.delete(dir)
+    return next
   }
   nextPins(dir, pinned) {
     if (!this.recent.includes(dir))
@@ -577,6 +608,8 @@ class Workspace {
     this.recent = recent
     for (const dir of this.pinned)
       if (!recent.includes(dir)) this.pinned.delete(dir)
+    for (const dir of this.labels.keys())
+      if (!recent.includes(dir)) this.labels.delete(dir)
     this.recentWarning = ''
   }
   async forget(dir) {
@@ -724,6 +757,7 @@ class Workspace {
       recent: this.recent.map((dir) => ({
         name: path.basename(dir) || dir,
         dir,
+        ...(this.labels.has(dir) && { label: this.labels.get(dir) }),
         ...(this.pinned.has(dir) && { pinned: true }),
       })),
       repo: this.repo,
@@ -828,7 +862,7 @@ class Workspace {
       throw new Error('The branch or signing profile changed. Preview again.')
     }
     this.repo = repo
-    this.review = { summary, token: fields.join('\n') }
+    this.review = { summary, token: signingToken(fields) }
     return { summary, ...this.state() }
   }
   // Called only after the engine reply, reviewed request and on-disk
@@ -856,19 +890,19 @@ class Workspace {
     } finally {
       this.pending = await readRecovery(this.receipt)
     }
-    const summary = summaryFrom(fields)
+    const summary = summaryFrom(fields, true)
     const { branch, tip, newTip, backup } = summary
     if (
       !backup ||
       !newTip ||
-      fields.slice(0, 10).join('\n') !== review.token ||
+      signingToken(fields) !== review.token ||
       !isDeepStrictEqual(this.pending, { branch, tip, newTip, backup })
     )
       throw new Error(
         'The engine did not confirm publication. Inspect the branch and backups before retrying.',
       )
     await this.finishPublication()
-    return summary
+    return { ...summary, changes: review.summary.changes }
   }
   async previewEdits(change) {
     this.review = null
@@ -1017,13 +1051,25 @@ function repositoryFrom([
   }
 }
 
-function summaryFrom(fields) {
-  if (![10, 12].includes(fields.length))
+// The header includes a digest of all decisions. A preview also carries a
+// bounded list for display, which must never become a command-line argument.
+const signingFields = 12
+function signingToken(fields) {
+  return fields.slice(0, signingFields).join('\n')
+}
+function summaryFrom(fields, published = false) {
+  if (
+    fields.length < signingFields ||
+    (published && fields.length !== signingFields + 2) ||
+    !fields[0].startsWith('refs/heads/') ||
+    !fields
+      .slice(10, signingFields)
+      .every((value) => /^[a-f0-9]{64}$/.test(value))
+  )
     throw new Error('Incomplete signing summary.')
+  const [branch, tip, profile] = fields
+  history.id(tip)
   const [
-    branch,
-    tip,
-    profile,
     reachable,
     matching,
     verified,
@@ -1031,9 +1077,43 @@ function summaryFrom(fields) {
     descendants,
     replacements,
     resignatures,
-    newTip,
-    backup,
-  ] = fields
+  ] = fields.slice(3, 10).map(history.count)
+  const first = toSign - replacements - resignatures
+  if (
+    first < 0 ||
+    resignatures > verified ||
+    matching !== verified - resignatures + toSign ||
+    matching + descendants > reachable ||
+    (descendants && !toSign)
+  )
+    throw new Error('Inconsistent signing counts.')
+  const tail = fields.slice(signingFields)
+  const [newTip, backup] = published ? tail : []
+  if (
+    published &&
+    (history.id(newTip).length !== tip.length ||
+      !backup.startsWith('refs/git-autopen/backups/'))
+  )
+    throw new Error('Invalid signing publication.')
+  const changes = published
+    ? []
+    : history.signingChanges(tail, tip, {
+        sign: first,
+        replace: replacements,
+        resign: resignatures,
+        recreate: descendants,
+      })
+  if (!published) {
+    const digest = createHash('sha256')
+    for (const row of tail) digest.update(row + '\n')
+    if (
+      digest.digest('hex') !== fields[11] ||
+      (changes.length === toSign + descendants && fields[11] !== fields[10])
+    )
+      throw new Error(
+        'The signing decisions do not match the reviewed plan. Preview again.',
+      )
+  }
   const [version, encodedName, encodedEmail, key, match] = profile.split(':')
   const fingerprint = version === 'v3' ? 'SHA256:' + key : key
   return {
@@ -1043,13 +1123,14 @@ function summaryFrom(fields) {
     email: Buffer.from(encodedEmail, 'hex').toString(),
     fingerprint,
     match,
-    reachable: Number(reachable),
-    matching: Number(matching),
-    verified: Number(verified),
-    toSign: Number(toSign),
-    descendants: Number(descendants),
-    replacements: Number(replacements),
-    resignatures: Number(resignatures),
+    reachable,
+    matching,
+    verified,
+    toSign,
+    descendants,
+    replacements,
+    resignatures,
+    changes,
     newTip,
     backup,
   }

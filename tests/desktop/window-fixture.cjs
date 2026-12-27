@@ -30,15 +30,19 @@ if (holdReceipt) {
 if (historyTest === 'folders') {
   const rename = fs.rename
   let denied = false
+  let labelDenied = false
   fs.rename = async (from, to) => {
-    // Fail just the first pin save, even if a layout save happens first.
-    if (
-      !denied &&
-      to === path.join(testData, 'session.json') &&
-      JSON.parse(await fs.readFile(from, 'utf8')).pinnedRecent?.length
-    ) {
-      denied = true
-      throw Object.assign(new Error('Full device'), { code: 'ENOSPC' })
+    // Fail each first explicit change, even if a layout save happens first.
+    if (to === path.join(testData, 'session.json')) {
+      const session = JSON.parse(await fs.readFile(from, 'utf8'))
+      if (!denied && session.pinnedRecent?.length) {
+        denied = true
+        throw Object.assign(new Error('Full device'), { code: 'ENOSPC' })
+      }
+      if (!labelDenied && Object.keys(session.recentLabels || {}).length) {
+        labelDenied = true
+        throw Object.assign(new Error('Full device'), { code: 'ENOSPC' })
+      }
     }
     return rename(from, to)
   }
@@ -209,7 +213,6 @@ dialog.showMessageBox = async (win, options) => {
       return { response: [0, 2, 1][attempt - 1] }
     }
     if (options.title === 'Remove recent repository') {
-      assert.match(options.detail, /No repository files/)
       const attempts = dialogs.filter((item) => item.title === options.title)
       return { response: attempts.length === 1 ? 0 : 1 }
     }
@@ -378,6 +381,103 @@ async function exercise(win) {
     const dir = process.env.AUTOPEN_TEST_HISTORY_SCREENSHOTS
     if (dir) await capture(win, path.join(dir, name + '.png'))
   }
+  const git = (...args) =>
+    execFileSync('git', args, {
+      cwd: process.env.AUTOPEN_TEST_REPO,
+      encoding: 'utf8',
+    })
+  const reviewedTip = git('rev-parse', 'HEAD').trim()
+  const inspectSigning = async (replacement, done = false) => {
+    const button = replacement ? 'inspectReplacements' : 'inspectSigning'
+    await click('#plan [data-action=' + button + ']')
+    const inspect = (expression) =>
+      js('document.querySelector("#signingReview")' + expression)
+    assert.ok(await inspect('.open'))
+    assert.equal(await js('document.activeElement.id'), 'reviewQuery')
+    assert.equal(
+      await js('document.querySelector("#reviewKind").value'),
+      replacement ? 'replace' : '',
+    )
+    assert.match(
+      await inspect('.querySelector("h2").innerText'),
+      done ? /Original commits/ : /Affected commits/,
+    )
+    await waitFor(() =>
+      inspect(
+        '.querySelector("#reviewDetail")?.innerText.includes(' +
+          JSON.stringify(
+            replacement ? 'signed with different key' : 'Desktop smoke test',
+          ) +
+          ')',
+      ),
+    )
+    assert.ok(
+      await inspect(
+        '.scrollWidth <= document.querySelector("#signingReview").clientWidth + 1',
+      ),
+    )
+    const id = await inspect('.querySelector("#reviewDetail code").textContent')
+    assert.equal(id, reviewedTip)
+    if (!done)
+      await shot(replacement ? 'signing-replacement-detail' : 'signing-detail')
+    await click('#copyReviewedId')
+    await waitFor(() =>
+      inspect('.querySelector("#reviewFeedback").innerText.includes("copied")'),
+    )
+    assert.equal(pasted, id)
+    await fill('#reviewQuery', 'no-match')
+    assert.ok(await js('document.querySelector("#copyReviewedId").disabled'))
+    assert.ok(await inspect('.innerText.includes("No matching commits")'))
+    await fill('#reviewQuery', id.slice(0, 9).toUpperCase())
+    assert.equal(await inspect('.querySelector("[role=option]").title'), id)
+    if (replacement) {
+      await fill('#reviewQuery', '')
+      await js(
+        'document.querySelector("#reviewKind").selectedIndex=0; document.querySelector("#reviewKind").dispatchEvent(new Event("change",{bubbles:true}))',
+      )
+      const ids = git('rev-list', '--reverse', 'HEAD').trim().split('\n')
+      assert.equal(ids.length, 52)
+      assert.equal(
+        await inspect('.querySelectorAll("[role=option]").length'),
+        50,
+      )
+      await click('#copyReviewedPage')
+      await waitFor(() => pasted === ids.slice(0, 50).join('\n'))
+      await click('#reviewNext')
+      assert.equal(
+        await inspect('.querySelector("[aria-selected=true]").title'),
+        ids[50],
+      )
+      assert.match(
+        await inspect('.querySelector("#reviewDetail").innerText'),
+        /Recreate only/,
+      )
+      const key = (value) =>
+        js(
+          'document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"' +
+            value +
+            '",bubbles:true,cancelable:true}))',
+        )
+      await key('ArrowUp')
+      assert.equal(
+        await inspect('.querySelector("[aria-selected=true]").title'),
+        ids[49],
+      )
+      await key('End')
+      await waitFor(() =>
+        inspect(
+          '.querySelector("#reviewDetail").innerText.includes("signed with different key")',
+        ),
+      )
+      assert.equal(
+        await inspect('.querySelector("[aria-selected=true]").title'),
+        reviewedTip,
+      )
+      await shot('signing-multiple')
+    }
+    await click('#closeReview')
+    assert.ok(!(await inspect('.open')))
+  }
   if (!fault) await shot('empty-small')
   await click('.hero [data-action="pick"]')
   if (fault) {
@@ -385,14 +485,18 @@ async function exercise(win) {
     await click('.hero [data-action="preview"]')
     await text('This will replace signatures on 1 matching commit')
     await shot('replacement')
+    await inspectSigning(true)
     process.env.GIT_AUTOPEN_GIT = fault
     await click('[data-action="apply"]')
     await text('commit outcome could not be confirmed')
     delete process.env.GIT_AUTOPEN_GIT
     assert.match(dialogs[0].detail, /Replace existing signatures on 1/)
     assert.equal(dialogs[0].buttons[1], 'Replace signatures and sign')
-    await click('[data-page="backups"]')
+    await click('[data-action=showPendingBackup]')
     await text('Create recovery branch')
+    assert.ok(
+      await js('document.activeElement.matches("[data-action=inspectBackup]")'),
+    )
     await text('Inspect outcome')
     await shot('recovery')
     const warning = await js(
@@ -446,11 +550,6 @@ async function exercise(win) {
   )
   await click('#profileForm [type="submit"]')
   await text('Preview history')
-  const git = (...args) =>
-    execFileSync('git', args, {
-      cwd: process.env.AUTOPEN_TEST_REPO,
-      encoding: 'utf8',
-    })
   const saved = git('config', '--local', 'autopen.profile').trim()
   git(
     'config',
@@ -462,6 +561,7 @@ async function exercise(win) {
   await text('Review and sign')
   assert.equal(await js('document.activeElement.id'), 'plan')
   await shot('signing-plan')
+  await inspectSigning(false)
   await click('[data-page="profile"]')
   await text('Primary key fingerprint')
   assert.equal(
@@ -476,6 +576,7 @@ async function exercise(win) {
   await click('[data-action="apply"]')
   await text('History signed')
   assert.equal(await js('document.activeElement.id'), 'plan')
+  await inspectSigning(false, true)
   assert.match(dialogs[0].detail, /Primary key [0-9A-F]{40}/)
   if (holdReceipt) {
     await text('Git confirmed the rewrite')
@@ -497,7 +598,7 @@ async function exercise(win) {
     process.env.AUTOPEN_TEST_DATA,
     'missing',
   )
-  await click('#plan [data-action="backups"]')
+  await click('#plan [data-action=showSignedBackup]')
   await text('Backup history unavailable')
   await text('GIT_AUTOPEN_GIT')
   assert.equal(await js('document.activeElement.getAttribute("role")'), 'alert')

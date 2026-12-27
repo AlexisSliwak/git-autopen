@@ -328,8 +328,8 @@ fn ssh_profiles_verify_signatures_and_repeat_cleanly_in_both_object_formats() {
         let preview = fields(engine(&c, &["preview"]));
         assert_eq!(preview[6], "1");
         assert_eq!(c.all_objects(), old);
-        let applied = fields(engine(&c, &["apply", &preview.join("\n")]));
-        assert_ne!(applied[10], tip);
+        let applied = fields(engine(&c, &["apply", &signing_token(&preview)]));
+        assert_ne!(applied[12], tip);
         c.assert_single_backup(&tip);
         assert!(
             stdout_text(&c.git_ok(["cat-file", "commit", "HEAD"])).contains("BEGIN SSH SIGNATURE")
@@ -363,7 +363,7 @@ fn discovery_marks_public_only_keys_and_rejects_a_changed_pair_before_moving_ref
     let other = generate_ssh(&c, "other");
     fs::copy(other.with_extension("pub"), file.with_extension("pub")).unwrap();
     assert_refused(
-        &engine(&c, &["apply", &preview.join("\n")]),
+        &engine(&c, &["apply", &signing_token(&preview)]),
         "changed or disappeared",
     );
     c.assert_unpublished(&old);
@@ -484,7 +484,7 @@ fn agent_signing_does_not_need_a_key_file_and_is_deduplicated() {
         c.commit(&format!("Agent {i}"), MATCHING, MATCHING);
     }
     let tip = c.commit("Agent", MATCHING, MATCHING);
-    let token = call(&["preview"]).join("\n");
+    let token = signing_token(&call(&["preview"]));
     assert_refused(&request(&c, &["apply", &token]).run(), "agent is disabled");
     c.assert_unpublished(&tip);
     // Verification still needs ssh-keygen, but signing must use the socket.
@@ -539,7 +539,7 @@ exec "$REAL_KEYGEN" "$@"
     for i in 0..3 {
         c.commit(&format!("Fallback {i}"), MATCHING, MATCHING);
     }
-    let token = call(&["preview"]).join("\n");
+    let token = signing_token(&call(&["preview"]));
     let trace = c.root.join("public-paths");
     fields(
         request(&c, &["apply", &token])
@@ -566,7 +566,7 @@ fn signing_refuses_to_collapse_distinct_merge_parents() {
     let fingerprint = &ssh_fields(&c, "ssh-file")[1];
     fields(choose(&c, "configure", fingerprint, "ssh-file"));
     let preview = fields(engine(&c, &["preview"]));
-    fields(engine(&c, &["apply", &preview.join("\n")]));
+    fields(engine(&c, &["apply", &signing_token(&preview)]));
     let signed = c.rev_parse("HEAD");
     assert_ne!(unsigned, signed);
     let before = c.backup_refs();
@@ -582,7 +582,7 @@ fn signing_refuses_to_collapse_distinct_merge_parents() {
     c.git_ok(["update-ref", "HEAD", &merge, &signed]);
     assert_eq!(c.commits_oldest_first().len(), 3);
     let review = fields(engine(&c, &["preview"]));
-    let result = engine(&c, &["apply", &review.join("\n")]);
+    let result = engine(&c, &["apply", &signing_token(&review)]);
     assert_eq!(
         c.commits_oldest_first().len(),
         3,
@@ -623,7 +623,7 @@ fn ssh_revocation_file_is_honored_even_with_a_pinned_public_key() {
     fields(choose(&c, "configure", fingerprint, "ssh-file"));
     let old = c.commit("test revocation", MATCHING, MATCHING);
     let preview = fields(engine(&c, &["preview"]));
-    fields(engine(&c, &["apply", &preview.join("\n")]));
+    fields(engine(&c, &["apply", &signing_token(&preview)]));
     let tip = c.rev_parse("HEAD");
     fs::remove_file(c.root.join("publication")).unwrap();
     assert_eq!(fields(engine(&c, &["verify", &tip]))[0], "verified");
@@ -646,7 +646,7 @@ fn ssh_revocation_file_is_honored_even_with_a_pinned_public_key() {
     let preview = fields(engine(&c, &["preview"]));
     assert_eq!(&preview[5..7], ["0", "1"]);
     assert_refused(
-        &engine(&c, &["apply", &preview.join("\n")]),
+        &engine(&c, &["apply", &signing_token(&preview)]),
         "did not verify",
     );
     assert_eq!(c.rev_parse("HEAD"), tip);

@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::crypto::{Sha256, hex};
 use crate::git::{BatchCatFile, Git};
 use crate::profile::Profile;
 
@@ -11,6 +12,9 @@ pub(crate) mod commit;
 pub mod edit;
 mod structure;
 use commit::{embed_signature, parse_metadata, rewrite_commit, signature_header_for_oid};
+
+// Reserve space for each kind so a long unsigned prefix cannot hide replacements.
+const PREVIEW_PER_ACTION: usize = 10_000;
 
 #[derive(Debug)]
 pub struct HistoryResult {
@@ -24,6 +28,9 @@ pub struct HistoryResult {
     descendants_to_rewrite: usize,
     replacements: usize,
     resignatures: usize,
+    change_digest: String,
+    display_digest: String,
+    preview_rows: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -35,7 +42,7 @@ struct Publication {
 impl HistoryResult {
     /// Includes everything the user authorizes in the desktop preview. Git ref
     /// names exclude control bytes and the profile encoding is ASCII.
-    pub fn review_fields(&self, profile: &Profile) -> Result<Vec<String>, String> {
+    fn review_fields(&self, profile: &Profile) -> Result<Vec<String>, String> {
         Ok(vec![
             self.branch.clone(),
             self.original_tip.clone(),
@@ -47,13 +54,19 @@ impl HistoryResult {
             self.descendants_to_rewrite.to_string(),
             self.replacements.to_string(),
             self.resignatures.to_string(),
+            self.change_digest.clone(),
+            self.display_digest.clone(),
         ])
     }
 
-    pub fn publication(&self) -> Option<(&str, &str)> {
-        self.publication
-            .as_ref()
-            .map(|p| (p.new_tip.as_str(), p.backup.as_str()))
+    pub fn desktop_fields(&mut self, profile: &Profile) -> Result<Vec<String>, String> {
+        let mut fields = self.review_fields(profile)?;
+        if let Some(publication) = &self.publication {
+            fields.extend([publication.new_tip.clone(), publication.backup.clone()]);
+        } else {
+            fields.append(&mut self.preview_rows);
+        }
+        Ok(fields)
     }
 
     fn needs_changes(&self) -> bool {
@@ -317,6 +330,8 @@ fn build_plan(
     let mut entries = Vec::new();
     let mut parent_indices = Vec::new();
     let mut check_collapse = false;
+    let mut changes = Sha256::new();
+    let mut displayed = None;
     let mut summary = HistoryResult {
         branch,
         original_tip,
@@ -328,6 +343,9 @@ fn build_plan(
         descendants_to_rewrite: 0,
         replacements: 0,
         resignatures: 0,
+        change_digest: String::new(),
+        display_digest: String::new(),
+        preview_rows: Vec::new(),
     };
 
     git.walk_revision_chunks(&summary.original_tip, |oids| {
@@ -394,17 +412,41 @@ fn build_plan(
 
             let will_change = parent_changed || (identity_matches && !signed_with_configured_key);
             let position = if will_change {
-                if identity_matches {
+                let (action, ordinal) = if identity_matches {
                     summary.commits_to_sign += 1;
                     if signed_with_configured_key {
                         // A parent changed, so even a good signature must be recreated.
                         summary.resignatures += 1;
+                        ("resign", summary.resignatures)
                     } else if metadata.has_signature {
                         summary.replacements += 1;
+                        ("replace", summary.replacements)
+                    } else {
+                        ("sign", summary.commits_to_sign - summary.replacements - summary.resignatures)
                     }
                 } else {
                     summary.descendants_to_rewrite += 1;
+                    ("recreate", summary.descendants_to_rewrite)
+                };
+                // The desktop checks the displayed rows. Apply also checks the
+                // complete stream. They share one digest until the first omission.
+                let record = |hash: &mut Sha256| {
+                    hash.update(action.as_bytes());
+                    hash.update(b" ");
+                    hash.update(oid.as_bytes());
+                    hash.update(b"\n");
+                };
+                if ordinal > PREVIEW_PER_ACTION {
+                    displayed.get_or_insert_with(|| changes.clone());
+                } else {
+                    if let Some(visible) = &mut displayed {
+                        record(visible);
+                    }
+                    if !apply {
+                        summary.preview_rows.push(format!("{action} {oid}"));
+                    }
                 }
+                record(&mut changes);
                 NonZeroUsize::new(summary.commits_to_sign + summary.descendants_to_rewrite)
             } else {
                 None
@@ -425,6 +467,11 @@ fn build_plan(
         Ok(())
     })?;
 
+    summary.change_digest = hex(&changes.finalize());
+    summary.display_digest = displayed.map_or_else(
+        || summary.change_digest.clone(),
+        |hash| hex(&hash.finalize()),
+    );
     Ok(RewritePlan {
         entries,
         parent_indices,
@@ -474,6 +521,9 @@ mod tests {
             descendants_to_rewrite: 0,
             replacements: 0,
             resignatures: 0,
+            change_digest: String::new(),
+            display_digest: String::new(),
+            preview_rows: Vec::new(),
         }
     }
 

@@ -163,6 +163,15 @@ body.compact .settings-heading .page-title {
   font-weight: 520;
   line-height: 1.45;
 }
+.setting-label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.setting-label .link {
+  padding: 2px 0;
+}
 .setting-row p,
 .settings-foot p,
 .settings-note,
@@ -204,7 +213,7 @@ p.settings-note > .icon {
     sans-serif;
   color: var(--muted);
 }
-.project-options select:has(option[value='']:not(:checked)) {
+.setting-row:has([data-restore-option]) select {
   border-color: var(--accent-line);
   background: var(--accent-wash);
 }
@@ -380,6 +389,24 @@ p.settings-note > .icon {
 .shortcut-panel .panel-head .button {
   margin-left: 0;
 }
+#findShortcut[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+.shortcut-guidance {
+  display: grid;
+}
+.shortcut-guidance p {
+  grid-area: 1 / 1;
+}
+#shortcutLookup {
+  color: var(--accent);
+  pointer-events: none;
+}
+#shortcutLookup:not(:empty) + #recordHint {
+  visibility: hidden;
+}
 .builtin-shortcuts {
   display: flex;
   align-items: center;
@@ -443,17 +470,40 @@ p.settings-note > .icon {
   padding-block: 10px;
 }
 .diagnostic-filters,
+.diagnostic-context,
 .diagnostic-footer {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
 }
-.diagnostic-filters {
+.diagnostic-filters,
+.diagnostic-context {
   padding: 0 22px 14px;
 }
-.diagnostic-filters .link {
+.diagnostic-context {
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+.diagnostic-launch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  cursor: pointer;
+}
+.diagnostic-launch input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: pointer;
+}
+.diagnostic-latest {
   margin-left: auto;
+}
+.diagnostic-latest .link {
   overflow-wrap: anywhere;
 }
 .diagnostic-filters select {

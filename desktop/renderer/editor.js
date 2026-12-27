@@ -270,6 +270,17 @@ const historyEditor = (() => {
   // serializes a shared edit once per target. Main still validates every field.
   const utf8 = new TextEncoder()
   const hexSize = (value) => (value ? 2 * utf8.encode(value).length : 0)
+  function messageSize(value, scope, field) {
+    const size = hexSize(value)
+    // A textarea's maxlength counts UTF-16 units. The engine limits UTF-8 bytes.
+    if (size > 2 * 1024 * 1024)
+      throw new EditProblem(
+        scope,
+        field,
+        'Shorten this message to 1 MiB of UTF-8 text or less.',
+      )
+    return size
+  }
   function editFields(fields, scope = 'all') {
     if (!hasEdits(fields)) return null
     const item = assign(fields, scope)
@@ -279,7 +290,7 @@ const historyEditor = (() => {
       (item.mode ?? 'keep').length +
       (item.date?.length ?? 0) +
       (item.committed?.length ?? 0) +
-      hexSize(item.message) +
+      messageSize(item.message, scope, 'message') +
       hexSize(item.find) +
       hexSize(item.author) +
       hexSize(item.email) +
@@ -293,6 +304,16 @@ const historyEditor = (() => {
     const ids = d.operation === 'reorder' ? d.order : d.rows
     const edit = d.operation === 'edit'
     if (!edit && ids.length > 128) throw new Error(structuralLimit)
+    if (
+      d.operation === 'squash' &&
+      d.groupMessage &&
+      !/\P{White_Space}/u.test(d.groupMessage)
+    )
+      throw new EditProblem(
+        'all',
+        'groupMessage',
+        'Enter a combined message or leave the field empty to join the original messages.',
+      )
     if (d.operation === 'split') {
       const count = firstCount(d)
       if (!count || count === d.files.length)
@@ -309,7 +330,7 @@ const historyEditor = (() => {
     let size =
       8 + hexSize(s.data.branch) + s.data.head.length + d.operation.length
     if (d.operation === 'squash' || d.operation === 'split')
-      size += hexSize(d.groupMessage)
+      size += messageSize(d.groupMessage, 'all', 'groupMessage')
     if (d.operation === 'split') {
       size += Math.max(0, d.paths.size - 1)
       for (const path of d.paths) size += hexSize(path)
@@ -329,6 +350,10 @@ const historyEditor = (() => {
         )
       edits.push({ id, ...fields?.item })
     }
+    if (!edits.length && d.overrides.size === d.rows.length)
+      throw new Error(
+        'Every commit skips direct edits. Rejoin a commit to the group or edit one individually.',
+      )
     if (!edits.length)
       throw new Error(
         'Choose what to change, or edit the message before previewing.',
@@ -356,7 +381,9 @@ const historyEditor = (() => {
         if (!notice) return
         clearProblem(notice.closest('form'))
         const scope =
-          error.scope && s.editor.rows.length > 1
+          error.scope &&
+          s.editor.operation === 'edit' &&
+          s.editor.rows.length > 1
             ? (error.scope === 'all'
                 ? 'Group settings'
                 : 'Commit ' + error.scope.slice(0, 10)) + ' · '
@@ -370,7 +397,11 @@ const historyEditor = (() => {
           refocus('#edit-' + error.field)
         } else refocus('#previewEdits')
       }
-      if (error instanceof EditProblem && s.editor.scope !== error.scope) {
+      if (
+        error instanceof EditProblem &&
+        s.editor.operation === 'edit' &&
+        s.editor.scope !== error.scope
+      ) {
         showScope(s, error.scope, refresh).then((opened) => {
           if (opened) reveal()
         })
@@ -476,6 +507,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     const here = d.overrides.has(d.scope)
     const skip = d.scope !== 'all' && !here && hasEdits(d.common)
     return `${n ? `<p class="edit-note">${n} individual override${n === 1 ? ' takes' : 's take'} priority over group settings.</p>` : ''}
+      ${n === d.rows.length && d.scope === 'all' ? '<p class="key-warning">No commits use these group settings. Rejoin a skipped commit or reset an override.</p>' : ''}
       ${d.scope !== 'all' && !here ? '<p class="edit-note">Changing a field here creates an individual override.</p>' : ''}
       ${here && !hasEdits(d.overrides.get(d.scope)) ? '<p class="edit-note">No direct edits. A change to a parent can still change this commit’s ID.</p>' : ''}
       ${n > Number(here) ? histButton('nextOverride', 'Next override', 'arrow', 'quiet') : ''}
@@ -484,24 +516,43 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
   }
   const nativeLimit = 128
   const scopePageSize = 8
-  function scopePage(d, query, offset = 0) {
+  function scopeKind(d, row) {
+    const fields = d.overrides.get(row.id)
+    if (!fields) return 'group'
+    return hasEdits(fields) ? 'overrides' : 'skipped'
+  }
+  function canRejoin(d, row) {
+    const fields = d.overrides.get(row.id)
+    if (!fields) return false
+    // A no-op override can still hold unused text from another mode. Only
+    // a pristine Skip can be removed without inspecting the full draft.
+    const skipped = forRow(row, { reword: false })
+    return Object.keys(fields).every((key) => fields[key] === skipped[key])
+  }
+  function scopePage(d, query, offset = 0, kind = 'all') {
     const term = query.trim().toLowerCase()
     const position = /^#(\d+)$/.exec(term)
+    const accepts = (row) => kind === 'all' || scopeKind(d, row) === kind
     const indices = []
     let total = 0
-    if (!term) {
+    if (!term && kind === 'all') {
       total = d.rows.length
       for (let i = offset; i < Math.min(total, offset + scopePageSize); i++)
         indices.push(i)
     } else if (position) {
       const i = Number(position[1]) - 1
-      if (d.rows[i]) indices.push(i)
+      if (d.rows[i] && accepts(d.rows[i])) indices.push(i)
       total = indices.length
     } else {
       // Only index the selection when the user actually searches it.
-      d.scopeTerms ??= d.rows.map((row) => subject(row).toLowerCase())
+      if (term) d.scopeTerms ??= d.rows.map((row) => subject(row).toLowerCase())
       for (let i = 0; i < d.rows.length; i++) {
-        if (!d.rows[i].id.includes(term) && !d.scopeTerms[i].includes(term))
+        if (!accepts(d.rows[i])) continue
+        if (
+          term &&
+          !d.rows[i].id.includes(term) &&
+          !d.scopeTerms[i].includes(term)
+        )
           continue
         if (total >= offset && indices.length < scopePageSize) indices.push(i)
         total++
@@ -522,10 +573,17 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
   }
   function scopeResults(d) {
     if (!d.scopeSearch) return ''
-    const { query, offset } = d.scopeSearch
-    const { indices, total, previous, next } = scopePage(d, query, offset)
+    const { query, offset, kind } = d.scopeSearch
+    const { indices, total, previous, next } = scopePage(d, query, offset, kind)
+    if (offset && offset >= total) {
+      d.scopeSearch.offset = Math.max(
+        0,
+        Math.floor((total - 1) / scopePageSize) * scopePageSize,
+      )
+      return scopeResults(d)
+    }
     if (!total)
-      return '<p class="edit-note" role="status">No matches. Try a subject, ID or position like #42.</p>'
+      return '<p class="edit-note" role="status">No matches. Change the filter or search by subject, ID or position like #42.</p>'
     const nav = (page, label, graphic) =>
       histIcon(
         'scopePage',
@@ -533,43 +591,85 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         graphic,
         `data-index="${page ?? ''}" ${disabled(page === null)}`,
       )
-    return `<div class="scope-pages">
+    const pages =
+      previous !== null || next !== null
+        ? `<div class="scope-pages">
       ${nav(previous, 'Previous selected commits (Page Up)', 'previous')}
       <span role="status">${offset + 1}–${offset + indices.length} of ${total}</span>
       ${nav(next, 'Next selected commits (Page Down)', 'arrow')}
-    </div>${indices
-      .map((i) => {
-        const row = d.rows[i]
-        return `<button type="button" data-h="chooseScope" data-index="${i}" aria-pressed="${row.id === d.scope}">
-        <span>#${i + 1}</span><code>${row.id.slice(0, 8)}</code><bdi>${escape(scopeSubject(row))}</bdi>
-        ${d.overrides.has(row.id) ? '<span class="scope-override">Override</span>' : ''}</button>`
-      })
-      .join('')}`
+    </div>`
+        : `<span class="sr-only" role="status">${total} matching ${total === 1 ? 'commit' : 'commits'}</span>`
+    return (
+      pages +
+      indices
+        .map((i) => {
+          const row = d.rows[i]
+          const status = scopeKind(d, row)
+          const short = row.id.slice(0, 8)
+          const title = escape(scopeSubject(row))
+          const skip = status === 'group'
+          const action =
+            skip || (status === 'skipped' && canRejoin(d, row))
+              ? histButton(
+                  'toggleSkip',
+                  skip ? 'Skip' : 'Rejoin',
+                  '',
+                  'quiet',
+                  `data-index="${i}" aria-label="${skip ? 'Skip group edits for' : 'Rejoin the group with'} ${short}"`,
+                )
+              : `<span class="scope-override">${status === 'skipped' ? 'Skipped' : 'Override'}</span>`
+          return `<div class="scope-row">
+          <button type="button" data-h="chooseScope" data-index="${i}" aria-pressed="${row.id === d.scope}">
+          <span>#${i + 1}</span><code>${short}</code><bdi title="${title}">${title}</bdi>
+          </button>${action}</div>`
+        })
+        .join('')
+    )
   }
   function showScopeResults(d, form, search) {
     d.scopeSearch = search
     const field = form.querySelector('#scopeFind')
     if (!search) field.value = ''
+    field.hidden = !search && d.rows.length <= nativeLimit
+    const kind = form.querySelector('#scopeKind')
+    kind.hidden = !search
+    kind.value = search?.kind || 'all'
     form
       .querySelector('[data-h="browseScope"]')
       .setAttribute('aria-expanded', String(!!search))
     form.querySelector('#scopeResults').innerHTML = scopeResults(d)
   }
   function scopePicker(d) {
+    const large = d.rows.length > nativeLimit
+    const extra = `aria-expanded="${!!d.scopeSearch}" aria-controls="scopeResults"`
     return `<div class="scope-picker">
       <div class="scope-query">
-        <input type="search" id="scopeFind" maxlength="4096" aria-label="Find a selected commit by ID, subject or position" placeholder="ID, subject or #position" value="${escape(d.scopeSearch?.query)}" aria-controls="scopeResults">
-        ${histIcon('browseScope', 'Browse selected commits', 'fold', `aria-expanded="${!!d.scopeSearch}" aria-controls="scopeResults"`)}
+        <input type="search" id="scopeFind" maxlength="4096" aria-label="Find a selected commit by ID, subject or position" placeholder="ID, subject or #position" value="${escape(d.scopeSearch?.query)}" aria-controls="scopeResults" ${large || d.scopeSearch ? '' : 'hidden'}>
+        ${large ? histIcon('browseScope', 'Browse selected commits', 'fold', extra) : histButton('browseScope', 'Manage group', 'fold', 'quiet', extra)}
       </div>
+      <select id="scopeKind" aria-label="Filter selected commits" aria-controls="scopeResults" ${d.scopeSearch ? '' : 'hidden'}>${htmlOptions(
+        [
+          ['all', 'All selected commits'],
+          ['group', 'Using group settings'],
+          ['overrides', 'Individual edits'],
+          ['skipped', 'Skipped edits'],
+        ],
+        d.scopeSearch?.kind || 'all',
+      )}</select>
       <div id="scopeResults">${scopeResults(d)}</div>
     </div>`
+  }
+  function groupLabel(d) {
+    return d.overrides.size
+      ? `Group settings · ${d.rows.length - d.overrides.size} of ${d.rows.length}`
+      : `All ${d.rows.length} selected commits`
   }
   const scopeControl = (d) =>
     d.rows.length > nativeLimit ? '#scopeFind' : '#edit-scope'
   function editScope(d) {
     if (d.rows.length === 1) return ''
     const index = d.rows.findIndex((row) => row.id === d.scope)
-    const all = `All ${d.rows.length} selected commits`
+    const all = groupLabel(d)
     const large = d.rows.length > nativeLimit
     const row = d.rows[index]
     const picker = large
@@ -594,10 +694,10 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       <div class="edit-stepper">
         ${index >= 0 ? histButton('scopeAll', 'Group', '', 'quiet') : ''}
         ${histIcon('scopePrevious', 'Previous selected commit', 'previous', disabled(index <= 0))}
-        <span>${index < 0 ? 'All' : `${index + 1} / ${d.rows.length}`}</span>
+        <span>${index < 0 ? (d.overrides.size ? 'Group' : 'All') : `${index + 1} / ${d.rows.length}`}</span>
         ${histIcon('scopeNext', 'Next selected commit', 'arrow', disabled(index === d.rows.length - 1))}
       </div></div>
-      ${large ? scopePicker(d) : ''}
+      ${scopePicker(d)}
       <div id="overrideNote" role="status">${overrideNote(d)}</div>`
   }
   function metadata(d) {
@@ -753,8 +853,20 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       ${warn ? '<span class="split-warning">Leave at least one file in each commit.</span>' : ''}`
   }
   function splitResults(d) {
-    const matches = diffApi.matchingFiles(d.files, d.splitQuery || '')
-    const page = diffApi.filePage(matches, d.splitFirst)
+    const first = d.splitPart === 'first'
+    const second = d.splitPart === 'second'
+    let matches = diffApi.matchingFiles(d.files, d.splitQuery || '')
+    if (first || second)
+      matches = matches.filter(
+        (index) => d.paths.has(d.files[index].path) === first,
+      )
+    // Moving a file can remove the page's anchor. Prefer its next neighbor,
+    // or the previous page if the last match disappeared.
+    const anchor =
+      d.splitFirst === undefined
+        ? undefined
+        : (matches.find((index) => index >= d.splitFirst) ?? matches.at(-1))
+    const page = diffApi.filePage(matches, anchor)
     const offset = matches.indexOf(page.indices[0])
     const shown = page.indices.length
     const nav = (index, label, graphic) =>
@@ -765,14 +877,14 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         `data-index="${index ?? ''}" ${disabled(index === undefined)}`,
       )
     return `<div class="split-actions">
-        ${histButton('includePaths', 'Select shown', 'check', 'quiet', disabled(!shown))}
-        ${histButton('excludePaths', 'Clear shown', 'x', 'quiet', disabled(!shown))}
-        ${histButton('invertPaths', 'Invert shown', '', 'quiet', disabled(!shown))}
+        ${first ? '' : histButton('includePaths', second ? 'Move shown to first' : 'Select shown', 'check', 'quiet', disabled(!shown))}
+        ${second ? '' : histButton('excludePaths', first ? 'Move shown to second' : 'Clear shown', 'x', 'quiet', disabled(!shown))}
+        ${first || second ? '' : histButton('invertPaths', 'Invert shown', '', 'quiet', disabled(!shown))}
       </div>
       <div class="split-count" role="status">${splitSummary(d)}</div>
       ${
         !shown
-          ? '<p class="edit-note" role="status" id="noSplitPaths">No matching files. Try another path.</p>'
+          ? '<p class="edit-note" role="status" id="noSplitPaths">No matching files. Try another path or commit filter.</p>'
           : shown < matches.length
             ? `<div class="split-paging">
           ${nav(page.previous, 'Previous files', 'previous')}
@@ -795,11 +907,88 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     if (!d.files?.length)
       return '<p class="edit-note">This commit has no file changes.</p>'
     return `<fieldset class="split-paths"><legend>Files in first commit</legend>
-      <input type="search" aria-label="Filter changed files" placeholder="Filter paths, including old names" id="splitFind" value="${escape(d.splitQuery)}" maxlength="4096">
+      <div class="split-filters">
+        <input type="search" aria-label="Filter changed files" placeholder="Filter paths, including old names" id="splitFind" value="${escape(d.splitQuery)}" maxlength="4096">
+        <select id="splitPart" aria-label="Filter by proposed commit">${htmlOptions(
+          [
+            ['all', 'All files'],
+            ['first', 'First commit only'],
+            ['second', 'Second commit only'],
+          ],
+          d.splitPart || 'all',
+        )}</select>
+      </div>
       <div id="splitResults">${splitResults(d)}</div>
     </fieldset>`
   }
-  function structure(d) {
+  function updateSplit(d, control) {
+    const form = control.form
+    if (!form) return
+    if (!d.splitPart || d.splitPart === 'all') {
+      form.querySelector('.split-count').innerHTML = splitSummary(d)
+      return
+    }
+    const list = form.querySelector('#splitResults')
+    list.innerHTML = splitResults(d)
+    const index = Number(control.dataset.pathIndex)
+    if (
+      !Number.isInteger(index) ||
+      !focusNeighbor(list, '[data-path-index]', 'pathIndex', index)
+    )
+      refocus('#splitPart')
+  }
+  // Point out obstacles visible in the graph before the user writes a
+  // message or reorders a series. Only the engine can check the full DAG.
+  function structureIssue(d, byId) {
+    const issue = (row, message) =>
+      `<p class="key-warning structure-issue" role="status"><code title="${row.id}">${row.id.slice(0, 8)}</code> ${message}</p>`
+    const selected = new Set(d.rows.map((row) => row.id))
+    const parents = new Set()
+    let first
+    for (const row of d.rows) {
+      if (row.signature)
+        return issue(row, 'carries a signature. Choose unsigned commits.')
+      if (row.flags.includes('mergetag'))
+        return issue(
+          row,
+          'has an embedded merge tag. Leave it out of this operation.',
+        )
+      if (row.parents.length > 1)
+        return issue(
+          row,
+          'is a merge. Choose a series on one side of the merge.',
+        )
+      if (row.flags.includes('truncated') || row.flags.includes('malformed'))
+        continue
+      const parent = row.parents[0]
+      if (d.operation === 'drop') {
+        if (!parent)
+          return issue(row, 'is the root commit and cannot be removed.')
+        const previous = byId.get(parent)?.tree
+        if (row.tree && previous && row.tree !== previous)
+          return issue(
+            row,
+            'changes files. Select it with a neighboring commit to squash or fix up.',
+          )
+      }
+      if (!selected.has(parent)) {
+        if (first)
+          return issue(
+            first,
+            'and the rest of this group span a gap or fork. Choose consecutive commits.',
+          )
+        first = row
+      } else if (parents.has(parent)) {
+        return issue(
+          row,
+          'shares a parent with another selected commit. Choose consecutive commits on one line.',
+        )
+      }
+      parents.add(parent)
+    }
+    return ''
+  }
+  function structure(d, byId) {
     if (d.rows.length > 128)
       return `<p class="key-warning">${structuralLimit}</p>`
     const split = d.operation === 'split'
@@ -813,9 +1002,10 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       reorder:
         'Choose a position or use the arrows to move a commit. Overlapping changes are refused during review.',
       split:
-        'Choose changes for the first commit. Remaining files keep the original message.',
+        'Checked files go in the first commit. Unchecked files keep the original message.',
     }
     return `<p class="edit-note">${explanation[d.operation]} Only unsigned commits on one uninterrupted line can be changed this way.</p>
+      ${structureIssue(d, byId)}
       ${split || d.operation === 'squash' ? area('groupMessage', split ? 'First commit message' : 'Combined message (optional)', d.groupMessage, split ? 'Describe these files' : 'Leave blank to join the existing messages', 3) : ''}
       ${split ? splitList(d) : `<div class="order-tools"><h3>Oldest to newest</h3>${reorder ? histButton('resetOrder', 'Reset order', 'refresh-cw', 'quiet', disabled(d.order.every((row, i) => row.id === d.rows.at(-i - 1).id))) : ''}</div>${orderList(d)}`}`
   }
@@ -860,6 +1050,13 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       (item.role === 'edit' || item.role === 'selected')
     )
   }
+  function skippedImpact(item, s) {
+    return (
+      s.review.operation === 'edit' &&
+      item.role === 'descendant' &&
+      s.editor.overrides.has(item.id)
+    )
+  }
   function impactView(s, item) {
     const op = s.review.operation
     const role = {
@@ -881,11 +1078,15 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     const row = s.byId.get(item.id)
     const adjust = editableImpact(s, item)
     const override = adjust && s.editor.overrides.has(item.id)
+    const label = override
+      ? 'Override'
+      : skippedImpact(item, s)
+        ? 'Skipped · parent changed'
+        : escape(role || item.role)
     return `<article tabindex="-1"><header>${glyph('commit')}<code title="${item.id}">${item.id.slice(0, 10)}</code>
-      <span>${override ? 'Override' : escape(role || item.role)}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}
+      <span>${label}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}
       ${adjust ? histButton('editImpact', 'Edit', 'edit', 'quiet', `data-id="${item.id}" aria-label="Edit commit ${item.id.slice(0, 10)} in this group"`) : ''}</header>
       ${item.newMessage && op === 'edit' ? beforeAfter(item.oldMessage, item.newMessage, 'Message') : `<p><bdi>${escape(row?.message || item.subject)}</bdi></p>`}
-      ${op === 'squash' && item.newMessage ? `<pre class="squashed-text">${escape(item.newMessage)}</pre>` : ''}
       ${beforeAfter(identityLabel(item.oldAuthor), identityLabel(item.author), 'Author')}
       ${beforeAfter(identityLabel(item.oldCommitter), identityLabel(item.committer), 'Committer')}</article>`
   }
@@ -950,19 +1151,36 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       )
       .join('')
   }
+  function combinedMessage({ editor, review }) {
+    if (editor.operation !== 'squash' || review.operation !== 'squash') return
+    if (editor.groupMessage)
+      return { text: editor.groupMessage, complete: true }
+    const text = review.impacts.find(
+      (item) => item.role === 'squash' && item.newMessage,
+    )?.newMessage
+    // preview_text in src/history/edit.rs appends its truncation notice
+    // beyond 128 KiB. Never turn a shortened preview into an editable value.
+    if (text) return { text, complete: utf8.encode(text).length <= 128 * 1024 }
+  }
   function operationReview(s) {
     const d = s.editor
     if (d.operation === 'edit') return ''
+    const combined = combinedMessage(s)
     const hints = {
-      squash:
-        d.groupMessage || 'Join the original messages from oldest to newest.',
+      squash: 'Join the original messages from oldest to newest.',
       fixup: 'Keep the oldest message and identity.',
       drop: 'Remove the selected empty commits.',
       reorder:
         'New order from oldest to newest. Numbers show original and proposed positions.',
       split: d.groupMessage,
     }
-    return `<div class="review-operation"><h3>${escape(operations[d.operation])}</h3><p class="hint">${escape(hints[d.operation])}</p>
+    return `<div class="review-operation"><h3>${escape(operations[d.operation])}</h3>
+      ${
+        combined
+          ? `<pre class="squashed-text">
+${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Edit combined message', 'edit', 'quiet') : ''}`
+          : `<p class="hint">${escape(hints[d.operation])}</p>`
+      }
       ${d.operation === 'reorder' ? orderList(d, true) : ''}
       ${d.operation === 'split' ? splitReview(s) : ''}</div>`
   }
@@ -977,9 +1195,15 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       (item, s) => editableImpact(s, item) && s.editor.overrides.has(item.id),
     ],
     descendants: ['Descendants', (item) => item.role === 'descendant'],
+    skipped: ['Skipped · parent changed', skippedImpact],
     messages: ['Messages', (item) => !!item.newMessage],
     people: ['Identity or date', (item) => !!(item.author || item.committer)],
     signatures: ['Signatures', (item) => !!item.signature],
+    replacements: [
+      'Signature replacements',
+      (item) => item.signature === 'replace',
+    ],
+    removals: ['Signature removals', (item) => item.signature === 'remove'],
   }
   function reviewTools(s) {
     const r = s.review
@@ -989,7 +1213,8 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     filters.choices ??= Object.entries(categories)
       .filter(
         ([id, [, match]]) =>
-          (id !== 'overrides' || s.editor.overrides.size) &&
+          (!['overrides', 'skipped'].includes(id) || s.editor.overrides.size) &&
+          (!['replacements', 'removals'].includes(id) || r[id]) &&
           r.impacts.some((item) => match(item, s)),
       )
       .map(([id, [name]]) => [id, name])
@@ -1170,13 +1395,24 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     if (!reviewFilters.has(r))
       reviewFilters.set(r, { query: '', kind: 'all', offset: 0 })
     const canApply = r.affected && !model.pending
+    const tools = r.impacts.length > 1 ? reviewTools(s) : ''
+    const show = (kind) =>
+      reviewFilters.get(r).choices?.some(([key]) => key === kind)
+        ? histButton(
+            'filterImpacts',
+            'Show ' + kind,
+            'filter',
+            'quiet',
+            `data-kind="${kind}"`,
+          )
+        : ''
     return `<section class="edit-review">
       <div class="scroll-pane">
         <div class="eyebrow">${icon('scan-line')}Read-only preview</div>
         <h2 tabindex="-1">Review changes</h2>
         ${!r.affected ? '<p class="notice good">No changes are needed for this selection.</p>' : ''}
-        ${r.replacements ? `<p class="notice">This replaces ${r.replacements.toLocaleString()} ${r.replacements === 1 ? 'signature' : 'signatures'} that may belong to a different key.</p>` : ''}
-        ${r.removals ? `<p class="notice">This removes ${r.removals.toLocaleString()} verified ${r.removals === 1 ? 'signature' : 'signatures'}.</p>` : ''}
+        ${r.replacements ? `<p class="notice"><span>This replaces ${r.replacements.toLocaleString()} ${r.replacements === 1 ? 'signature' : 'signatures'} that may belong to a different key.</span>${show('replacements')}</p>` : ''}
+        ${r.removals ? `<p class="notice"><span>This removes ${r.removals.toLocaleString()} verified ${r.removals === 1 ? 'signature' : 'signatures'}.</span>${show('removals')}</p>` : ''}
         <div class="review-body">
         ${reviewSummary(r)}
         <section class="review-changes">
@@ -1186,7 +1422,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
         ${
           r.impacts.length
             ? `<h3>Affected commits</h3>
-          ${r.impacts.length > 1 ? reviewTools(s) : ''}
+          ${tools}
           <div id="impactResults">${impactResults(s)}</div>`
             : ''
         }
@@ -1206,7 +1442,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       <div class="editor-heading"><h2>${d.rows.length === 1 ? 'Edit commit' : 'Edit ' + d.rows.length + ' commits'}</h2>
         ${d.rows.length === 1 ? `<code>${d.rows[0].id.slice(0, 8)}</code>` : ''}</div>
       ${select('operation', 'Operation', list, d.operation)}
-      ${d.operation === 'edit' ? metadata(d) : structure(d)}
+      ${d.operation === 'edit' ? metadata(d) : structure(d, s.byId)}
     </div><p id="editProblem" aria-live="assertive" aria-atomic="true"></p>
     <div class="edit-footer">${histButton('discardEdit', 'Cancel', '', 'quiet')}<span class="grow"></span>
       <button type="submit" class="button primary mini" id="previewEdits" title="Review changes (${mac ? '⌘' : 'Ctrl+'}Enter)" aria-keyshortcuts="${mac ? 'Meta' : 'Control'}+Enter" ${disabled(d.operation !== 'edit' && d.rows.length > 128)}>${icon('scan-line')}Review changes</button></div></form>`
@@ -1225,16 +1461,17 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       }
       return false
     }
-    if (el.id === 'scopeFind') {
-      showScopeResults(
-        d,
-        el.form,
-        el.value ? { query: el.value, offset: 0 } : null,
-      )
+    if (el.id === 'scopeFind' || el.id === 'scopeKind') {
+      showScopeResults(d, el.form, {
+        query: el.form.querySelector('#scopeFind').value,
+        kind: el.form.querySelector('#scopeKind').value,
+        offset: 0,
+      })
       return false
     }
-    if (el.id === 'splitFind') {
-      d.splitQuery = el.value
+    if (el.id === 'splitFind' || el.id === 'splitPart') {
+      if (el.id === 'splitFind') d.splitQuery = el.value
+      else d.splitPart = el.value
       d.splitFirst = undefined
       el.form.querySelector('#splitResults').innerHTML = splitResults(d)
       return false
@@ -1242,8 +1479,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     clearProblem(el.form, el)
     if (el.dataset.pathIndex !== undefined) {
       if (!selectPaths(d, [el])) return false
-      if (el.form)
-        el.form.querySelector('.split-count').innerHTML = splitSummary(d)
+      updateSplit(d, el)
     } else if (key === 'groupMessage') d.groupMessage = el.value
     else if (
       key &&
@@ -1259,14 +1495,21 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       if (
         el.form &&
         d.scope !== 'all' &&
-        (before !== d.overrides.size || edited !== hasEdits(active(d)))
-      )
+        (before !== d.overrides.size ||
+          edited !== hasEdits(active(d)) ||
+          (!edited && d.scopeSearch))
+      ) {
         el.form.querySelector('#overrideNote').innerHTML = overrideNote(d)
-      if (before !== d.overrides.size && el.form) {
-        const option = el.form.querySelector('#edit-scope')?.selectedOptions[0]
-        if (option) option.textContent = '• ' + option.textContent
         if (d.scopeSearch)
           el.form.querySelector('#scopeResults').innerHTML = scopeResults(d)
+      }
+      if (before !== d.overrides.size && el.form) {
+        const select = el.form.querySelector('#edit-scope')
+        if (select) {
+          select.options[0].textContent = groupLabel(d)
+          const option = select.selectedOptions[0]
+          option.textContent = '• ' + option.textContent
+        }
       }
     } else return false
     if (key === 'message' || key === 'groupMessage') {
@@ -1313,6 +1556,16 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     const target = document.querySelector(selector)
     target?.focus({ preventScroll: true })
     target?.scrollIntoView({ block: 'nearest' })
+  }
+  // A toggle removes its own row in a filtered list. Keep keyboard users
+  // near their place when more choices remain on the page.
+  function focusNeighbor(list, selector, key, index) {
+    const choices = [...(list?.querySelectorAll(selector) || [])]
+    const next =
+      choices.find((control) => Number(control.dataset[key]) > index) ??
+      choices.at(-1)
+    next?.focus()
+    return !!next
   }
   function redraw(refresh, selector) {
     const top = document.querySelector('#editForm .scroll-pane')?.scrollTop || 0
@@ -1398,6 +1651,15 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     redraw(refresh, '#edit-' + key)
   }
   function reviewCommand(s, action, button, refresh) {
+    if (action === 'editSquash') {
+      const combined = combinedMessage(s)
+      if (!combined?.complete) return
+      s.editor.groupMessage = combined.text
+      s.editor.dirty = true
+      s.review = null
+      refresh()
+      return refocus('#edit-groupMessage')
+    }
     if (action === 'editImpact') {
       const { id } = button.dataset
       const { editor: d, review } = s
@@ -1421,14 +1683,17 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       filters.offset = Number(button.dataset.index)
       updateImpacts(s)
       refocus('.impact-list article')
-    } else if (action === 'clearImpacts') {
+    } else if (action === 'clearImpacts' || action === 'filterImpacts') {
+      const kind = action === 'clearImpacts' ? 'all' : button.dataset.kind
+      if (kind !== 'all' && !filters.choices?.some(([key]) => key === kind))
+        return
       filters.query = ''
-      filters.kind = 'all'
+      filters.kind = kind
       filters.offset = 0
       document.querySelector('#impactFind').value = ''
-      document.querySelector('#impactKind').value = 'all'
+      document.querySelector('#impactKind').value = kind
       updateImpacts(s)
-      refocus('#impactFind')
+      refocus(kind === 'all' ? '#impactFind' : '#impactKind')
     }
   }
   function command(s, action, button, refresh) {
@@ -1447,11 +1712,15 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
           ? null
           : { query: '', offset: current - (current % scopePageSize) },
       )
-      return refocus('#scopeFind')
+      return refocus(
+        d.scopeSearch || d.rows.length > nativeLimit
+          ? '#scopeFind'
+          : '[data-h="browseScope"]',
+      )
     }
     if (action === 'scopePage') {
       showScopeResults(d, button.form, {
-        query: d.scopeSearch.query,
+        ...d.scopeSearch,
         offset: Number(button.dataset.index),
       })
       return refocus('[data-h="chooseScope"]')
@@ -1459,6 +1728,37 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
     if (action === 'chooseScope') {
       const row = d.rows[Number(button.dataset.index)]
       if (row) return showScope(s, row.id, refresh)
+      return
+    }
+    if (action === 'toggleSkip') {
+      const index = Number(button.dataset.index)
+      const row = d.rows[index]
+      if (!row || d.operation !== 'edit' || d.rows.length < 2) return
+      const rejoin = d.overrides.has(row.id)
+      if (rejoin) {
+        if (!canRejoin(d, row)) return
+        if (d.scope === row.id) {
+          if (!target(d)) return
+          d.inspected = inherited(target(d), d.common)
+        }
+        d.overrides.delete(row.id)
+      } else d.overrides.set(row.id, forRow(row, { reword: false }))
+      d.dirty = true
+      const selector = `[data-h="toggleSkip"][data-index="${index}"]`
+      redraw(refresh, selector)
+      if (
+        !document.querySelector(selector) &&
+        !focusNeighbor(
+          document.querySelector('#scopeResults'),
+          '[data-h="toggleSkip"]',
+          'index',
+          index,
+        )
+      )
+        refocus('#scopeKind')
+      announce(
+        `${row.id.slice(0, 8)} ${rejoin ? 'uses' : 'skips'} group edits.`,
+      )
       return
     }
     if (
@@ -1488,7 +1788,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       const boxes = button.form.querySelectorAll('[data-path-index]')
       if (!selectPaths(d, boxes, action)) return
       clearProblem(button.form)
-      button.form.querySelector('.split-count').innerHTML = splitSummary(d)
+      updateSplit(d, button)
       d.dirty = true
       return
     }
@@ -1590,6 +1890,11 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
         .closest?.('#editForm, .edit-review')
         ?.querySelector('#scopeFind, #splitFind, #impactFind')
       if (input) {
+        if (input.id === 'scopeFind' && input.hidden)
+          input
+            .closest('.scope-picker')
+            .querySelector('[data-h="browseScope"]')
+            .click()
         input.focus()
         input.select()
         return true

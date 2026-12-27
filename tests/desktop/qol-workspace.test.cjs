@@ -51,6 +51,7 @@ test('backup filters combine literal search terms and the exact current branch',
     items: [],
     count: 0,
     start: 0,
+    undated: 0,
   })
 })
 
@@ -72,6 +73,44 @@ test('a refreshed backup list clamps the last page and keeps duplicate tips dist
   const after = filter(rows.slice(0, 50), '', 'main', 50)
   assert.equal(after.start, 25)
   assert.deepEqual(after.items, rows.slice(25, 50))
+})
+
+test('backup dates include the whole day at nanosecond precision and skip unknown dates', () => {
+  for (const utc of [true, false]) {
+    const instant = (day) =>
+      BigInt(Date.parse(day + 'T00:00:00' + (utc ? 'Z' : ''))) * 1_000_000n
+    const from = instant('2026-03-08')
+    const after = instant('2026-03-09')
+    const rows = sorted(
+      [from - 1n, from, after - 1n, after, 'legacy'].map((stamp, i) =>
+        backup(String(stamp), 'topic', String(i).repeat(40)),
+      ),
+    )
+    const indices = (options) =>
+      filter(rows, '', '', 0, { utc, ...options }).items.map((row) => row.index)
+    assert.deepEqual(
+      indices({ from: '2026-03-08', through: '2026-03-08' }),
+      [2, 1],
+    )
+    assert.deepEqual(indices({ through: '2026-03-08' }), [2, 1, 0])
+    assert.deepEqual(indices({ from: '2026-03-08' }), [3, 2, 1])
+    assert.deepEqual(indices({ from: '2026-03-09', through: '2026-03-08' }), [])
+    assert.deepEqual(indices({}), [3, 2, 1, 0, 4])
+  }
+})
+
+test('latest per branch picks the most recent matching dated ref with exact branch case', () => {
+  const rows = sorted([
+    backup('1790000000123456700', 'Main', 'a'.repeat(40)),
+    backup('1790000000123456701', 'main', 'a'.repeat(40)),
+    backup('1790000000123456702', 'main', 'b'.repeat(40)),
+    backup('legacy', 'other', 'a'.repeat(40)),
+  ])
+  const latest = (query) =>
+    filter(rows, query, '', 0, { latest: true }).items.map((row) => row.index)
+  assert.deepEqual(latest(''), [2, 0])
+  assert.deepEqual(latest('aaaa'), [1, 0])
+  assert.deepEqual(latest('other'), [])
 })
 
 test('a draft inspection distinguishes group changes, skipped commits and individual edits', () => {

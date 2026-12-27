@@ -194,7 +194,7 @@ class Session {
   async load() {
     try {
       const data = await readJSON(this.file)
-      this.workspace?.restorePins(data.pinnedRecent)
+      this.workspace?.restoreRecent(data.pinnedRecent, data.recentLabels)
       this.layout = layout(data.layout)
       this.bounds = data.bounds
       this.maximized = data.maximized === true
@@ -211,13 +211,21 @@ class Session {
   }
   async pinRecent(win, repository, dir, pinned) {
     const next = this.workspace.nextPins(dir, pinned)
-    if (next && !(await this.save(win, repository, next)))
+    if (next && !(await this.save(win, repository, { pins: next })))
       throw new Error(
         'The pin change could not be saved. Check disk space and access to your application data folder, then try again.',
       )
     return this.workspace.state()
   }
-  save(win, repository, pins) {
+  async labelRecent(win, repository, dir, value) {
+    const next = this.workspace.nextLabels(dir, value)
+    if (next && !(await this.save(win, repository, { labels: next })))
+      throw new Error(
+        'The label could not be saved. Check disk space and access to your application data folder, then try again.',
+      )
+    return this.workspace.state()
+  }
+  save(win, repository, { pins, labels } = {}) {
     this.repository = repository
     if (!repository) this.history = null
     this.bounds = win.getNormalBounds()
@@ -231,18 +239,20 @@ class Session {
     }
     this.writing = this.writing
       .then(async () => {
-        // A window resize can queue another save while a pin is pending.
-        // Read committed pins here so it cannot undo or resurrect the change.
+        // Read the latest committed pins and labels inside the queue so a
+        // resize during a save cannot undo or resurrect a change.
         await writeJSON(this.file, {
           ...data,
           pinnedRecent: this.workspace?.pinKeys(pins),
+          recentLabels: this.workspace?.recentLabels(labels),
         })
         if (pins) this.workspace.pinned = pins
+        if (labels) this.workspace.labels = labels
         return true
       })
       .catch(() => {
-        // Explicit pin changes report their own error to the caller.
-        if (!pins)
+        // Explicit changes to the recent list report their own error.
+        if (!pins && !labels)
           this.warning =
             'The last workspace could not be saved. Check disk space and access to your application data folder.'
         return false

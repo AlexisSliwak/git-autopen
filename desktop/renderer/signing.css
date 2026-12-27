@@ -52,6 +52,12 @@
 #identityMatches strong {
   font-size: 13px;
 }
+#identityMatches .match-total {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+}
 #identityMatches .match-counts {
   font-variant-numeric: tabular-nums;
   color: var(--text);
@@ -152,6 +158,79 @@
 #signingDialog #reviewIntro {
   margin: 0 18px 12px;
 }
+.match-review {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 18px 16px;
+}
+.match-review p {
+  font-size: 12px;
+  margin: 6px 0 12px;
+  overflow-wrap: anywhere;
+}
+.match-review .match-person {
+  white-space: pre-wrap;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 550;
+  margin-top: 0;
+}
+.match-rule-preview,
+.match-review h3,
+.match-review li,
+.signing-query {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.match-rule-preview {
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.match-rule-preview label {
+  margin: 0;
+}
+.match-rule-preview select {
+  width: auto;
+  padding: 7px 10px;
+}
+.match-rule-preview strong,
+.match-review h3 span {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.match-review section + section {
+  margin-top: 12px;
+}
+.match-review h3 {
+  background: var(--inset);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.match-review .included h3 {
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+.match-review h3 span {
+  font-size: 12px;
+  font-weight: 500;
+}
+.match-review ul {
+  margin: 4px 0 0;
+  padding: 0 10px;
+}
+.match-review li {
+  align-items: baseline;
+  padding: 5px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.match-review li code {
+  color: var(--muted);
+  flex: none;
+}
 .signing-review {
   overflow: auto;
   overscroll-behavior: contain;
@@ -215,6 +294,14 @@
   padding: 0 18px 10px;
   border-bottom: 1px solid var(--edge);
 }
+.signing-query input {
+  min-width: 0;
+}
+.signing-query select {
+  flex: none;
+  width: auto;
+  max-width: 45%;
+}
 .signing-count,
 .signing-pager {
   font-size: 12px;
@@ -262,6 +349,9 @@
 #signingResults strong {
   font-weight: 580;
   min-width: 0;
+}
+#signingResults bdi {
+  white-space: pre-wrap;
 }
 #signingResults small,
 #signingResults .signing-current {
@@ -311,4 +401,23 @@
 }
 #fingerprintResult:empty {
   display: none;
+}
+#fingerprintChoice {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  background: var(--inset);
+  border-radius: 7px;
+  font-size: 13px;
+  margin-top: 10px;
+  color: var(--ink);
+}
+#fingerprintChoice code {
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+#fingerprintChoice button {
+  justify-self: start;
+  margin-top: 4px;
 }

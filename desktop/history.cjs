@@ -303,6 +303,34 @@ function editInput(change) {
   return parts.join('\n') + '\n'
 }
 
+function signingChanges(fields, tip, totals) {
+  // Each action has its own limit in the engine so common actions cannot
+  // crowd out the details for a rarer replacement or re-signature.
+  const remaining = new Map(
+    Object.entries(totals).map(([action, total]) => [
+      action,
+      Math.min(10_000, total),
+    ]),
+  )
+  const seen = new Set()
+  const changes = fields.map((field) => {
+    const [action, oid] = field.split(' ')
+    if (
+      !remaining.get(action) ||
+      field !== action + ' ' + oid ||
+      id(oid).length !== tip.length ||
+      seen.has(oid)
+    )
+      throw new Error('Invalid signing decision.')
+    seen.add(oid)
+    remaining.set(action, remaining.get(action) - 1)
+    return { action, id: oid }
+  })
+  if ([...remaining.values()].some(Boolean))
+    throw new Error('Incomplete signing decisions.')
+  return changes
+}
+
 function summary(fields) {
   const [token, branch, tip, operation, fingerprint, ...metrics] = fields.slice(
     0,
@@ -424,6 +452,8 @@ module.exports = {
   blob,
   blame,
   id,
+  count,
+  signingChanges,
   requireText,
   editInput,
   summary,

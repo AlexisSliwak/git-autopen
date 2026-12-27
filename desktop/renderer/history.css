@@ -224,7 +224,7 @@
   border-left: 1px solid var(--edge);
   color: var(--muted);
 }
-.history-commands .button[data-action] {
+.history-commands .button:is([data-action='preview'], [data-action='profile']) {
   margin-left: 6px;
   color: var(--accent);
   background: var(--accent-wash);
@@ -485,6 +485,23 @@
 #filteredCount {
   color: var(--ink);
   font-variant-numeric: tabular-nums;
+}
+#historyMatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 0 18px 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+#historyMatches [role='status'] {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  margin-right: 4px;
+}
+#historyMatches .button.mini {
+  padding-inline: 7px;
 }
 .history-hint {
   flex: none;
@@ -843,6 +860,19 @@
 }
 .focused .subject > bdi {
   color: var(--text);
+}
+.commit-row mark {
+  color: var(--ink);
+  background: var(--amber-wash);
+  border-bottom: 1px solid var(--amber);
+}
+.row-match {
+  display: flex;
+  color: var(--amber);
+}
+.row-match .glyph {
+  width: 13px;
+  height: 13px;
 }
 .row-meta {
   display: flex;
@@ -1546,7 +1576,9 @@
   padding: 0 5px;
 }
 .history-workspace:has(.history-split.expanded) .graph-tools,
-.show-history:has(.edit-review) .history-commands [data-action] {
+.show-history:has(.edit-review)
+  .history-commands
+  :is([data-action='preview'], [data-action='profile']) {
   display: none;
 }
 .edit-review .scroll-pane {
@@ -2432,8 +2464,15 @@
   .history-split.editing:not(.expanded) {
     --default-width: min(332px, 100% - 320px);
   }
-  .graph-tools {
+  .graph-tools,
+  #historyMatches {
     padding-inline: 12px;
+  }
+  .history-commands [data-action='findActions'] span {
+    display: none;
+  }
+  .history-commands .button[data-action='findActions'] {
+    padding-inline: 6px;
   }
   .scope-control {
     max-width: 140px;

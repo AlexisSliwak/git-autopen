@@ -4,6 +4,8 @@ const assert = require('node:assert/strict')
 module.exports = async function checkDiff({
   win,
   js,
+  clipboardText,
+  shot,
   click,
   fill,
   changed,
@@ -13,11 +15,11 @@ module.exports = async function checkDiff({
   const button = (action) => `[data-h="${action}"]`
   const name = () =>
     js('document.querySelector(".patch-title bdi")?.textContent')
-  const key = (selector, value) =>
+  const key = (selector, value, modifiers = {}) =>
     js(`(() => {
     const el = document.querySelector(${JSON.stringify(selector)})
     el.focus()
-    const event = new KeyboardEvent('keydown', { key: ${JSON.stringify(value)}, bubbles: true, cancelable: true })
+    const event = new KeyboardEvent('keydown', { key: ${JSON.stringify(value)}, ...${JSON.stringify(modifiers)}, bubbles: true, cancelable: true })
     el.dispatchEvent(event)
     return event.defaultPrevented
   })()`)
@@ -253,11 +255,130 @@ module.exports = async function checkDiff({
       !document.querySelector('[data-h=diff-earlier]') && !!document.querySelector('.patch .hunk')`)
     await changed('#diffFile', source)
     assert.equal(await name(), 'timeline.ts')
+    await fill('#diffFind', 'step = 1')
+    await click(button('diff-search-files'))
+    await expect(`document.querySelector('#diffMatches').innerText === '1 of 1 in 1 file' &&
+      document.querySelector('#diffFile').selectedOptions[0].text === 'timeline.ts · 1 matching line'`)
+    await patchFits()
+    // Leave room for at least four source lines beside the graph.
+    assert.ok(await js('document.querySelector(".patch").clientHeight >= 84'))
+    await shot('diff-search-small')
+    assert.ok(await key('#diffFind', 'Escape'))
+    assert.equal(
+      await js('document.querySelector("#diffFind").value'),
+      'step = 1',
+    )
+    await fill('#diffFind', '')
     await click(button('expand'))
   } finally {
     win.setSize(...original)
   }
   await expect('innerWidth > 1250')
   await context('3')
+  assert.equal(await name(), 'timeline.ts')
+
+  // Old and new line numbers share one Tab stop. A move within the gutter
+  // leaves the graph and the selected file alone.
+  const number = '[data-h=diff-location][tabindex="0"]'
+  const oneStop = `document.querySelectorAll('${number}').length === 1`
+  await expect(
+    `${oneStop} && document.querySelector('${number}').dataset.side === 'old'`,
+  )
+  await click(number)
+  await expect(
+    `document.querySelector('#toast').textContent === 'Path and line copied.'`,
+  )
+  assert.equal(clipboardText(), 'timeline.ts:1')
+  assert.ok(await key(number, 'ArrowDown'))
+  await expect(`${oneStop} && document.activeElement.dataset.side === 'new'`)
+  assert.ok(await key(number, 'ArrowDown'))
+  await expect(
+    `document.activeElement.closest('.code-line').classList.contains('context')`,
+  )
+  assert.ok(await key(number, 'ArrowLeft'))
+  await expect(`${oneStop} && document.activeElement.dataset.side === 'old'`)
+  assert.ok(await key(number, 'ArrowRight'))
+  assert.ok(await key(number, 'End'))
+  await expect(`${oneStop} && document.activeElement.textContent === '9'`)
+  await click(number)
+  await expect(`document.activeElement.matches('${number}')`)
+  assert.equal(clipboardText(), 'timeline.ts:9')
+  assert.ok(await key(number, 'Home'))
+  assert.ok(await key(number, 'Escape'))
+  await expect(`document.activeElement.matches('.patch')`)
+
+  // Search all available batches on demand. Enter crosses both unloaded
+  // patches and files, even in split view, without dropping the query.
+  const status = () => js('document.querySelector("#diffMatches").innerText')
+  const searchFiles = () => key('#diffFind', 'Enter', { altKey: true })
+  const previous = () => key('#diffFind', 'Enter', { shiftKey: true })
+  await fill('#diffFind', 'TiCkS(')
+  assert.ok(await searchFiles())
+  assert.equal(await status(), '2 of 3 in 2 files')
+  await expect(`document.querySelectorAll('.diff-hit-count').length === 2 &&
+    document.querySelector('.current-hit').classList.contains('del')`)
+  await shot('diff-search')
+  assert.ok(await previous())
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.equal(await status(), '1 of 3 in 2 files')
+  await click(button('diff-layout'))
+  assert.ok(await previous())
+  assert.equal(await name(), 'timeline.ts')
+  assert.equal(await status(), '3 of 3 in 2 files')
+  await expect(`document.querySelector('.current-hit').classList.contains('add') &&
+    document.activeElement.id === 'diffFind'`)
+  assert.ok(await key('#diffFind', 'Enter'))
+  assert.equal(await name(), 'timeline.test.ts')
+  await fill('#diffFilter', 'timeline.ts')
+  assert.equal(await status(), '1 of 2 in 1 file')
+  await fill('#diffFilter', '')
+  assert.equal(await status(), '2 of 3 in 2 files')
+  await click('#diffHideViewed')
+  assert.ok(await key('.patch', 'v'))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.equal(await status(), '1 of 1 in 1 file')
+  await click('#diffHideViewed')
+  assert.equal(await status(), '1 of 3 in 2 files')
+  assert.ok(await key('.patch', 'j'))
+  assert.ok(await key('.patch', 'v'))
+  assert.equal(await viewedCount(), '(0)')
+  await click(button('diff-layout'))
+  await fill('#diffFind', 'qol-')
+  assert.equal(await status(), 'No matches')
+  assert.ok(await searchFiles())
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.equal(await status(), '1 of 2 in 1 file')
+  await expect(tailVisible)
+  await click(button('diff-next'))
+  await expect(`document.querySelector('.current-hit').innerText.includes('qol-final-marker') &&
+    document.querySelectorAll('.patch .code-line').length <= 1600 &&
+    document.querySelector('${number}').closest('.current-hit') &&
+    document.querySelector('[data-h=diff-earlier-search]').hidden`)
+  assert.equal(await status(), '2 of 2 in 1 file')
+  await expect(tailVisible)
+  await click('.current-hit [data-side=new]')
+  await expect(
+    `document.querySelector('#toast').textContent === 'Path and line copied.'`,
+  )
+  assert.equal(clipboardText(), 'timeline.test.ts:3223')
+  assert.ok(await previous())
+  await expect(
+    `document.querySelector('.current-hit').innerText.includes('qol-tail-marker')`,
+  )
+  await fill('#diffFilter', 'timeline.ts')
+  await expect(
+    `!document.querySelector('.patch') && document.querySelector('[data-h=diff-clear]') !== null`,
+  )
+  await click(button('diff-clear'))
+  assert.equal(await status(), '1 of 2 in 1 file')
+  await fill('#diffFind', '"><b id=fake-text>')
+  await click(button('diff-search-files'))
+  await expect(`!document.querySelector('.patch, #fake-text') &&
+    document.querySelector('#patchView').innerText.includes('No matches in the available patches')`)
+  await click(button('diff-end-search'))
+  await expect(`document.activeElement.id === 'diffFind' &&
+    document.querySelectorAll('.patch-files button').length === 2`)
+  await fill('#diffFind', '')
+  await changed('#diffFile', source)
   assert.equal(await name(), 'timeline.ts')
 }

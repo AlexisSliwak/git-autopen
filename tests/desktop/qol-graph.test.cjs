@@ -34,6 +34,101 @@ const find = (filters, query = '', kind = 'all', data = rows) =>
     ...filters,
   })
 
+test('loaded searches match literal IDs, metadata and even the last ref on shared tips', () => {
+  const hit = {
+    ...rows[2],
+    id: 'defabc'.repeat(10) + 'defa',
+    message: '<mark>.*</mark>',
+    author: 'Linh',
+    email: 'release@example.org',
+    committer: 'Kai',
+    committerEmail: 'deploy@example.org',
+  }
+  const refs = new Map([
+    [hit.id, [{ name: 'refs/heads/main' }, { name: 'refs/tags/[rc]' }]],
+  ])
+  const query = (text) => graph.filter([rows[0], hit], text, 'all', refs)
+  for (const text of [
+    ' DEFABCD ',
+    '<MARK>.*',
+    'LINH',
+    'release@',
+    'KAI',
+    'DEPLOY@',
+    '[rc]',
+  ])
+    assert.deepEqual(query(text), [hit])
+  assert.deepEqual(query('Linhrelease@'), [])
+  assert.deepEqual(query('^.*$'), [])
+})
+
+test('next and previous find the nearest loaded match from a result or a neighbor and wrap', () => {
+  const listed = [17, 8, 10, 44, 2, 71, 23].map((n) => ({ id: id(n) }))
+  const entries = new Map(listed.map((row, index) => [row.id, { index }]))
+  const matches = [listed[1], listed[3], listed[5]]
+  const cursor = (at, hits = matches) =>
+    graph.matchNavigation(hits, entries, id(at))
+  for (const [at, previous, position, next] of [
+    [17, 71, 0, 8],
+    [8, 71, 1, 44],
+    [10, 8, 0, 44],
+    [44, 8, 2, 71],
+    [2, 44, 0, 71],
+    [71, 44, 3, 8],
+    [23, 71, 0, 8],
+    [99, 71, 0, 8],
+  ])
+    assert.deepEqual(cursor(at), {
+      previous: id(previous),
+      position,
+      next: id(next),
+    })
+  assert.deepEqual(cursor(8, matches.slice(0, 1)), {
+    previous: id(8),
+    position: 1,
+    next: id(8),
+  })
+  assert.deepEqual(cursor(17, []), {
+    previous: undefined,
+    position: 0,
+    next: undefined,
+  })
+})
+
+test('selection undo retains the newest anchors with a bounded history, even for large sets', () => {
+  const stack = []
+  const push = (n, selected) =>
+    graph.rememberSelection(stack, { anchor: id(n), selected })
+  for (let i = 0; i < 40; i++) push(i, new Set([id(i)]))
+  assert.equal(stack.length, 32)
+  assert.equal(stack[0].anchor, id(8))
+  assert.deepEqual(stack.pop(), {
+    anchor: id(39),
+    selected: new Set([id(39)]),
+  })
+  const large = new Set(Array.from({ length: 50000 }, (_, n) => id(n)))
+  push(40, large)
+  push(41, large)
+  assert.deepEqual(
+    stack.map((step) => step.anchor),
+    [id(40), id(41)],
+  )
+  push(42, new Set([id(9)]))
+  assert.deepEqual(
+    stack.map((step) => step.anchor),
+    [id(41), id(42)],
+  )
+  const huge = new Set([
+    ...large,
+    ...Array.from({ length: 50001 }, (_, n) => id(50000 + n)),
+  ])
+  push(43, huge)
+  assert.equal(stack.length, 1)
+  assert.equal(stack[0].selected.size, 100001)
+  push(44, new Set())
+  assert.deepEqual(stack, [{ anchor: id(44), selected: new Set() }])
+})
+
 test('person and inclusive calendar days narrow loaded matches without changing the Git query', () => {
   assert.deepEqual(find(refine), rows.slice(1, 3))
   assert.deepEqual(find(refine, '[v1]'), [rows[1]])

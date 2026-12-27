@@ -186,6 +186,7 @@ const commitGraph = (() => {
   }
   function filter(rows, query, kind, refs, profile, checks, refine = {}) {
     const text = query.trim().toLocaleLowerCase()
+    const contains = (value) => value?.toLocaleLowerCase().includes(text)
     const { role = 'author', person = '', from, through, utc } = refine
     const address = role === 'author' ? 'email' : 'committerEmail'
     const time = role === 'author' ? 'date' : 'committed'
@@ -231,16 +232,51 @@ const commitGraph = (() => {
       )
         return false
       if (!text) return true
-      return [
-        row.id,
-        row.message,
-        row.author,
-        row.email,
-        row.committer,
-        row.committerEmail,
-        ...(refs.get(row.id) || []).map((ref) => ref.name),
-      ].some((value) => value?.toLocaleLowerCase().includes(text))
+      // IDs arrive as lowercase hex. Stop at the first hit instead of
+      // allocating a list of fields and refs for every row on every key.
+      return (
+        row.id.includes(text) ||
+        contains(row.message) ||
+        contains(row.author) ||
+        contains(row.email) ||
+        contains(row.committer) ||
+        contains(row.committerEmail) ||
+        refs.get(row.id)?.some((ref) => contains(ref.name))
+      )
     })
+  }
+
+  // Both lists use graph order. In context the focused row can sit between
+  // two matches, so locate the next one without walking all the loaded rows.
+  function matchNavigation(matches, entries, focus) {
+    const at = entries.get(focus)?.index ?? -1
+    let lo = 0,
+      hi = matches.length
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      if (entries.get(matches[mid].id).index < at) lo = mid + 1
+      else hi = mid
+    }
+    const current = lo < matches.length && matches[lo].id === focus
+    return {
+      previous: matches.at(lo - 1)?.id,
+      position: current ? lo + 1 : 0,
+      next: (matches[current ? lo + 1 : lo] ?? matches[0])?.id,
+    }
+  }
+
+  // The sets are immutable snapshots. Keep at least the most recent action
+  // reversible, even if a single selection exceeds the usual memory budget.
+  function rememberSelection(stack, state) {
+    let ids = state.selected.size
+    for (let i = stack.length - 1; i >= 0; i--) {
+      ids += stack[i].selected.size
+      if (stack.length - i >= 32 || ids > 100000) {
+        stack.splice(0, i + 1)
+        break
+      }
+    }
+    stack.push(state)
   }
 
   function toggle(selection, rows, id, anchor, range = false) {
@@ -332,9 +368,12 @@ const commitGraph = (() => {
     sources,
     layout,
     filter,
+    matchNavigation,
+    rememberSelection,
     toggle,
     ancestry,
     timestamp,
+    midnight,
     localDate,
     validZone,
     gitDate,

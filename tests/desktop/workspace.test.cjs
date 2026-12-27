@@ -1,4 +1,5 @@
 const { test } = require('node:test')
+const { createHash } = require('node:crypto')
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const os = require('node:os')
@@ -22,7 +23,15 @@ const inspect = [
   'author',
   '/usr/bin/gpg',
 ]
-const preview = [
+const signingRows = [
+  'sign ' + '1'.repeat(40),
+  'replace ' + '2'.repeat(40),
+  'recreate ' + tip,
+]
+const signingDigest = createHash('sha256')
+  .update(signingRows.join('\n') + '\n')
+  .digest('hex')
+const signingHeader = [
   'refs/heads/main',
   tip,
   profile,
@@ -33,7 +42,10 @@ const preview = [
   '1',
   '1',
   '0',
+  signingDigest,
+  signingDigest,
 ]
+const preview = [...signingHeader, ...signingRows]
 const newTip = 'c'.repeat(40)
 const backup = 'refs/git-autopen/backups/test/main'
 const receipt = ['refs/heads/main', tip, newTip, backup, ''].join('\0')
@@ -423,7 +435,7 @@ test('an interrupted reversal keeps its receipt and cannot be replayed or reused
   for (const reply of [new Error('no acknowledgement'), [...undo, backup]]) {
     const graph = {
       record: receipt,
-      apply: [...preview, newTip, backup],
+      apply: [...signingHeader, newTip, backup],
       'reverse-preview': undo,
       'reverse-apply': reply,
       reverseRecord: [undo[0], newTip, tip, other, ''].join('\0'),
@@ -456,7 +468,7 @@ test('an interrupted reversal keeps its receipt and cannot be replayed or reused
 test('cancel preserves the reviewed plan and confirmation consumes it once', async (t) => {
   const { instance, root, calls } = await workspace(t, {
     record: receipt,
-    apply: [...preview, newTip, backup],
+    apply: [...signingHeader, newTip, backup],
   })
   await instance.open(root)
   const { summary } = await instance.preview()
@@ -464,13 +476,18 @@ test('cancel preserves the reviewed plan and confirmation consumes it once', asy
   assert.equal(summary.replacements, 1)
   assert.equal(summary.resignatures, 0)
   assert.equal(summary.email, 'a@b')
+  assert.deepEqual(summary.changes, [
+    { action: 'sign', id: '1'.repeat(40) },
+    { action: 'replace', id: '2'.repeat(40) },
+    { action: 'recreate', id: tip },
+  ])
   assert.equal(await instance.apply(() => false), null)
   assert.equal(calls.filter((c) => c.action === 'apply').length, 0)
   const applied = await instance.apply(() => true)
   assert.equal(applied.backup, 'refs/git-autopen/backups/test/main')
   assert.deepEqual(calls.at(-1).args, [
     binding,
-    preview.join('\n'),
+    signingHeader.join('\n'),
     instance.receipt,
   ])
   await assert.rejects(fs.stat(instance.receipt), { code: 'ENOENT' })
@@ -479,6 +496,58 @@ test('cancel preserves the reviewed plan and confirmation consumes it once', asy
     instance.apply(() => true),
     /fresh preview/,
   )
+})
+
+test('malformed, duplicated or incomplete signing decisions cannot be approved', async (t) => {
+  const responses = [
+    [
+      ...signingHeader,
+      'sign ' + '2'.repeat(40),
+      'replace ' + '1'.repeat(40),
+      'recreate ' + tip,
+    ],
+    signingHeader,
+    preview.slice(0, -1),
+    [...preview, 'replace ' + '3'.repeat(40)],
+    preview.with(3, '-1'),
+    preview.with(4, '5'),
+    preview.with(5, '0'),
+    preview.with(6, '2.0'),
+    preview.with(9, '2'),
+    preview.with(10, 'not a digest'),
+    preview.with(10, 'f'.repeat(64)),
+    preview.with(11, 'f'.repeat(64)),
+    preview.with(12, 'sign ' + tip),
+    preview.with(12, 'sign ' + '1'.repeat(64)),
+    preview.with(13, 'replace ' + tip + ' extra'),
+    preview.with(13, 'sign ' + '2'.repeat(40)),
+    preview.with(13, 'unknown ' + '2'.repeat(40)),
+  ]
+  const graph = {}
+  const { instance, root } = await workspace(t, graph)
+  await instance.open(root)
+  for (const response of responses) {
+    await instance.preview()
+    graph.preview = response
+    await assert.rejects(instance.preview(), /signing|count|history/i)
+    await assert.rejects(instance.apply(assert.fail), /fresh preview/)
+    delete graph.preview
+  }
+})
+
+test('a changed signing digest leaves the recovery record intact', async (t) => {
+  const { instance, root } = await workspace(t, {
+    record: receipt,
+    apply: [...signingHeader.with(10, 'e'.repeat(64)), newTip, backup],
+  })
+  await instance.open(root)
+  await instance.preview()
+  await assert.rejects(
+    instance.apply(() => true),
+    /did not confirm/,
+  )
+  assert.equal(await fs.readFile(instance.receipt, 'utf8'), receipt)
+  assert.equal(instance.state().pending.newTip, newTip)
 })
 
 test('switching folders or encountering an apply failure invalidates review', async (t) => {
@@ -809,7 +878,7 @@ test('uncertain publication survives restart, folder changes and cancelled inspe
 test('conflicting or incomplete publication data is never silently dismissed', async (t) => {
   const { instance, root } = await workspace(t, {
     record: receipt,
-    apply: [...preview, 'd'.repeat(40), backup],
+    apply: [...signingHeader, 'd'.repeat(40), backup],
   })
   await instance.open(root)
   await instance.preview()

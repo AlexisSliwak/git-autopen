@@ -18,8 +18,8 @@ function destinations() {
   return [
     ...recentEntries()
       .filter((r) => r.dir !== model.repo?.dir)
-      .map(({ dir, name, index, pinned }) => ({
-        label: name,
+      .map(({ dir, label, name, index, pinned }) => ({
+        label: label || name,
         hint: dir,
         kind: 'Recent repository',
         graphic: pinned ? 'pin' : 'folder-git-2',
@@ -100,6 +100,32 @@ function contextActions() {
         'Include hidden selections',
       ],
       ['resumeGraph', 'Back to graph', 'previous', 'Restore previous filters'],
+      [
+        'showNeighbors',
+        'Show context around matches',
+        'history',
+        'See nearby commits',
+      ],
+      [
+        'matchOnly',
+        'Show matching commits only',
+        'filter',
+        'Hide nonmatching rows',
+      ],
+      ['previousMatch', 'Previous matching commit', 'up', 'Shift+F3'],
+      ['nextMatch', 'Next matching commit', 'down', 'F3'],
+      [
+        'selectMatches',
+        'Select matching commits',
+        'list-checks',
+        'Add matches to the selection',
+      ],
+      [
+        'deselectMatches',
+        'Deselect matching commits',
+        'list-checks',
+        'Keep other selections',
+      ],
       [
         'undoSelection',
         'Undo selection change',
@@ -199,7 +225,14 @@ function contextActions() {
           ? 'check again show in folder'
           : 'export',
       )
-    else if (hasDraft())
+    else if (hasDraft()) {
+      add(
+        'View current draft',
+        'edit',
+        'Check or copy unsaved edits',
+        actions.viewCurrentDraft,
+        'Drafts',
+      )
       add(
         'Export draft',
         'download',
@@ -207,7 +240,7 @@ function contextActions() {
         () => showDraftTools('exportDraft'),
         'Drafts',
       )
-    else if (!historyWorkspace.hasEditor() && !model.pending)
+    } else if (!historyWorkspace.hasEditor() && !model.pending)
       add(
         'Import draft',
         'folder-open',
@@ -237,6 +270,25 @@ function contextActions() {
         actions.preview,
         'Signing',
       )
+    const signingPlan = model.result || model.review
+    if (signingPlan?.changes.length) {
+      add(
+        model.result ? 'Inspect original commits' : 'Inspect commits to sign',
+        'scan-line',
+        'Find by action or original ID',
+        actions.inspectSigning,
+        'Signing',
+        'affected descendants',
+      )
+      if (signingPlan.replacements)
+        add(
+          'Inspect replacements',
+          'fingerprint',
+          'Check existing signatures',
+          actions.inspectReplacements,
+          'Signing',
+        )
+    }
     add('Copy repository path', 'copy', model.repo.dir, actions.copyPath)
     if (model.repo.branch)
       add(
@@ -253,9 +305,9 @@ function contextActions() {
     )
     const previous = model.recent.findIndex(({ dir }) => dir !== model.repo.dir)
     if (previous >= 0) {
-      const { name, dir } = model.recent[previous]
+      const { name, dir, label } = model.recent[previous]
       add(
-        'Previous repository · ' + name,
+        'Previous repository · ' + (label || name),
         'previous',
         dir,
         () => actions.recent(previous),

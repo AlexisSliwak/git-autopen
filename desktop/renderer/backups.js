@@ -4,12 +4,18 @@
 // sorting are independent of the index supplied by the main process.
 const backupList = (() => {
   const pageSize = 25
+  const { midnight } =
+    typeof module === 'undefined' ? commitGraph : require('./graph.js')
   let source,
     records,
     pinned,
     inspected,
     query = '',
     current = false,
+    from = '',
+    through = '',
+    latest = false,
+    expanded = false,
     start = 0
   function parse({ ref, tip }, index) {
     const [stamp, ...segments] = ref
@@ -34,25 +40,50 @@ const backupList = (() => {
         a.nanos === b.nanos ? a.index - b.index : a.nanos > b.nanos ? -1 : 1,
       )
   }
-  function filter(rows, value, branch, offset) {
+  function filter(rows, value, branch, offset, options = {}) {
     const terms = value.trim().toLowerCase().split(/\s+/)
-    const matched = rows.filter(
-      (row) =>
-        (!branch || row.branch === branch) &&
-        terms.every((term) => row.search.includes(term)),
-    )
+    const { from, through, latest, utc } = options
+    const begin = from ? midnight(from, utc) : -Infinity
+    const end = through ? midnight(through, utc, true) : Infinity
+    const seen = latest && new Set()
+    let undated = 0
+    const matched = rows.filter((row) => {
+      if (
+        (branch && row.branch !== branch) ||
+        !terms.every((term) => row.search.includes(term))
+      )
+        return false
+      if (from || through || latest) {
+        if (!row.nanos) {
+          undated++
+          return false
+        }
+        const seconds = Number(row.nanos / 1_000_000_000n)
+        if (!(seconds >= begin && seconds < end)) return false
+      }
+      if (seen) {
+        if (seen.has(row.branch)) return false
+        seen.add(row.branch)
+      }
+      return true
+    })
     const count = matched.length
     const start = Math.min(
       offset,
       Math.floor(Math.max(0, count - 1) / pageSize) * pageSize,
     )
-    return { count, start, items: matched.slice(start, start + pageSize) }
+    return {
+      count,
+      start,
+      items: matched.slice(start, start + pageSize),
+      undated,
+    }
   }
   function reset() {
     source = records = undefined
     pinned = inspected = undefined
-    query = ''
-    current = false
+    query = from = through = ''
+    current = latest = expanded = false
     start = 0
   }
   function matches(entry, saved) {
@@ -143,7 +174,7 @@ const backupList = (() => {
   function row({ ref, tip, index, branch, nanos }) {
     const date = nanos
       ? formatBackupDate(new Date(Number(nanos / 1000000n)))
-      : ''
+      : 'Date unavailable'
     const last = model.reversal
     const badge =
       last?.backup === ref && last.tip === tip
@@ -173,20 +204,33 @@ const backupList = (() => {
       <div class="actions">${action('historyAt', 'Browse', 'history')}${action('compareBackup', 'Compare with HEAD', 'diff')}${comparison}${action('recover', 'Create recovery branch', 'git-branch')}</div></article>`
   }
   function contentRows() {
+    const utc = model.preferences?.effective.dates === 'utc'
     const {
       items,
       count,
+      undated,
       start: offset,
-    } = filter(records, query, current && model.repo.branch, start)
+    } = filter(records, query, current && model.repo.branch, start, {
+      from,
+      through,
+      latest,
+      utc,
+    })
     start = offset
     const end = start + items.length
+    const showClear = query || current || from || through || latest
+    const suggestion =
+      from && through && midnight(from, utc) > midnight(through, utc)
+        ? 'Choose an end date on or after the start date.'
+        : 'Try a different date range, branch name, backup ref or part of the commit ID.'
     const countText = count
       ? (count > pageSize ? `${start + 1}–${end} of ` : '') +
         count +
         (count === 1 ? ' backup' : ' backups')
       : 'No matching backups'
-    return `${pinned ? `<div class="backup-pin">${glyph('pin')}<span>Compare from <bdi>${escape(pinned.branch || pinned.ref)}</bdi> · <code>${escape(pinned.tip.slice(0, 12))}</code></span>${button('unpinBackup', 'Clear pin', 'x', 'mini quiet')}</div>` : ''}
-    <div class="backup-count"><span role="status">${countText}</span>
+    return `${pinned ? `<div class="backup-pin">${glyph('pin')}<span>Compare from <bdi>${escape(pinned.branch || pinned.ref)}</bdi> · <code>${escape(pinned.tip.slice(0, 12))}</code></span>${button('showPinnedBackup', 'Show pin', null, 'mini quiet')}${button('unpinBackup', 'Clear pin', 'x', 'mini quiet')}</div>` : ''}
+    <div class="backup-count"><span role="status">${countText}${undated ? ' · ' + undated + ' undated hidden' : ''}</span>
+      ${showClear ? button('clearBackups', 'Clear filters', null, 'mini quiet') : ''}
       ${
         count > pageSize
           ? `<span class="grow"></span><button class="button mini" data-action="prevBackups" ${start ? '' : 'disabled data-block'}>Previous</button>
@@ -196,8 +240,20 @@ const backupList = (() => {
       ${
         items.length
           ? items.map(row).join('')
-          : `<p class="list-message">Try a branch name, backup ref or part of the commit ID. ${button('clearBackups', 'Clear filters', null, 'mini quiet')}</p>`
+          : `<p class="list-message">${suggestion}</p>`
       }`
+  }
+  function filterLabel() {
+    const active = [from, through, latest].filter(Boolean).length
+    return active ? 'Filters · ' + active : 'Filters'
+  }
+  function toggleFilters() {
+    expanded = !expanded
+    document.querySelector('#backupFilters').hidden = !expanded
+    document
+      .querySelector('[data-action=backupFilters]')
+      .setAttribute('aria-expanded', String(expanded))
+    if (expanded) document.querySelector('#backupFrom').focus()
   }
   function view() {
     if (!model.backups)
@@ -220,14 +276,26 @@ const backupList = (() => {
     return `<div class="list-tools">
       <label class="list-filter">${glyph('search')}<input type="search" id="backupQuery" aria-label="Search backups" placeholder="Filter by branch, ref or commit ID" maxlength="4096" autocomplete="off" spellcheck="false" value="${escape(query)}"></label>
       ${model.repo.branch ? `<label class="current-backups" title="${escape(model.repo.branch)}"><input type="checkbox" id="currentBackups" ${current ? 'checked' : ''}> Current branch</label>` : ''}
+      <button class="button mini" data-action="backupFilters" aria-controls="backupFilters" aria-expanded="${expanded}">${glyph('filter')}<span>${filterLabel()}</span></button>
+    </div>
+    <div id="backupFilters" ${expanded ? '' : 'hidden'}>
+      <label>From <input type="date" id="backupFrom" value="${escape(from)}"></label>
+      <label>Through <input type="date" id="backupThrough" value="${escape(through)}"></label>
+      <span>${model.preferences?.effective.dates === 'utc' ? 'UTC' : 'Local'} dates</span>
+      <label class="current-backups"><input type="checkbox" id="latestBackup" ${latest ? 'checked' : ''}> Latest per branch</label>
     </div><div id="backupResults">${contentRows()}</div>`
   }
-  function update(step = 0) {
+  function update(step = 0, offset = 0) {
     const input = document.querySelector('#backupQuery')
     if (!input) return
     query = input.value
     current = !!document.querySelector('#currentBackups')?.checked
-    start = step ? Math.max(0, start + step * pageSize) : 0
+    from = document.querySelector('#backupFrom').value
+    through = document.querySelector('#backupThrough').value
+    latest = document.querySelector('#latestBackup').checked
+    document.querySelector('[data-action=backupFilters] span').textContent =
+      filterLabel()
+    start = step ? Math.max(0, start + step * pageSize) : offset
     const box = document.querySelector('#backupResults')
     box.innerHTML = contentRows()
     if (step) {
@@ -239,19 +307,91 @@ const backupList = (() => {
       box.scrollIntoView({ block: 'start' })
     }
   }
-  function clear() {
+  function clearFilters(offset = 0) {
     const input = document.querySelector('#backupQuery')
     input.value = ''
     const check = document.querySelector('#currentBackups')
     if (check) check.checked = false
-    update()
-    input.focus()
+    document.querySelector('#backupFrom').value = ''
+    document.querySelector('#backupThrough').value = ''
+    document.querySelector('#latestBackup').checked = false
+    update(0, offset)
+  }
+  function locate(saved) {
+    const position = records?.findIndex((row) => matches(row, saved)) ?? -1
+    if (position < 0) {
+      toast('The backup is missing or its tip changed. Check the saved refs.')
+      return
+    }
+    clearFilters(position - (position % pageSize))
+    const row = records[position]
+    const control = document.querySelector(
+      `[data-action=inspectBackup][data-index="${row.index}"]`,
+    )
+    control.focus({ preventScroll: true })
+    control.closest('.backup-item').scrollIntoView({ block: 'nearest' })
+    announce('Located backup ' + row.ref)
+  }
+  function key(event) {
+    if (
+      event.altKey ||
+      event.shiftKey ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.isComposing
+    )
+      return false
+    const search = event.target.id === 'backupQuery'
+    const row = event.target.closest('.backup-item')
+    if (row && event.key === 'Escape') {
+      document.querySelector('#backupQuery').focus()
+      return true
+    }
+    if (!search && !row) return false
+    const direction =
+      event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+    if (!direction && !(search && event.key === 'Enter')) return false
+    const controls = () => [
+      ...document.querySelectorAll(
+        '#backupResults [data-action=inspectBackup]',
+      ),
+    ]
+    let items = controls()
+    if (!items.length) return false
+    if (!direction) {
+      items[0].click()
+      return true
+    }
+    let next = search
+      ? direction > 0
+        ? 0
+        : items.length - 1
+      : items.indexOf(row.querySelector('[data-action=inspectBackup]')) +
+        direction
+    if (!items[next]) {
+      const action = direction > 0 ? 'nextBackups' : 'prevBackups'
+      if (!document.querySelector(`[data-action=${action}]:enabled`))
+        return true
+      update(direction)
+      items = controls()
+      next = direction > 0 ? 0 : items.length - 1
+    }
+    items[next].focus({ preventScroll: true })
+    items[next].closest('.backup-item').scrollIntoView({ block: 'nearest' })
+    return true
   }
   return {
     reset,
+    toggleFilters,
+    key,
+    locate,
+    showPin: () => locate(pinned),
     view,
     update,
-    clear,
+    clear() {
+      clearFilters()
+      document.querySelector('#backupQuery').focus()
+    },
     sorted,
     filter,
     pin,
@@ -272,7 +412,7 @@ function reversalNotice() {
   if (!available || blocked)
     return `<section class="notice">${icon('alert-circle')}<span>${action} is unavailable. ${blocked ? 'Finish or close the open history editor first.' : model.backups ? 'The backup no longer matches the last rewrite. Check the saved tips below.' : 'Refresh backup history to verify the saved tip.'}</span>
     ${blocked ? button('resumeEditor', 'Return to edit', null, 'mini') : ''}</section>`
-  return `<section class="notice good">${icon('history')}<span><strong>${escape(shortBranch(last.branch))}</strong> · Restore <code>${escape(last.tip.slice(0, 12))}</code> from <code>${escape(last.newTip.slice(0, 12))}</code>\nOnly the latest rewrite in this session can be reversed. The current tip will be backed up.</span>${button('reverse', action + '…', 'history', 'mini')}</section>`
+  return `<section class="notice good reversal-notice">${icon('history')}<span><strong>${escape(shortBranch(last.branch))}</strong> · Restore <code>${escape(last.tip.slice(0, 12))}</code> from <code>${escape(last.newTip.slice(0, 12))}</code>\nOnly the latest rewrite in this session can be reversed. The current tip will be backed up.</span><div class="actions">${button('showBackupSource', 'Show source', null, 'mini quiet')}${button('reverse', action + '…', 'history', 'mini')}</div></section>`
 }
 
 function backupView() {

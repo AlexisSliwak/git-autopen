@@ -4,6 +4,7 @@ const api = window.autopen
 const content = document.querySelector('#content')
 const modal = document.querySelector('#modal')
 const repositories = document.querySelector('#repositories')
+const labelDialog = document.querySelector('#labelDialog')
 // Keep positions only for recent folders in this window. The same binding
 // and snapshot checks used for restart still apply when switching back.
 const folderViews = new Map()
@@ -367,19 +368,29 @@ function resetDraft() {
   model.proof = ''
   historyWorkspace.changedDraft()
 }
+function repositoryLabel() {
+  return (
+    model.recent.find(({ dir }) => dir === model.repo?.dir)?.label ||
+    model.repo?.name
+  )
+}
 function recentFolders(manage = false) {
   return recentEntries()
-    .map(({ name, dir, index, pinned }) => {
+    .map(({ name, dir, index, pinned, label: custom }) => {
+      const display = custom || name
       const current = dir === model.repo?.dir
       const duplicate = model.recent.some(
-        (other) => other.dir !== dir && other.name === name,
+        (other) =>
+          other.dir !== dir &&
+          (other.name === name || (other.label || other.name) === display),
       )
-      const label = escape(duplicate ? dir : name)
+      const label = escape(duplicate ? dir : display)
       const entry = `<button type="button" class="recent-btn${duplicate ? ' same-name' : ''}" title="${escape(dir)}" data-action="recent" data-index="${index}" ${current ? 'aria-current="true" disabled data-block' : ''}>
-      ${pinned ? glyph('pin') : icon('folder-git-2')}<span><bdi>${escape(name)}</bdi><bdi class="folder-path">${escape(dir)}</bdi></span>${current ? icon('check') : glyph('arrow')}</button>`
+      ${pinned ? glyph('pin') : icon('folder-git-2')}<span><bdi>${escape(display)}</bdi><bdi class="folder-path">${escape(dir)}</bdi></span>${current ? icon('check') : glyph('arrow')}</button>`
       if (!manage) return entry
       const pin = pinned ? 'Unpin repository' : 'Pin repository'
       return `<div class="recent-entry">${entry}
+      <button class="icon-button" data-action="editRecentLabel" data-index="${index}" aria-label="Edit label for ${label}" aria-haspopup="dialog" aria-keyshortcuts="F2" title="Edit display label (F2)">${glyph('edit')}</button>
       <button class="icon-button recent-pin" data-action="pinRecent" data-index="${index}" aria-label="${pin} ${label}" aria-pressed="${!!pinned}" title="${pin}">${glyph('pin')}</button>
       <button class="icon-button" data-action="forgetRecent" data-index="${index}" aria-label="Remove ${label} from recent repositories" title="Remove from recent repositories">${icon('x')}</button>
     </div>`
@@ -388,7 +399,7 @@ function recentFolders(manage = false) {
 }
 function folderSearch(id, query) {
   if (model.recent.length < 2) return ''
-  return `<label class="list-filter">${glyph('search')}<input id="${id}" type="search" autocomplete="off" spellcheck="false" ${id === 'folderQuery' ? 'autofocus' : ''} aria-label="Filter recent repositories" placeholder="Filter by name or path" value="${escape(query)}"></label>`
+  return `<label class="list-filter">${glyph('search')}<input id="${id}" type="search" autocomplete="off" spellcheck="false" ${id === 'folderQuery' ? 'autofocus' : ''} aria-label="Filter recent repositories" placeholder="Name, label or path" value="${escape(query)}"></label>`
 }
 function showRepositories() {
   const query = repositories.querySelector('#folderQuery')?.value || ''
@@ -410,8 +421,10 @@ function filterRecent(root, query) {
   const tokens = query.trim().toLowerCase().split(/\s+/)
   let count = 0
   for (const row of root.querySelectorAll('.recent-entry')) {
-    const { dir } = model.recent[row.querySelector('.recent-btn').dataset.index]
-    row.hidden = !tokens.every((term) => dir.toLowerCase().includes(term))
+    const { dir, label } =
+      model.recent[row.querySelector('.recent-btn').dataset.index]
+    const search = [label, dir].join('\n').toLowerCase()
+    row.hidden = !tokens.every((term) => search.includes(term))
     if (!row.hidden) count++
   }
   root.querySelector('.no-folders').hidden = count > 0
@@ -429,6 +442,43 @@ function togglePin(index) {
     },
   )
 }
+function editRecentLabel(index) {
+  const entry = model.recent[index]
+  if (!entry) return
+  const input = labelDialog.querySelector('#recentLabel')
+  labelDialog.querySelector('#labelPath').textContent = entry.dir
+  labelDialog.querySelector('.modal-error').textContent = ''
+  input.value = entry.label || ''
+  input.placeholder = entry.name
+  labelDialog.onsubmit = async (event) => {
+    event.preventDefault()
+    if (model.busy) return
+    let saved = false
+    await run('Saving repository label…', async () => {
+      adoptRecent(await api.labelRecent(entry.dir, input.value))
+      if (repositories.open) showRepositories()
+      saved = true
+    })
+    if (!saved) return input.focus()
+    labelDialog.close()
+    const root = repositories.open ? repositories : content
+    const target = root.querySelector(
+      `.recent-entry:not([hidden]) [data-action="editRecentLabel"][data-index="${index}"]`,
+    )
+    ;(target || root.querySelector('#folderQuery, #welcomeQuery'))?.focus()
+    announce(
+      input.value.trim() ? 'Repository label saved.' : 'Using the folder name.',
+    )
+  }
+  labelDialog.showModal()
+  input.select()
+}
+labelDialog.addEventListener('cancel', (event) => {
+  if (model.busy) event.preventDefault()
+})
+labelDialog.addEventListener('close', () => {
+  if (!labelDialog.open) labelDialog.onsubmit = null
+})
 function recentKey(event) {
   const root = event.target.closest?.('#repositories, .welcome-recent')
   if (
@@ -445,7 +495,10 @@ function recentKey(event) {
     ...root.querySelectorAll('.recent-entry:not([hidden]) .recent-btn:enabled'),
   ]
   const i = rows.indexOf(event.target)
-  if (input && event.target === input && event.key === 'Enter') {
+  if (event.key === 'F2' && event.target.closest('.recent-entry')) {
+    event.preventDefault()
+    editRecentLabel(Number(event.target.dataset.index))
+  } else if (input && event.target === input && event.key === 'Enter') {
     event.preventDefault()
     rows[0]?.click()
   } else if (
@@ -464,6 +517,12 @@ content.addEventListener('keydown', recentKey)
 function goToButton() {
   const hint = shortcutOwner('P') ? 'Go to' : 'Go to · ' + shortcutLabel('P')
   return `<button type="button" class="button mini quiet" data-action="goTo" aria-haspopup="dialog" title="${hint}">${glyph('search')}Go to</button>`
+}
+function actionsButton() {
+  const hint = shortcutOwner('K')
+    ? 'Actions'
+    : 'Actions · ' + shortcutLabel('K')
+  return `<button type="button" class="button mini quiet" data-action="findActions" aria-label="Actions" aria-haspopup="dialog" title="${hint}">${glyph('keyboard')}<span>Actions</span></button>`
 }
 function sidebar() {
   document.body.classList.toggle('rail-hidden', model.collapsed)
@@ -496,12 +555,12 @@ function openControl(inDialog = false) {
 }
 function workspaceHeader() {
   const inHistory = model.page === 'history' && model.repo
-  const label = model.repo?.name || 'Repositories'
+  const label = repositoryLabel() || 'Repositories'
   return `<header class="topbar">
     <button class="icon-button" id="toggleRail" data-action="toggleRail" title="Toggle sidebar" aria-label="Toggle sidebar" aria-controls="rail" aria-expanded="${!model.collapsed}">${icon('panel-left')}</button>
     <button class="repo-switch" data-action="repositories" aria-haspopup="dialog" aria-label="Switch repository, ${escape(model.repo?.dir || label)}" title="${escape(model.repo?.dir || 'Switch repository')}">
       ${icon('folder-git-2')}<bdi>${escape(label)}</bdi>${glyph('fold')}</button>
-    ${inHistory ? historyWorkspace.header() : `<span class="grow"></span>${goToButton()}${openControl()}`}
+    ${inHistory ? historyWorkspace.header() : `<span class="grow"></span>${goToButton()}${actionsButton()}${openControl()}`}
   </header>`
 }
 function welcomeView() {
@@ -513,7 +572,7 @@ function welcomeView() {
       <div class="edition">${escape(labelChannel(model.update?.running))}${model.version ? ' · v' + escape(model.version) : ''}</div>
     </section>
     <section class="welcome-body">
-      <div class="welcome-tools">${goToButton()}${button('guide', 'History guide', 'book-open', 'mini quiet')}${button('settings', 'Settings', 'sliders', 'mini quiet')}</div>
+      <div class="welcome-tools">${goToButton()}${actionsButton()}${button('guide', 'History guide', 'book-open', 'mini quiet')}${button('settings', 'Settings', 'sliders', 'mini quiet')}</div>
       <div class="hero">
         <h1 tabindex="-1">Open a Git repository</h1>
         <p>Explore the graph, compare changes and edit or sign commits in a trusted local folder.</p>
@@ -549,7 +608,7 @@ function workspaceView() {
       : '<p class="pad hint">Choose the historical name, email and key to use for signing. You can explore and edit unsigned commits without a key.</p>'
   return `<section class="hero overview">
     <div class="eyebrow">${icon('git-branch')}<bdi>${escape(repo.branch || 'Detached HEAD')}</bdi>${repo.branch ? `<button class="icon-button" data-action="copyBranch" aria-label="Copy branch name" title="Copy branch name">${icon('copy')}</button>` : ''}</div>
-    <h1 tabindex="-1"><bdi>${escape(repo.name)}</bdi></h1><div class="repo-path"><p class="mono"><bdi>${escape(repo.dir)}</bdi></p><button class="icon-button" data-action="copyPath" aria-label="Copy repository path" title="Copy repository path">${icon('copy')}</button></div>
+    <h1 tabindex="-1"><bdi>${escape(repositoryLabel())}</bdi></h1><div class="repo-path"><p class="mono"><bdi>${escape(repo.dir)}</bdi></p><button class="icon-button" data-action="copyPath" aria-label="Copy repository path" title="Copy repository path">${icon('copy')}</button></div>
     <div class="hero-actions">${button('history', 'Explore history', 'git-branch', plan ? '' : 'primary')}${p ? button('preview', plan ? 'Refresh preview' : 'Preview history', 'scan-line') : button('profile', repo.profileError ? 'Repair signing profile' : 'Set up signing profile', 'key-round')}${button('checkRepository', 'Check repository', 'list-checks', 'quiet')}</div>
     ${repositoryStatus()}</section>
     ${hasDraft() || historyWorkspace.hasEditor() ? draftTools() : ''}
@@ -577,7 +636,7 @@ function planView(s) {
   const done = !!s.newTip
   const signing = model.signing && !done
   const warning = s.replacements
-    ? `<div class="notice">${icon('alert-circle')}<span>${done ? 'Replaced' : 'This will replace'} signatures on ${s.replacements} matching commit(s) that did not verify with this key. They may be valid signatures from another key.</span></div>`
+    ? `<div class="notice">${icon('alert-circle')}<span>${done ? 'Replaced' : 'This will replace'} signatures on ${s.replacements} matching commit${s.replacements === 1 ? '' : 's'} that did not verify with this key. They may be valid signatures from another key.</span>${button('inspectReplacements', 'Inspect replacements', 'scan-line', 'mini')}</div>`
     : ''
   const stat = (label, count, accent = false) =>
     `<div class="stat ${accent ? 'accent' : ''}"><strong>${count.toLocaleString()}</strong><span>${label}</span></div>`
@@ -588,7 +647,7 @@ function planView(s) {
       : 'History preview'
   const status = done ? 'Verified' : signing ? 'In progress' : 'Read-only'
   const action = done
-    ? button('backups', 'View backup history', 'archive')
+    ? button('showSignedBackup', 'Show backup', 'archive')
     : !s.toSign
       ? '<p class="hint">No history changes are needed for this profile.</p>'
       : model.pending
@@ -605,7 +664,7 @@ function planView(s) {
   ${detail('First signatures', String(s.toSign - s.replacements - s.resignatures))}
   ${s.resignatures ? detail('Re-signed after parent changes', String(s.resignatures)) : ''}
   ${done ? detail('New tip', s.newTip, true) + detail('Backup', s.backup, true) : ''}</dl>
-  <div class="result-actions">${action}${button('copyPlan', 'Copy summary', 'copy', 'mini quiet')}</div></div></section>`
+  <div class="result-actions">${action}${s.changes.length ? button('inspectSigning', done ? 'Inspect original commits' : 'Inspect commits', 'scan-line', 'mini') : ''}${button('copyPlan', 'Copy summary', 'copy', 'mini quiet')}</div></div></section>`
 }
 function profileView() {
   const heading = title(
@@ -720,7 +779,7 @@ function draftTools() {
     <p class="hint">${description}</p><div class="actions">
       ${editing ? button('resumeEditor', historyWorkspace.hasReview() ? 'Resume review' : 'Resume edit', null, 'mini') : ''}
       ${profile ? button('profile', 'Resume profile', null, 'mini') : ''}
-      ${dirty ? button('exportDraft', 'Export draft', 'download', 'mini') : !editing && !model.pending ? button('importDraft', 'Import draft…', 'folder-open', 'mini') : ''}
+      ${dirty ? button('viewCurrentDraft', 'View current draft', null, 'mini') + button('exportDraft', 'Export draft', 'download', 'mini') : !editing && !model.pending ? button('importDraft', 'Import draft…', 'folder-open', 'mini') : ''}
     </div></section>`
 }
 function previewRestriction() {
@@ -822,7 +881,7 @@ function recoveryNotice() {
       ? 'Git confirmed the rewrite and backup. The local recovery record could not be removed. Inspect the outcome to dismiss it. Do not repeat the rewrite.'
       : 'A history update was interrupted. Check both refs before retrying.'
   return `<section class="notice recovery-notice">${icon('alert-circle')}<span>${escape(message)}${r.incomplete ? '' : '<code>' + escape(recoveryRefs(r)) + '</code>'}</span>
-    <div class="actions">${button('acknowledge', 'Inspect outcome', 'scan-line', 'mini')}${r.incomplete ? '' : button('copyRecovery', 'Copy refs and tips', 'copy', 'mini quiet')}</div></section>`
+    <div class="actions">${button('acknowledge', 'Inspect outcome', 'scan-line', 'mini')}${r.incomplete ? '' : button('showPendingBackup', 'Show backup', 'archive', 'mini quiet') + button('copyRecovery', 'Copy refs and tips', 'copy', 'mini quiet')}</div></section>`
 }
 function render() {
   diffViewer.remember()
@@ -849,7 +908,18 @@ function render() {
     model.sessionWarning ||
     model.preferences?.warning ||
     model.recentWarning
-  content.innerHTML = `${welcome ? '' : workspaceHeader()}<div class="page">${issue ? '<div class="notice" role="alert" tabindex="-1">' + icon('alert-circle') + '<span>' + escape(issue) + '</span></div>' : ''}${recoveryNotice()}${draftNotice()}${views[model.page]()}</div>`
+  const help =
+    model.error && model.checkFailed
+      ? button('checkRepository', 'Check again', 'refresh-cw', 'mini') +
+        button('blockedGuide', 'Troubleshoot', 'book-open', 'mini quiet')
+      : ''
+  const controls = model.error
+    ? `<div class="issue-tools">${help}${button('copyError', 'Copy error', 'copy', 'mini quiet')}</div>`
+    : ''
+  const alert = issue
+    ? `<div class="notice issue" role="alert" tabindex="-1">${icon('alert-circle')}<span>${escape(issue)}</span>${controls}</div>`
+    : ''
+  content.innerHTML = `${welcome ? '' : workspaceHeader()}<div class="page">${alert}${recoveryNotice()}${draftNotice()}${views[model.page]()}</div>`
   if (model.page === 'history') historyWorkspace.mount()
   const recent = content.querySelector('#welcomeQuery')
   if (recent?.value)
@@ -864,9 +934,16 @@ function render() {
 async function run(
   label,
   work,
-  { signing = false, focusPlan = false, focusDiff = false } = {},
+  {
+    signing = false,
+    focusPlan = false,
+    focusDiff = false,
+    checking = false,
+  } = {},
 ) {
   if (model.busy) return
+  // Capture before an operation can switch folders and clear workspace state.
+  if (model.page === 'guide') rememberGuide()
   model.repositoryCheck = null
   clearTimeout(toastTimer)
   document.querySelector('#toast').hidden = true
@@ -899,12 +976,11 @@ async function run(
         historyWorkspace.session(),
       )
   } catch (error) {
-    if (modal.open || repositories.open)
-      (modal.open ? modal : repositories).querySelector(
-        '.modal-error',
-      ).textContent = error.message
+    const dialog = [labelDialog, modal, repositories].find((el) => el.open)
+    if (dialog) dialog.querySelector('.modal-error').textContent = error.message
     else {
       model.error = error.message
+      model.checkFailed = checking
       content.scrollTop = 0
     }
   } finally {
@@ -1006,6 +1082,7 @@ async function selectRepository(method, arg) {
   if (state.repo) resetDraft()
   model.backups = null
   backupList.reset()
+  guideMemory = null
   if (!state.repo) {
     model.keys = null
     model.proof = ''
@@ -1036,11 +1113,19 @@ function settingsSection(section) {
       model.dismissed = model.update.available.version
   })
 }
+async function showBackup(record) {
+  if (!record?.backup) return
+  await run('Reading backups…', () => page('backups'))
+  if (!model.error) backupList.locate({ ref: record.backup, tip: record.tip })
+}
 const actions = {
   goTo: () => historyWorkspace.finder('jump'),
   findActions: () => historyWorkspace.finder('actions'),
   resumeEditor,
   toggleGuide,
+  inspectSigning: () => signingReview.show(model.result || model.review),
+  inspectReplacements: () =>
+    signingReview.show(model.result || model.review, 'replace'),
   copyPlan: () => {
     const plan = content.querySelector('#plan')
     if (!plan) return
@@ -1055,12 +1140,15 @@ const actions = {
     const summary = [
       plan.querySelector('h2').textContent,
       ...rows,
-      plan.querySelector('.notice')?.textContent,
+      plan.querySelector('.notice span')?.textContent,
     ].filter(Boolean)
     return copyWorkspaceText(summary.join('\n'), 'Signing summary')
   },
   copyPath: () => copyWorkspaceText(model.repo?.dir, 'Repository path'),
   copyBranch: () => copyWorkspaceText(model.repo?.branch, 'Branch name'),
+  copyError: () => copyWorkspaceText(model.error, 'Error message'),
+  blockedGuide: () =>
+    openGuideTopic(guideTopics.findIndex((topic) => topic.blocked)),
   copyRecovery: () => {
     if (model.pending && !model.pending.incomplete)
       return copyWorkspaceText(recoveryRefs(model.pending), 'Refs and tips')
@@ -1068,17 +1156,21 @@ const actions = {
   copyCheckedTip: () =>
     copyWorkspaceText(model.repositoryCheck?.tip, 'Commit ID'),
   checkRepository: () =>
-    run('Checking the current branch and tracked changes…', async () => {
-      if (!model.repo) return
-      const check = await api.checkRepository()
-      if (model.page !== 'workspace') await page('workspace')
-      else content.scrollTop = 0
-      model.repo.branch = shortBranch(check.branch)
-      if (check.expired) model.review = null
-      historyWorkspace.checkHead(check.branch, check.tip)
-      model.repositoryCheck = { ...check, time: new Date() }
-      announce('Repository checks passed on ' + model.repo.branch)
-    }),
+    run(
+      'Checking the current branch and tracked changes…',
+      async () => {
+        if (!model.repo) return
+        const check = await api.checkRepository()
+        if (model.page !== 'workspace') await page('workspace')
+        else content.scrollTop = 0
+        model.repo.branch = shortBranch(check.branch)
+        if (check.expired) model.review = null
+        historyWorkspace.checkHead(check.branch, check.tip)
+        model.repositoryCheck = { ...check, time: new Date() }
+        announce('Repository checks passed on ' + model.repo.branch)
+      },
+      { checking: true },
+    ),
   workspace: () => run('Opening overview…', () => page('workspace')),
   history: () => run('Reading local history…', () => page('history')),
   historyAt: (index) =>
@@ -1141,6 +1233,10 @@ const actions = {
   revealDraft: () =>
     run('Locating the recovery copy…', () => api.revealDraft()),
   restoreWork: () => restoreWork(false),
+  viewCurrentDraft: () => {
+    const draft = draftSnapshot()
+    if (draft) draftPreview.show(draft, 'Current draft')
+  },
   viewDraft: async () => {
     let draft
     await run('Reading saved draft…', async () => {
@@ -1182,6 +1278,8 @@ const actions = {
     run('Closing repository…', () => selectRepository('closeRepository')),
   repositories: showRepositories,
   pinRecent: togglePin,
+  editRecentLabel,
+  cancelLabel: () => labelDialog.close(),
   forgetRecent: (index) =>
     run('Updating recent repositories…', async () => {
       const result = await api.forgetRecent(model.recent[index].dir)
@@ -1224,6 +1322,12 @@ const actions = {
       { focusDiff: true },
     ),
   clearBackups: backupList.clear,
+  backupFilters: backupList.toggleFilters,
+  showPinnedBackup: backupList.showPin,
+  showBackupSource: () =>
+    backupList.locate({ ref: model.reversal.backup, tip: model.reversal.tip }),
+  showPendingBackup: () => showBackup(model.pending),
+  showSignedBackup: () => showBackup(model.result),
   pinBackup: backupList.pin,
   unpinBackup: () => backupList.pin(),
   inspectBackup: backupList.inspect,
@@ -1364,8 +1468,10 @@ document.addEventListener('click', (event) => {
   if (model.busy) return
   if (
     repositories.open &&
-    event.target.closest('button') &&
-    !event.target.closest('[data-action=pinRecent]')
+    event.target.closest('#repositories button') &&
+    !event.target.closest(
+      '[data-action=pinRecent], [data-action=editRecentLabel]',
+    )
   )
     repositories.close()
   if (model.page === 'history' && historyWorkspace.click(event)) return
@@ -1413,7 +1519,8 @@ document.addEventListener('input', (event) => {
       event.target.closest('#repositories, .welcome-recent'),
       event.target.value,
     )
-  if (event.target.id === 'backupQuery') return backupList.update()
+  if (event.target.matches('#backupQuery,#backupFrom,#backupThrough'))
+    return backupList.update()
   if (event.target.id === 'guideQuery') return filterGuide(event.target.value)
   if (model.page === 'history') historyWorkspace.input(event.target)
   if (event.target.form?.id === 'profileForm' && event.target.name) {
@@ -1423,7 +1530,8 @@ document.addEventListener('input', (event) => {
   }
 })
 document.addEventListener('change', (event) => {
-  if (event.target.id === 'currentBackups') return backupList.update()
+  if (event.target.matches('#currentBackups,#latestBackup'))
+    return backupList.update()
   if (model.page === 'history') historyWorkspace.change(event.target)
   if (event.target.id === 'identityPicker' && event.target.value !== '')
     return chooseIdentity(Number(event.target.value))
@@ -1527,6 +1635,7 @@ api.onUpdate((update) => {
     })
   if (model.busy) return
   updateNotice()
+  if (model.page === 'settings') refreshSettingsPolicy(previous)
   const status = document.querySelector('#updateStatus')
   if (status) {
     if (previous?.channel !== update.channel) {
@@ -1579,6 +1688,10 @@ document.addEventListener(
 )
 document.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (!model.busy && model.page === 'backups' && backupList.key(event)) {
+    event.preventDefault()
+    return
+  }
   if (!model.busy && model.page === 'history' && historyWorkspace.key(event)) {
     event.preventDefault()
     return
@@ -1602,19 +1715,8 @@ document.addEventListener('keydown', (event) => {
     assignShortcut(recording, '')
     return
   }
-  if (
-    event.altKey ||
-    !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
-  )
-    return
-  const key =
-    event.code === 'Comma'
-      ? ','
-      : event.code.startsWith('Digit')
-        ? event.code.slice(5)
-        : event.key.toUpperCase()
-  if (!/^[A-Z0-9,]$/.test(key)) return
-  const combination = (event.shiftKey ? 'Shift+' : '') + key
+  const combination = shortcutCombination(event)
+  if (!combination) return
   const bound = shortcutOwner(combination)
   if (!bound && !recording && combination === 'F') {
     const query = content.querySelector(

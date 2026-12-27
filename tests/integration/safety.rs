@@ -230,7 +230,9 @@ fn submodule_untracked_files_are_ignored_but_tracked_changes_are_rejected() {
                 .git_at(&sub, ["add", "tracked.txt"])
                 .checked("stage submodule change");
         }
-        assert_refused(&context.apply().run(), "worktree or index changes");
+        let result = context.apply().run();
+        assert_refused(&result, "worktree or index changes");
+        assert_refused(&result, r#"Unstaged modification · "sub""#);
         context.assert_unpublished(&tip);
         assert_eq!(context.all_objects(), objects);
     }
@@ -307,6 +309,104 @@ fn signing_and_ref_transaction_failures_never_move_the_branch() {
     );
     context.assert_unpublished(&old_tip);
     fs::remove_file(branch_lock).expect("remove branch lock");
+}
+
+#[test]
+fn tracked_changes_explain_both_sides_of_the_index_without_writing() {
+    let context = TestContext::configured("author");
+    let repo = &context.repository;
+    for name in ["old name.txt", "both.txt", "gone.txt", "missing.txt"] {
+        fs::write(repo.join(name), name).unwrap();
+    }
+    context.git_ok(["add", "--all"]);
+    let tip = context.commit("tracked files", MATCHING, MATCHING);
+    context.git_ok(["mv", "old name.txt", "new name.txt"]);
+    fs::write(repo.join("both.txt"), "staged version").unwrap();
+    fs::write(repo.join("added.txt"), "new file").unwrap();
+    fs::remove_file(repo.join("gone.txt")).unwrap();
+    context.git_ok(["add", "--all"]);
+    fs::write(repo.join("both.txt"), "worktree version").unwrap();
+    fs::write(repo.join("new name.txt"), "edited after rename").unwrap();
+    fs::remove_file(repo.join("missing.txt")).unwrap();
+    fs::write(repo.join("untracked.txt"), "ignored").unwrap();
+
+    let objects = context.all_objects();
+    let index = fs::read(repo.join(".git/index")).unwrap();
+    let trace = context.root.join("tracked-changes.trace");
+    for mut command in [context.preview(), context.apply()] {
+        let result = command.env("GIT_TRACE", &trace).run();
+        assert_refused(
+            &result,
+            "worktree or index changes; commit or stash them first",
+        );
+        assert!(result.stdout.is_empty());
+        let error = std::str::from_utf8(&result.stderr).unwrap();
+        let details: Vec<_> = error.lines().skip(1).collect();
+        let expected = [
+            r#"Staged addition · "added.txt""#,
+            r#"Staged and unstaged modifications · "both.txt""#,
+            r#"Staged deletion · "gone.txt""#,
+            r#"Unstaged deletion · "missing.txt""#,
+            r#"Staged rename, unstaged modification · "old name.txt" → "new name.txt""#,
+        ];
+        assert_eq!(details.len(), expected.len(), "{error}");
+        for line in expected {
+            assert!(details.contains(&line), "{error}");
+        }
+        context.assert_unpublished(&tip);
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        assert_eq!(context.all_objects(), objects);
+    }
+    let log = fs::read_to_string(trace).unwrap();
+    assert_eq!(log.matches(" status ").count(), 2, "{log}");
+}
+
+#[test]
+fn tracked_changes_identify_unmerged_paths_without_a_pending_operation() {
+    let context = TestContext::configured("author");
+    let commit = |content| {
+        fs::write(context.repository.join("conflict.txt"), content).unwrap();
+        context.git_ok(["add", "conflict.txt"]);
+        context.commit(content, MATCHING, MATCHING)
+    };
+    commit("base");
+    context.git_ok(["switch", "-c", "side"]);
+    commit("theirs");
+    context.git_ok(["switch", "main"]);
+    let tip = commit("ours");
+    // A squash merge leaves conflicts in the index without a MERGE_HEAD.
+    let merge = context
+        .git(["merge", "--squash", "side"])
+        .env("GIT_COMMITTER_NAME", MATCH_NAME)
+        .env("GIT_COMMITTER_EMAIL", MATCH_EMAIL)
+        .run();
+    assert_eq!(merge.status.code(), Some(1), "{merge:?}");
+    assert_refused(
+        &context.preview().run(),
+        r#"Unmerged (both modified) · "conflict.txt""#,
+    );
+    context.assert_unpublished(&tip);
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_changes_cannot_inject_another_status_line() {
+    let context = TestContext::configured("author");
+    let tip = context.commit("root", MATCHING, MATCHING);
+    context.git_ok(["config", "core.quotePath", "false"]);
+    let file = context
+        .repository
+        .join("a\" -> \"b\nM  fake\t\u{1b}\u{202e}");
+    fs::write(&file, "new").unwrap();
+    context.git_ok(["add", "--all"]);
+    let result = context.preview().run();
+    assert_refused(&result, "worktree or index changes");
+    let error = std::str::from_utf8(&result.stderr).unwrap();
+    assert_eq!(
+        error.lines().skip(1).collect::<Vec<_>>(),
+        [r#"Staged addition · "a\" -> \"b\nM\x20\x20fake\t\x1b\xe2\x80\xae""#]
+    );
+    context.assert_unpublished(&tip);
 }
 
 #[test]

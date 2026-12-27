@@ -13,6 +13,7 @@ const events = new Set([
   'clearRecent',
   'forgetRecent',
   'pinRecent',
+  'labelRecent',
   'keys',
   'discover',
   'testSign',

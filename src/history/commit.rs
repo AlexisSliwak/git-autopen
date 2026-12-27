@@ -21,6 +21,7 @@ struct HeaderBlock<'a> {
 /// incomplete identity or unknown signature must not hide the rest of a DAG.
 /// These strings never serve as the source bytes for a rewrite.
 pub(crate) fn display_fields(oid: &str, raw: &[u8], truncated: bool, detail: bool) -> Vec<String> {
+    const IDENTITY_LIMIT: usize = 1024;
     fn display(bytes: &[u8], max: usize) -> String {
         String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).replace('\0', "�")
     }
@@ -32,6 +33,8 @@ pub(crate) fn display_fields(oid: &str, raw: &[u8], truncated: bool, detail: boo
     let mut flags = Vec::new();
     let mut parents = Vec::new();
     let mut identities = [false; 2];
+    let mut clipped = truncated;
+    let mut lossy = false;
     for line in headers.split(|byte| *byte == b'\n') {
         let Some(space) = line.iter().position(|byte| *byte == b' ') else {
             continue;
@@ -45,13 +48,21 @@ pub(crate) fn display_fields(oid: &str, raw: &[u8], truncated: bool, detail: boo
             b"author" | b"committer" => {
                 let slot = usize::from(name == b"committer");
                 let index = 3 + 3 * slot;
+                // Partial or substituted text must not become an exact
+                // identity suggestion or an unqualified match in the UI.
+                lossy |= value.contains(&0) || std::str::from_utf8(value).is_err();
                 if let Ok((name, email)) = parse_identity(value, "identity") {
                     identities[slot] = true;
-                    fields[index] = display(name, 1024);
-                    fields[index + 1] = display(email, 1024);
-                    fields[index + 2] = display(&value[name.len() + email.len() + 4..], 40);
+                    let date = &value[name.len() + email.len() + 4..];
+                    clipped |= name.len() > IDENTITY_LIMIT
+                        || email.len() > IDENTITY_LIMIT
+                        || date.len() > 40;
+                    fields[index] = display(name, IDENTITY_LIMIT);
+                    fields[index + 1] = display(email, IDENTITY_LIMIT);
+                    fields[index + 2] = display(date, 40);
                 } else {
-                    fields[index] = display(value, 1024);
+                    clipped |= value.len() > IDENTITY_LIMIT;
+                    fields[index] = display(value, IDENTITY_LIMIT);
                     flags.push("malformed");
                 }
             }
@@ -79,10 +90,10 @@ pub(crate) fn display_fields(oid: &str, raw: &[u8], truncated: bool, detail: boo
     if fields[2].is_empty() || identities.contains(&false) {
         flags.push("malformed");
     }
-    if truncated {
+    if clipped {
         flags.push("truncated");
     }
-    if message.contains(&0) || std::str::from_utf8(message).is_err() {
+    if lossy || message.contains(&0) || std::str::from_utf8(message).is_err() {
         flags.push("lossy");
     }
     if !fields[10].is_empty()
@@ -739,6 +750,36 @@ fn parse_oid_for_lookup(value: &[u8], label: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displayed_identities_flag_clipping_and_invalid_text_before_matching() {
+        let oid = "a".repeat(40);
+        for detail in [false, true] {
+            for (size, expected) in [(1024, ""), (1025, "truncated")] {
+                let long = "x".repeat(size);
+                for (author, committer) in [
+                    (format!("{long} <a@b>"), "Other <x@y>".into()),
+                    ("Other <x@y>".into(), format!("Name <{long}>")),
+                ] {
+                    let raw = format!(
+                        "tree {oid}\nauthor {author} 1 +0000\ncommitter {committer} 2 +0000\n\nmessage"
+                    );
+                    let row = display_fields(&oid, raw.as_bytes(), false, detail);
+                    assert_eq!(row[11], expected);
+                    assert!(row[3].len() <= 1024 && row[7].len() <= 1024);
+                }
+            }
+            let mut raw = format!(
+                "tree {oid}\nauthor Name <a@b> 1 +0000\ncommitter Other <x@y> 2 +0000\n\nmessage"
+            )
+            .into_bytes();
+            let letter = raw.iter().position(|byte| *byte == b'N').unwrap();
+            for byte in [0, 0xff] {
+                raw[letter] = byte;
+                assert_eq!(display_fields(&oid, &raw, false, detail)[11], "lossy");
+            }
+        }
+    }
     use std::path::PathBuf;
 
     const TREE: &str = "1111111111111111111111111111111111111111";

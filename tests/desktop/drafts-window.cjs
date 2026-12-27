@@ -2,6 +2,111 @@ const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
+const { clipboard } = require('electron')
+
+const unused = 'x'.repeat(4095) + '📖 A private <note> in part two'
+
+async function inspectOverrides(
+  { js, click, fill, expect, screenshot },
+  history,
+) {
+  const key = (key, modifiers = {}) =>
+    js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({ key, ...modifiers, bubbles: true, cancelable: true })}))`,
+    )
+  const status = (label) =>
+    expect(
+      `document.querySelector('.draft-pager').textContent.includes(${JSON.stringify(label)})`,
+    )
+  const query = '#draftQuery'
+  await js('document.querySelector("[data-draft-step]").focus()')
+  await key(
+    'f',
+    process.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true },
+  )
+  await expect('document.activeElement.id==="draftQuery"')
+  const first = history.overrides[0][0]
+  await fill(query, first.toUpperCase())
+  await status('Match 1 of 1 · Override 1 of 2')
+  assert.equal(
+    await js('document.querySelector("#draftPreview mark").textContent'),
+    first,
+  )
+  await fill(query, ':')
+  await status('Match 1 of 2')
+  await key('Enter')
+  await status('Match 2 of 2 · Override 2 of 2')
+  await key('Enter', { shiftKey: true })
+  await status('Match 1 of 2 · Override 1 of 2')
+  await key('Enter', { isComposing: true })
+  await status('Match 1 of 2')
+  await fill(query, '<NOTE>')
+  await status('Match 1 of 1')
+  await expect(
+    'document.querySelector("#draftPreview mark")?.textContent==="<note>"',
+  )
+  assert.ok(await js('!document.querySelector("#draftPreview note")'))
+  const copy = '[aria-label="Copy unused paragraph"]'
+  const part = () =>
+    js(`document.querySelector('${copy}').previousElementSibling.textContent`)
+  assert.equal(await part(), unused.slice(4095))
+  assert.ok(
+    await js(`['#draftPreview','.draft-details','.draft-filter','.draft-parts'].every(selector => {
+    const el = document.querySelector(selector)
+    return el.scrollWidth <= el.clientWidth + 1
+  })`),
+  )
+  await screenshot('draft-override-match')
+  await click('[aria-label="Previous part of unused paragraph"]')
+  assert.equal(await part(), unused.slice(0, 4095))
+  await click('[aria-label="Next part of unused paragraph"]')
+  assert.equal(await part(), unused.slice(4095))
+
+  // Exercise the real preload and IPC with the fixture's clipboard isolated.
+  const write = clipboard.writeText
+  try {
+    let copied
+    clipboard.writeText = async (value) => {
+      copied = value
+    }
+    await js('document.querySelector("#draftQuery").setSelectionRange(1, 5)')
+    await click(copy)
+    await expect(
+      'document.querySelector(".draft-copy-status").textContent==="Copied to clipboard."',
+    )
+    assert.equal(copied, unused)
+    assert.deepEqual(
+      await js(
+        '[document.activeElement.id,document.activeElement.selectionStart,document.activeElement.selectionEnd]',
+      ),
+      ['draftQuery', 1, 5],
+    )
+    clipboard.writeText = async () => {
+      throw new Error('Clipboard unavailable')
+    }
+    await click(copy)
+    await expect(
+      'document.querySelector(".draft-copy-status").textContent.includes("Clipboard unavailable")',
+    )
+  } finally {
+    clipboard.writeText = write
+  }
+
+  await fill(query, '[no matches].*')
+  await status('No matching overrides')
+  assert.ok(
+    await js(
+      '!document.querySelector("[data-draft-copy], [data-draft-step]:enabled")',
+    ),
+  )
+  await key('Escape')
+  await status('Override 1 of 2')
+  await expect(
+    'document.activeElement.id==="draftQuery" && !document.activeElement.value',
+  )
+  await click('[data-draft-group]')
+  await status('Group settings · 2 overrides')
+}
 
 async function exercise({
   stage,
@@ -55,6 +160,10 @@ async function exercise({
     await text('Recover draft')
     const saved = await js('window.autopen.readDraft()')
     assert.equal(saved.history.overrides[1][1].message, 'WIP: ')
+    assert.equal(saved.history.overrides[0][1].textByMode.append, unused)
+    const file = path.join(data, await draftFile())
+    const original = await fs.readFile(file)
+    await js('document.querySelector("[data-action=viewDraft]").focus()')
     await click(button('viewDraft'))
     await expect('document.querySelector("#draftPreview").open')
     await click('#draftPreview [data-draft-step="-1"]')
@@ -66,9 +175,23 @@ async function exercise({
         'document.querySelector("#draftPreview").innerText.includes("WIP:")',
       ),
     )
+    await inspectOverrides(
+      { js, click, fill, expect, screenshot },
+      saved.history,
+    )
     await click('[data-draft-close]')
     await expect('!document.querySelector("#draftPreview").open')
+    await expect(
+      '!document.querySelector("#draftPreview").childElementCount && document.activeElement.dataset.action==="viewDraft"',
+    )
     assert.deepEqual(await js('window.autopen.readDraft()'), saved)
+    assert.deepEqual(await fs.readFile(file), original)
+    assert.match(
+      await js(
+        'window.autopen.applyEdits().then(()=>"unexpected", e=>e.message)',
+      ),
+      /fresh edit preview/,
+    )
     await click(button('discardRecovery'))
     await waitFor(async () => !(await draftFile()))
     await assert.rejects(fs.stat(interrupted), { code: 'ENOENT' })
@@ -295,9 +418,25 @@ async function exercise({
     await select('#edit-scope', latest)
     await text('Changing a field here creates an individual override.')
     await fill('#edit-message', 'New: ')
+    await select('#edit-mode', 'append')
+    await fill('#edit-message', unused)
+    await select('#edit-mode', 'prefix')
+    await expect('document.querySelector("#edit-message").value==="New: "')
     await select('#edit-scope', earlier)
     await text('Changing a field here creates an individual override.')
     await fill('#edit-message', 'WIP: ')
+    await click('[data-page=workspace]')
+    await text('View current draft')
+    await click(button('viewCurrentDraft'))
+    await expect(
+      'document.querySelector("#draftPreviewTitle")?.textContent==="Current draft"',
+    )
+    await fill('#draftQuery', 'wip:')
+    await expect(
+      'document.querySelector("#draftPreview mark")?.textContent==="WIP:"',
+    )
+    await click('[data-draft-close]')
+    await expect('!document.querySelector("#draftPreview").open')
     await click('[data-page=guide]')
     await text('Export draft')
     await click(button('exportDraft'))

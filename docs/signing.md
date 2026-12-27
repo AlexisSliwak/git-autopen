@@ -9,9 +9,24 @@ Open a trusted repository and choose **Signing profile**. The app prepares a dra
 5. Choose **Save signing profile**. A saved profile is shared across worktrees of this repository. A new signing profile does not enable automatic signing of future commits.
 6. Select commits in [History](history.md) or run a branch-wide preview. **Verify** in Details checks a signature against your saved key. A signature badge by itself only indicates that the commit contains a signature header.
 
+**Inspect matches** separates the loaded commits into **Author only**, **Committer only** and **Both roles**, with up to three examples per group. Compare the rules and choose **Use this rule** to change your draft. If no commit matches, **Compare similar identities** can reveal differences in spelling or capitalization. Matching for signing always requires the exact name and email.
+
+**Search keys** lists keys across both methods. Narrow the results by availability, source, Git default or an email on an OpenPGP key. Filters appear when they can narrow the list. If a fingerprint matches another usable local key, you can select it explicitly. Compare the full value with a trusted copy before testing it.
+
 If the profile changed in another worktree or channel, compare the saved identity and key with your edits. **Keep my edits** leaves the draft open for review. Select a trusted local signer again if the previous selection belonged to the old profile. **Reload profile** asks before discarding your changes and reads the current values from Git.
 
 If a save was interrupted, Git Autopen checks the repository configuration. If the app cannot confirm the result, export your draft from **Overview → Export draft** and review the saved profile and key before retrying.
+
+## Review a branch before signing
+
+After **Preview history signing**, choose **Inspect commits**. Filter by action or start typing the original commit ID. The list shows parent commits first, with 50 entries per page. Select a row to check the author, committer and message. Copy one ID or the IDs on this page. After signing, **Inspect original commits** still refers to the old IDs.
+
+- **First signature** signs a matching unsigned commit.
+- **Replace signature** replaces a signature that did not verify with the selected key. It may still be valid with another key. **Inspect replacements** opens this list directly. Cancel to keep those signatures.
+- **Re-sign** renews a verified signature because a parent ID changes.
+- **Recreate only** updates parent IDs in an unsigned commit outside the matching identity.
+
+Search covers the first 10,000 entries per action. Totals and the check at Apply cover the whole plan, including IDs beyond this limit. Changing a filter leaves the plan intact. If a signing decision changes, review a new preview before applying.
 
 ## OpenPGP
 

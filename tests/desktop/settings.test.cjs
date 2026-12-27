@@ -181,6 +181,10 @@ test('remapped and unassigned shortcuts persist while reserved, duplicate and un
   await assert.rejects(store.change('shortcut', 'apply', 'G'))
   const next = await reopen(file)
   const view = next.view(null)
+  assert.deepEqual(view.defaultGlobal, defaults)
+  assert.equal(Object.hasOwn(next.data, 'defaultGlobal'), false)
+  view.defaultGlobal.shortcuts.pick = 'P'
+  assert.equal(next.view(null).defaultGlobal.shortcuts.pick, 'O')
   assert.equal(view.defaultShortcuts.preview, 'Shift+P')
   assert.equal(view.defaultShortcuts.pick, 'O')
   assert.equal(Object.hasOwn(next.data, 'defaultShortcuts'), false)

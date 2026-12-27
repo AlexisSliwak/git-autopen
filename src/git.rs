@@ -328,16 +328,19 @@ impl Git {
                 "--no-optional-locks",
                 "status",
                 "--porcelain=v1",
+                "-z",
                 "--untracked-files=no",
                 "--ignore-submodules=untracked",
             ])?;
             check_status(&status, "could not inspect the worktree")?;
             if !status.stdout.is_empty() {
-                return Err(
+                // The status bytes alone block rewriting, even if the details are malformed.
+                let details = tracked_changes(&status.stdout)
+                    .unwrap_or_else(|| "Check git status for details.".into());
+                return Err(format!(
                     "refusing to rewrite with tracked worktree or index changes; commit or stash \
-                     them first"
-                        .to_owned(),
-                );
+                     them first\n{details}"
+                ));
             }
         }
 
@@ -456,6 +459,74 @@ impl Git {
     fn capture_with_input(&self, args: &[&str], input: &[u8]) -> Result<Output, String> {
         crate::process::capture_with_input(self.command().args(args), input, "Git")
     }
+}
+
+fn tracked_changes(output: &[u8]) -> Option<String> {
+    const MAX_CHANGES: usize = 6;
+
+    fn kind(code: u8) -> Option<&'static str> {
+        match code {
+            b'M' => Some("modification"),
+            b'A' => Some("addition"),
+            b'D' => Some("deletion"),
+            b'T' => Some("type change"),
+            b'R' => Some("rename"),
+            b'C' => Some("copy"),
+            _ => None,
+        }
+    }
+
+    let mut fields = output.strip_suffix(b"\0")?.split(|byte| *byte == 0);
+    let mut lines = Vec::new();
+    while let Some(record) = fields.next() {
+        if lines.len() == MAX_CHANGES {
+            lines.push("More tracked changes omitted. See git status for the full list.".into());
+            break;
+        }
+        let (code, path) = record.split_first_chunk::<2>()?;
+        let label = match code {
+            b"DD" => "Unmerged (both deleted)".into(),
+            b"AU" => "Unmerged (added by us)".into(),
+            b"UD" => "Unmerged (deleted by them)".into(),
+            b"UA" => "Unmerged (added by them)".into(),
+            b"DU" => "Unmerged (deleted by us)".into(),
+            b"AA" => "Unmerged (both added)".into(),
+            b"UU" => "Unmerged (both modified)".into(),
+            b"MM" => "Staged and unstaged modifications".into(),
+            [b' ', y] => format!("Unstaged {}", kind(*y)?),
+            [x, b' '] => format!("Staged {}", kind(*x)?),
+            [x, y] => format!("Staged {}, unstaged {}", kind(*x)?, kind(*y)?),
+        };
+        let path = quoted_status_path(path.strip_prefix(b" ")?)?;
+        // Porcelain v1 -z puts the destination first, with a separate source field.
+        let paths = if code.contains(&b'R') || code.contains(&b'C') {
+            format!("{} → {path}", quoted_status_path(fields.next()?)?)
+        } else {
+            path
+        };
+        lines.push(format!("{label} · {paths}"));
+    }
+    Some(lines.join("\n"))
+}
+
+fn quoted_status_path(path: &[u8]) -> Option<String> {
+    // Escape raw bytes so controls, invalid UTF-8 and bidi text cannot mimic
+    // another entry. Keep both ends of long names, including the extension.
+    const EDGE: usize = 32;
+    if path.is_empty() {
+        return None;
+    }
+    let quoted = if path.len() > 2 * EDGE {
+        format!(
+            "\"{}…{}\" (shortened)",
+            path[..EDGE].escape_ascii(),
+            path[path.len() - EDGE..].escape_ascii()
+        )
+    } else {
+        format!("\"{}\"", path.escape_ascii())
+    };
+    // History notices collapse repeated spaces, which can hide a different file.
+    Some(quoted.replace("  ", r"\x20\x20"))
 }
 
 struct RepositoryState {
@@ -687,6 +758,76 @@ mod tests {
         assert!(validate_oid(&"B".repeat(64)).is_ok());
         assert!(validate_oid("deadbeef").is_err());
         assert!(validate_oid(&"z".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn tracked_changes_keep_path_bytes_distinct_from_status_and_separators() {
+        let changes =
+            tracked_changes(b"C  to\xff\0M  from\\xff\0 R new\0old -> name\0T  file\0 A pending\0")
+                .unwrap();
+        assert_eq!(
+            changes.lines().collect::<Vec<_>>(),
+            [
+                r#"Staged copy · "M\x20\x20from\\xff" → "to\xff""#,
+                r#"Unstaged rename · "old -> name" → "new""#,
+                r#"Staged type change · "file""#,
+                r#"Unstaged addition · "pending""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn tracked_changes_treat_conflicts_as_one_unmerged_entry() {
+        for (code, reason) in [
+            ("DD", "both deleted"),
+            ("AU", "added by us"),
+            ("UD", "deleted by them"),
+            ("UA", "added by them"),
+            ("DU", "deleted by us"),
+            ("AA", "both added"),
+            ("UU", "both modified"),
+        ] {
+            assert_eq!(
+                tracked_changes(format!("{code} file\0").as_bytes()).unwrap(),
+                format!(r#"Unmerged ({reason}) · "file""#)
+            );
+        }
+    }
+
+    #[test]
+    fn tracked_changes_bound_records_and_show_both_ends_of_long_paths() {
+        let exact = "a".repeat(64);
+        let six = format!(" M {exact}\0").repeat(6);
+        assert_eq!(
+            tracked_changes(six.as_bytes()).unwrap(),
+            vec![format!("Unstaged modification · \"{exact}\""); 6].join("\n")
+        );
+        let path = format!("start{}.txt", "\x1b".repeat(4096));
+        let many = format!("R  {path}\0{path}\0").repeat(6) + " D hidden.txt\0";
+        let report = tracked_changes(many.as_bytes()).unwrap();
+        assert!(report.len() < 4096);
+        assert_eq!(report.lines().count(), 7);
+        assert_eq!(report.matches("\"start").count(), 12);
+        assert_eq!(report.matches(".txt\" (shortened)").count(), 12);
+        assert!(report.contains("More tracked changes omitted"));
+        assert!(!report.contains("hidden.txt"));
+    }
+
+    #[test]
+    fn tracked_changes_do_not_echo_malformed_porcelain() {
+        for invalid in [
+            b" M unterminated".as_slice(),
+            b"\0",
+            b"M\0",
+            b" M \0",
+            b" Mxfile\0",
+            b"?? untracked\0",
+            b"M  valid\0\x1bX fake\0",
+            b"R  missing-source\0",
+            b"C  empty-source\0\0",
+        ] {
+            assert!(tracked_changes(invalid).is_none(), "{invalid:?}");
+        }
     }
 
     #[test]

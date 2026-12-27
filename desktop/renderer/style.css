@@ -541,8 +541,25 @@ main {
 .recent-entry .icon-button {
   flex: none;
 }
-.recent-entry .icon-button:not(.recent-pin):hover {
+.recent-entry [data-action='forgetRecent']:hover {
   color: var(--red);
+}
+#labelPath {
+  display: block;
+  padding: 10px 12px;
+  margin-bottom: 18px;
+  border-radius: 7px;
+  background: var(--inset);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#labelDialog #labelHelp {
+  font-size: 12px;
+}
+.recent-entry [data-action='editRecentLabel']:hover {
+  color: var(--accent);
+  background: var(--accent-wash);
 }
 #repositories .recent-btn,
 .welcome-recent .recent-btn {
@@ -664,7 +681,7 @@ body.rail-hidden {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 6px;
   margin-right: -10px;
 }
 .welcome-body .hero {
@@ -931,6 +948,24 @@ body.rail-hidden {
 .notice span {
   min-width: 0;
 }
+.notice.issue {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.issue-tools {
+  grid-column: 2;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.issue-tools button {
+  margin: 0;
+}
+.notice.issue > span {
+  max-height: 28vh;
+  overflow: auto;
+  user-select: text;
+}
 .notice.recovery-notice {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -1118,7 +1153,41 @@ input.mono {
   height: 15px;
   padding: 0;
 }
+#backupFilters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px 15px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 12px 21px;
+  border-bottom: 1px solid var(--edge);
+}
+#backupFilters label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+}
+#backupFilters input[type='date'] {
+  margin: 0;
+  width: auto;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.reversal-notice .actions {
+  flex-shrink: 0;
+  margin: 0 0 0 auto;
+  gap: 5px;
+}
+.reversal-notice .actions button {
+  margin: 0;
+}
+.backup-item:focus-within {
+  box-shadow: inset 3px 0 var(--accent);
+}
 .backup-count {
+  flex-wrap: wrap;
   min-height: 42px;
   background: var(--inset);
   padding: 6px 22px;
@@ -1171,8 +1240,10 @@ input.mono {
   background: var(--accent-wash);
   overflow-wrap: anywhere;
 }
+.backup-pin span {
+  margin-right: auto;
+}
 .backup-pin button {
-  margin-left: auto;
   flex: none;
 }
 .backup-pin .glyph {
@@ -1473,6 +1544,15 @@ dialog .actions {
   }
 }
 @media (max-width: 900px) {
+  .welcome-tools {
+    gap: 2px;
+  }
+  .welcome-tools .button {
+    padding-inline: 6px;
+  }
+  .welcome-tools [data-action='findActions'] span {
+    display: none;
+  }
   .welcome {
     grid-template-columns: 38% minmax(0, 1fr);
   }

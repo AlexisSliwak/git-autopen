@@ -1,5 +1,35 @@
 const { strict: assert } = require('node:assert')
 
+async function afterDownloadFailure({
+  js,
+  click,
+  expect,
+  text,
+  fits,
+  screenshot,
+}) {
+  await text('View download failures')
+  await fits()
+  await screenshot('update-failure')
+  await click('[data-update-failure=download]')
+  await expect('document.activeElement.id === "diagnosticAction"')
+  assert.deepEqual(
+    await js(
+      '[document.querySelector("#diagnosticAction").value, document.querySelector("#diagnosticOutcome").value, document.querySelector("#diagnosticLaunch").checked]',
+    ),
+    ['download', 'failed', true],
+  )
+  await text('No later events for this action.')
+  assert.ok(await js('!document.querySelector("[data-action=allOutcomes]")'))
+  assert.match(
+    await js('document.querySelector(".diagnostic-log").textContent'),
+    /  download  failed$/,
+  )
+  await click('[data-section=updates]')
+  await text('did not match')
+  await text('Retry download')
+}
+
 async function exercise({
   js,
   click,
@@ -12,10 +42,10 @@ async function exercise({
 }) {
   const settled = () =>
     expect('document.querySelector("main").getAttribute("aria-busy")==="false"')
-  const key = (key, modifier = false) =>
+  const key = (key, modifier = false, shift = false) =>
     js(
       `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
-      key: ${JSON.stringify(key)}, bubbles:true, cancelable:true,
+      key: ${JSON.stringify(key)}, bubbles:true, cancelable:true, shiftKey:${shift},
       ${process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'}: ${modifier}
     }))`,
     )
@@ -34,6 +64,12 @@ async function exercise({
   const before = await preferences()
 
   // The log already contains a failed transfer and a successful retry.
+  await find('this launch')
+  await key('Enter')
+  await expect(
+    'document.activeElement.id === "diagnosticLaunch" && !document.activeElement.checked',
+  )
+  await click('#diagnosticLaunch')
   await click('[data-failed-action=download]')
   await expect('document.activeElement.id === "diagnosticAction"')
   assert.deepEqual(
@@ -47,7 +83,27 @@ async function exercise({
     'document.querySelector("[data-action=copyLog]").getBoundingClientRect().bottom <= innerHeight',
   )
   await screenshot('latest-failure')
+  await text('Since the latest failure · 1 complete · 0 canceled')
+  await click('[data-action=refreshLog]')
+  await settled()
+  assert.ok(await js('document.querySelector("#diagnosticLaunch").checked'))
+  await click('[data-action=allOutcomes]')
+  await expect('document.activeElement.id === "diagnosticOutcome"')
+  const log = 'document.querySelector(".diagnostic-log").textContent'
+  const attempts = await js(log)
+  assert.deepEqual(
+    attempts.split('\n').map((line) => line.split('  ').slice(1)),
+    [
+      ['download', 'complete'],
+      ['download', 'failed'],
+    ],
+  )
+  await click('[data-action=copyLog]')
+  await settled()
+  assert.equal(clipboardText(), attempts)
+  assert.ok(await js('document.querySelector("#diagnosticLaunch").checked'))
   await click('[data-action=clearLogFilters]')
+  assert.ok(await js('!document.querySelector("#diagnosticLaunch").checked'))
   assert.ok(await js('!document.querySelector("[data-failed-action]").hidden'))
   await select('diagnosticAction', 'download')
   assert.deepEqual(
@@ -57,7 +113,6 @@ async function exercise({
     ['All outcomes', 'Failed (1)', 'Canceled (0)', 'Complete (1)'],
   )
   await select('diagnosticOutcome', 'failed')
-  const log = 'document.querySelector(".diagnostic-log").textContent'
   const shown = await js(log)
   assert.match(shown, /download  failed/)
   assert.ok(
@@ -107,6 +162,10 @@ async function exercise({
   )
   await text('1 override')
   await fits()
+  assert.equal(
+    await js('document.querySelector(".settings-customized span").textContent'),
+    '5',
+  )
   await click('[data-action=showCustomized]')
   await expect(
     'document.activeElement.id==="settingsQuery" && document.activeElement.value==="customized"',
@@ -115,16 +174,94 @@ async function exercise({
     await js(
       '[...document.querySelectorAll("[data-setting-index] strong")].map(el=>el.textContent)',
     ),
-    ['Project · Interface density', 'Shortcut · Open repository'],
+    [
+      'Global · Interface density',
+      'Project · Interface density',
+      'Release channel',
+      'Update notifications',
+      'Shortcut · Open repository',
+    ],
   )
-  await text('Comfortable')
-  await text('Compact')
+  await text('Compact · Default Comfortable')
+  await text('Nightly · Default Stable')
+  await text('Off · Default On')
   await screenshot('settings-customized')
+  // A policy update can remove a result above the selected one. Go through
+  // the sandbox bridge without a foreground edit so only the push runs.
+  await js(`{
+    const last = document.querySelector('#settingsResults button:last-of-type')
+    last.focus()
+    getSelection().selectAllChildren(last.querySelector('strong'))
+  }`)
+  for (const [notify, index] of [
+    [true, 3],
+    [false, 4],
+  ]) {
+    await js(`window.autopen.preferences('global', 'notify', ${notify})`)
+    await expect(
+      `document.querySelector('.settings-customized span').textContent === '${index + 1}'`,
+    )
+    assert.equal(
+      await js('document.activeElement.dataset.settingIndex'),
+      String(index),
+    )
+    assert.equal(
+      await js('getSelection().toString()'),
+      'Shortcut · Open repository',
+    )
+  }
+  await js(
+    'getSelection().removeAllRanges();document.querySelector("#settingsQuery").focus()',
+  )
+  await key('Enter')
+  await expect(
+    'document.activeElement.matches("select[data-option=density][data-scope=global]")',
+  )
+  await find('customized project')
   await key('Enter')
   await expect(
     'document.activeElement.dataset.option === "density" && document.activeElement.dataset.scope === "project"',
   )
   await text('Overrides the global setting of Compact')
+  assert.deepEqual(await preferences(), before)
+
+  // Restoring one global value leaves even a matching explicit override in place.
+  await click('[data-restore-option=density][data-scope=global]')
+  await expect(
+    'document.activeElement.matches("select[data-option=density][data-scope=global]")',
+  )
+  await text('Matches global now')
+  const restored = await preferences()
+  assert.deepEqual(restored.global, {
+    ...before.global,
+    density: 'comfortable',
+  })
+  assert.deepEqual(restored.overrides, before.overrides)
+  assert.equal(
+    await js('document.querySelector(".settings-customized span").textContent'),
+    '4',
+  )
+  await click('[data-restore-option=density][data-scope=project]')
+  await expect(
+    'document.activeElement.matches("select[data-option=density][data-scope=project]")',
+  )
+  await text('Using global settings')
+  assert.deepEqual((await preferences()).overrides, {})
+  assert.ok(
+    await js('!document.querySelector("[data-restore-option=density]")'),
+  )
+  for (const [scope, value] of [
+    ['global', 'compact'],
+    ['project', 'comfortable'],
+  ]) {
+    await js(`{
+      const select = document.querySelector('select[data-option=density][data-scope=${scope}]')
+      select.value = '${value}'
+      select.dispatchEvent(new Event('change', {bubbles:true}))
+    }`)
+    await settled()
+    assert.equal((await preferences()).effective.density, value)
+  }
   assert.deepEqual(await preferences(), before)
 
   // Opening a search result only focuses the switch. No new consent,
@@ -148,6 +285,51 @@ async function exercise({
   assert.ok(await js('document.querySelector("#updateStatus details").open'))
 
   const primary = process.platform === 'darwin' ? 'Cmd+' : 'Ctrl+'
+  await find('find by key')
+  await key('Enter')
+  await expect(
+    'document.activeElement.id === "findShortcut" && document.activeElement.ariaPressed === "false"',
+  )
+  const listen = async () => {
+    await click('#findShortcut')
+    await expect(
+      'document.activeElement.id === "findShortcut" && document.activeElement.ariaPressed === "true"',
+    )
+  }
+  await listen()
+  await key('o', true)
+  await text('has no binding here')
+  await fits()
+  await screenshot('find-by-key')
+  await key('Escape')
+  await expect(
+    'document.activeElement.id === "findShortcut" && document.activeElement.ariaPressed === "false"',
+  )
+  await listen()
+  await js('document.querySelector("#shortcutFilter").focus()')
+  await expect(
+    'document.querySelector("#findShortcut").ariaPressed === "false"',
+  )
+  await select('shortcutFilter', 'customized')
+  await listen()
+  await key('P', true, true)
+  await expect(
+    'document.activeElement.dataset.binding === "preview" && document.activeElement.ariaPressed === "false"',
+  )
+  assert.equal(await js('document.querySelector("#shortcutFilter").value'), '')
+  await listen()
+  await key('f', true)
+  await expect('document.activeElement.dataset.builtin === "F"')
+  await listen()
+  await key('p', true)
+  await expect('document.activeElement.dataset.builtin === "P"')
+  await listen()
+  await key('k', true)
+  await expect(
+    'document.activeElement.dataset.binding === "pick" && document.activeElement.ariaPressed === "false"',
+  )
+  assert.ok(await js('!document.querySelector("dialog[open]")'))
+  assert.deepEqual(await preferences(), before)
   await find(primary + 'P')
   await key('Enter')
   await expect('document.activeElement.dataset.builtin === "P"')
@@ -284,4 +466,4 @@ async function duringCheck({ js, fill, expect, periodicCheck }) {
   )
 }
 
-module.exports = { exercise, duringCheck }
+module.exports = { exercise, duringCheck, afterDownloadFailure }

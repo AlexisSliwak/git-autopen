@@ -104,6 +104,13 @@
   width: 13px;
   height: 13px;
 }
+.patch-files .diff-hit-count {
+  color: var(--accent);
+  background: var(--accent-wash);
+  padding: 2px 5px;
+  border-radius: 5px;
+  font-variant-numeric: tabular-nums;
+}
 .diff-check {
   display: flex;
   align-items: center;
@@ -144,18 +151,42 @@
 .diff-search {
   flex: 1 1 150px;
   flex-wrap: wrap;
-  max-width: 480px;
+  max-width: 500px;
+  gap: 9px;
 }
 .diff-matches {
   flex-wrap: wrap;
+  min-width: 0;
 }
 .diff-matches .button.mini {
   font-size: 11px;
   padding-inline: 4px;
   color: var(--accent);
+  margin-left: 0;
+}
+.diff-matches [data-h='diff-search-files'] {
+  background: var(--accent-wash);
+  border-color: var(--accent-line);
 }
 .patch {
   position: relative;
+}
+.patch .code-line button {
+  flex: none;
+  min-width: 40px;
+  color: var(--dim);
+  font-size: 10px;
+  text-align: right;
+  user-select: none;
+  outline-offset: -2px;
+  border-radius: 3px;
+}
+.patch .code-line button:hover,
+.patch .code-line button:focus-visible {
+  color: var(--accent);
+  background: var(--accent-wash);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .patch .code-line.hunk {
   border-left: 3px solid transparent;
@@ -170,6 +201,11 @@
 }
 .patch .code-line.del mark {
   background: color-mix(in srgb, var(--red) 22%, transparent);
+}
+/* Keep the clipping notice out of text selection and patch searches. */
+.patch .code-line code[data-clipped]::after {
+  content: ' … [long line clipped]';
+  color: var(--muted);
 }
 .patch .code-line code strong {
   color: var(--field);
@@ -190,6 +226,9 @@
   grid-area: 1 / 1 / -1 / -1;
 }
 @container panel (max-width: 685px) {
+  .patch .code-line button {
+    min-width: 27px;
+  }
   .diff-body {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -222,6 +261,17 @@
   }
 }
 @container panel (max-width: 455px) {
+  .diff-tools > .button.mini {
+    padding-inline: 5px;
+    font-size: 11px;
+  }
+  .diff-tools > .button .glyph,
+  .patch-title > span:first-child .glyph {
+    display: none;
+  }
+  .patch-title > span:first-child {
+    min-width: min(100%, 72px);
+  }
   .diff-search {
     flex-basis: 100%;
   }

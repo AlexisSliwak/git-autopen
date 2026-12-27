@@ -370,6 +370,9 @@ class Controls {
     handle('pinRecent', (dir, pinned) =>
       this.session.pinRecent(win(), this.sessionRepository(), dir, pinned),
     )
+    handle('labelRecent', (dir, label) =>
+      this.session.labelRecent(win(), this.sessionRepository(), dir, label),
+    )
     handle('layout', async (data, history) => {
       this.session.layout = layout(data)
       this.session.rememberHistory(history)

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const history = require('../../desktop/history.cjs')
 const graph = require('../../desktop/renderer/graph.js')
 const signing = require('../../desktop/renderer/signing.js')
+const signingReview = require('../../desktop/renderer/signing-review.js')
 const diff = require('../../desktop/renderer/diff.js')
 const editor = require('../../desktop/renderer/editor.js')
 const {
@@ -12,6 +13,30 @@ const {
 const { defaults, decodePreferences } = require('../../desktop/preferences.cjs')
 
 const id = (n) => n.toString(16).padStart(40, '0')
+test('signing review limits each action independently and combines ID prefix and action filters', () => {
+  const bulk = Array.from({ length: 10_000 }, (_, i) => 'sign ' + id(i))
+  const tip = 'abc123'.padEnd(40, '0')
+  const tail = [...bulk, 'replace ' + tip, 'resign ' + id(10_001)]
+  const counts = { sign: 11_000, replace: 1, resign: 1, recreate: 0 }
+  const changes = history.signingChanges(tail, tip, counts)
+  assert.equal(changes.length, 10_002)
+  assert.throws(
+    () => history.signingChanges(tail.slice(1), tip, counts),
+    /Incomplete/,
+  )
+  assert.throws(
+    () => history.signingChanges([...tail, 'sign ' + id(10_000)], tip, counts),
+    /Invalid/,
+  )
+  assert.deepEqual(signingReview.filter(changes, 'replace', ' AbC1 '), [
+    { action: 'replace', id: tip },
+  ])
+  assert.deepEqual(signingReview.filter(changes, 'sign', 'abc'), [])
+  assert.deepEqual(signingReview.filter(changes, '', 'c123'), [])
+  assert.deepEqual(signingReview.filter(changes, '', id(10_001)), [
+    { action: 'resign', id: id(10_001) },
+  ])
+})
 const row = (n, ...parents) => ({
   id: id(n),
   parents: parents.map(id),

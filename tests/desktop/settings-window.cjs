@@ -328,13 +328,32 @@ function install(data, shell) {
         )
         await search(dir)
         await text('240+ commits')
-        await click('.repo-switch')
-        await click('#repositories ' + button('forgetRecent'))
-        await expect('!document.querySelector("#repositories").open')
-        assert.equal((await js('window.autopen.state()')).recent.length, 1)
-        await click('.repo-switch')
-        await click('#repositories ' + button('forgetRecent'))
-        await expect('!document.querySelector("#repositories").open')
+        // Assert outside the dialog stub. A thrown stub error travels through
+        // IPC and otherwise looks like the user canceled the removal.
+        const remove = async () => {
+          const before = dialogs.length
+          await click('.repo-switch')
+          await click('#repositories ' + button('forgetRecent'))
+          await expect('!document.querySelector("#repositories").open')
+          assert.equal(dialogs.length, before + 1)
+          const prompt = dialogs.at(-1)
+          assert.equal(prompt.title, 'Remove recent repository')
+          assert.equal(prompt.detail.split('\n\n')[0], dir)
+          assert.match(prompt.detail, /current folder will stay open/)
+          assert.match(prompt.detail, /removes the folder’s label and pin/)
+          assert.match(
+            prompt.detail,
+            /Repository files, profiles and recovery records stay in place\./,
+          )
+        }
+        const beforeRemoval = (await js('window.autopen.state()')).recent
+        assert.equal(beforeRemoval.length, 1)
+        await remove()
+        assert.deepEqual(
+          (await js('window.autopen.state()')).recent,
+          beforeRemoval,
+        )
+        await remove()
         await text('240+ commits')
         assert.deepEqual((await js('window.autopen.state()')).recent, [])
         const session = JSON.parse(
@@ -785,6 +804,15 @@ function install(data, shell) {
       await text('Clear recent list')
       await click(button('clearRecent'))
       await expect('!document.querySelector(".recent-btn")')
+      assert.equal(dialogs.at(-1).title, 'Clear recent repositories')
+      assert.match(
+        dialogs.at(-1).detail,
+        /clears recent folders, labels and pins/,
+      )
+      assert.match(
+        dialogs.at(-1).detail,
+        /Repository files and recovery records stay in place\./,
+      )
       await click('[data-page=workspace]')
       await text('Preview history')
       return
@@ -993,6 +1021,14 @@ function install(data, shell) {
     )
     await click(button('download'))
     await text('did not match')
+    await require('./qol-settings-window.cjs').afterDownloadFailure({
+      js,
+      click,
+      expect,
+      text,
+      fits,
+      screenshot,
+    })
     await click(button('download'))
     await text('is verified')
     await click(button('install'))

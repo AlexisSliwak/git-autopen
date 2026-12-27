@@ -51,6 +51,13 @@ function showCommitMenu(viewport, state, point, range, choose) {
       data.head !== focus && ['head', 'Go to HEAD', 'git-branch', 'H'],
     !!state.selectionView && ['showContext', 'Reveal in graph', 'git-branch'],
     !state.selectionView &&
+      !state.query &&
+      !!state.matches &&
+      state.matches.length < data.rows.length &&
+      (state.neighbors
+        ? ['matchOnly', 'Matches only', 'filter']
+        : ['showNeighbors', 'Show context', 'git-branch']),
+    !state.selectionView &&
       selected.size > 0 && [
         'selection',
         'Show selected commits',

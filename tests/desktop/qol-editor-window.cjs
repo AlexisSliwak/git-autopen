@@ -15,12 +15,74 @@ async function findHere(js, source, target) {
   )
 }
 
-async function batch({ js, click, fill, changed, expect, fits }) {
+async function composeSquash({ js, click, fill, changed, expect, fits, shot }) {
+  // The original four-commit range crosses a merge. Use its two newest
+  // commits for a valid squash and restore the range before returning.
+  const tail = await js(
+    '[...document.querySelector("#edit-scope").options].slice(3).map(option => option.value)',
+  )
+  assert.equal(tail.length, 2)
+  const toggleTail = async (size) => {
+    await click('[data-h=discardEdit]')
+    await expect('!document.querySelector("#editForm")')
+    for (const id of tail) await click(`[data-check="${id}"]`)
+    await click('.graph-footer [data-h=edit]')
+    await expect(
+      `document.querySelector("#edit-scope")?.options.length === ${size + 1}`,
+    )
+  }
+  await toggleTail(2)
+  await changed('#edit-operation', 'squash')
+  await expect('!document.querySelector(".structure-issue")')
+  await fill('#edit-groupMessage', '   ')
+  await click('#previewEdits')
+  await expect(
+    'document.activeElement.id === "edit-groupMessage" && !!document.querySelector("#editProblem").innerText',
+  )
+  await fill('#edit-groupMessage', '')
+  await click('#previewEdits')
+  await expect('!!document.querySelector("[data-h=editSquash]")')
+  const message = await js(
+    'document.querySelector(".squashed-text").textContent',
+  )
+  assert.match(
+    message,
+    /^Preserve loop points on export\n\nSnap timeline ticks.*\n\nKeep markers.*\n\nRefs: #148$/,
+  )
+  await shot('squash-preview')
+  await click('[data-h=editSquash]')
+  await expect(
+    'document.activeElement.id === "edit-groupMessage" && !document.querySelector("[data-h=applyEdit]")',
+  )
+  assert.equal(await js('document.activeElement.value'), message)
+  const edited = '\n<review> & 📝\n\n' + message
+  await fill('#edit-groupMessage', edited)
+  await click('#previewEdits')
+  await expect('!!document.querySelector(".squashed-text")')
+  assert.equal(
+    await js('document.querySelector(".squashed-text").textContent'),
+    edited,
+  )
+  await fits()
+  await click('[data-h=backEdit]')
+  assert.equal(
+    await js('document.querySelector("#edit-groupMessage").value'),
+    edited,
+  )
+  await toggleTail(4)
+}
+
+async function batch({ js, click, fill, changed, expect, fits, shot }) {
+  await composeSquash({ js, click, fill, changed, expect, fits, shot })
   const ids = () =>
     js(
       '[...document.querySelectorAll(".edit-order code")].map(el => el.textContent)',
     )
   await changed('#edit-operation', 'reorder')
+  await expect(
+    'document.querySelector(".structure-issue")?.innerText.includes("is a merge")',
+  )
+  await shot('reorder-merge')
   const original = await ids()
   assert.equal(original.length, 4)
   await click('[data-h=moveTo][data-index="0"]')
@@ -53,6 +115,48 @@ async function batch({ js, click, fill, changed, expect, fits }) {
   const value = '\n<untouched> & 📝\n\nBody'
   await fill('#edit-message', value)
   await expect('!!document.querySelector("[data-h=removeOverride]")')
+  await changed('#edit-operation', 'squash')
+  await click('[data-action=findActions]')
+  await fill('#jumpQuery', 'View current draft')
+  await expect('!!document.querySelector("#jump-0 [data-pick]")')
+  await click('#jump-0 [data-pick]')
+  await expect('document.querySelector("#draftPreview").open')
+  await expect(
+    'document.querySelector(".draft-details").textContent.includes("Squash only") && !document.querySelector("#draftQuery")',
+  )
+  await click('[data-draft-inactive]')
+  await expect(
+    'document.activeElement.id === "draftQuery" && document.querySelector(".draft-switch").innerText.includes("excluded")',
+  )
+  await fill('#draftQuery', 'untouched')
+  await expect(
+    'document.querySelector(".draft-details mark")?.textContent === "untouched"',
+  )
+  assert.equal(
+    await js(
+      'document.querySelector(".draft-details mark").closest("bdi").textContent',
+    ),
+    value,
+  )
+  await shot('draft-inactive')
+  await click('[data-draft-inactive]')
+  await expect(
+    'document.activeElement.hasAttribute("data-draft-inactive") && !document.querySelector("#draftQuery")',
+  )
+  await click('[data-draft-close]')
+  assert.equal(
+    await js('document.querySelector("#edit-groupMessage").value'),
+    'Squash only',
+  )
+  await changed('#edit-operation', 'edit')
+  assert.equal(await js('document.querySelector("#edit-message").value'), value)
+  await findHere(js, '#edit-message', 'scopeFind')
+  await changed('#scopeKind', 'overrides')
+  await expect(
+    'document.querySelectorAll("[data-h=chooseScope]").length === 1 && !document.querySelector("[data-h=toggleSkip]")',
+  )
+  await click('[data-h=browseScope]')
+  assert.equal(await js('document.activeElement.dataset.h'), 'browseScope')
   await click('#edit-changeAuthor')
   assert.equal(await js('document.querySelector("#edit-message").value'), value)
   await fill('#edit-author', 'Ada & Jay')
@@ -111,7 +215,7 @@ async function batch({ js, click, fill, changed, expect, fits }) {
   await fits()
 }
 
-async function review({ js, click, fill, changed, expect, fits }) {
+async function review({ js, click, fill, changed, expect, fits, shot }) {
   const count = () =>
     js('document.querySelectorAll(".impact-list article").length')
   const all = await count()
@@ -161,7 +265,49 @@ async function review({ js, click, fill, changed, expect, fits }) {
     ),
     true,
   )
+  await changed('#impactKind', 'skipped')
+  assert.equal(await count(), 1)
+  await expect(
+    'document.querySelector(".impact-list header")?.innerText.includes("Skipped · parent changed")',
+  )
+  await shot('review-skipped')
   await click('[data-h=backEdit]')
+  await click('[data-h=browseScope]')
+  await shot('manage-group')
+  await changed('#scopeKind', 'group')
+  await click('[data-h=toggleSkip][data-index="1"]')
+  await expect(
+    'document.activeElement.matches(`[data-h=toggleSkip][data-index="2"]`)',
+  )
+  await changed('#scopeKind', 'skipped')
+  await click('[data-h=toggleSkip][data-index="1"]')
+  await expect(
+    'document.activeElement.matches(`[data-h=toggleSkip][data-index="0"]`)',
+  )
+  const toggle = '[data-h=toggleSkip]'
+  await expect(
+    'document.querySelector("[data-h=toggleSkip]")?.textContent === "Rejoin"',
+  )
+  await click(toggle)
+  await expect(
+    'document.activeElement.id === "scopeKind" && !document.querySelector("[data-h=toggleSkip]")',
+  )
+  assert.equal(
+    await js('document.querySelector("#edit-message").value'),
+    'batch: ',
+  )
+  await changed('#scopeKind', 'group')
+  await fill('#scopeFind', 'timeline ticks')
+  await fits()
+  await click(toggle)
+  await expect(
+    'document.querySelector("#edit-scope").options[0].innerText.includes("3 of 4")',
+  )
+  await changed('#scopeKind', 'all')
+  await expect(
+    'document.querySelector("[data-h=toggleSkip]")?.textContent === "Rejoin"',
+  )
+  await click('[data-h=browseScope]')
   await changed('#edit-mode', 'prefix')
   await fill('#edit-message', 'custom: ')
   await click('#previewEdits')
@@ -184,7 +330,7 @@ async function review({ js, click, fill, changed, expect, fits }) {
   )
 }
 
-async function split({ js, click, fill, expect, fits }) {
+async function split({ js, click, fill, changed, expect, fits }) {
   const paths = () =>
     js(
       '[...document.querySelectorAll("[data-path-index]:checked")].map(el => el.nextElementSibling.textContent)',
@@ -208,6 +354,23 @@ async function split({ js, click, fill, expect, fits }) {
     '1 in first · 1 in second',
   )
   await fill('#splitFind', '')
+  assert.deepEqual(await paths(), ['timeline.test.ts'])
+  const testFile = await js(
+    'document.querySelector("[data-path-index]:checked").dataset.pathIndex',
+  )
+  await changed('#splitPart', 'first')
+  await expect('document.querySelectorAll("[data-path-index]").length === 1')
+  await click('[data-h=excludePaths]')
+  await expect(
+    'document.activeElement.id === "splitPart" && !!document.querySelector("#noSplitPaths")',
+  )
+  await changed('#splitPart', 'second')
+  await expect('document.querySelectorAll("[data-path-index]").length === 2')
+  await click(`[data-path-index="${testFile}"]`)
+  await expect(`document.activeElement.matches('[data-path-index]') &&
+    document.activeElement.nextElementSibling.textContent === 'timeline.ts'`)
+  await fits()
+  await changed('#splitPart', 'all')
   assert.deepEqual(await paths(), ['timeline.test.ts'])
   await fill('#splitFind', 'no such path')
   await expect('document.querySelector("[data-h=includePaths]").disabled')

@@ -369,9 +369,82 @@ test('seeking ignores hidden line tails and preserves literal search semantics',
   const patch = '@@ -0,0 +1,2 @@\n+' + 'x'.repeat(7999) + '😀secret\n+Foo.*\n'
   assert.equal(diff.findBeyond(patch, 'secret', 0), -1)
   assert.equal(diff.findBeyond(patch, '😀', 0), -1)
+  assert.equal(diff.findBeyond(patch, 'clipped', 0), -1)
+  assert.equal(
+    diff.findBeyond(patch + '+[long line clipped]\n', 'clipped', 0),
+    3,
+  )
   assert.equal(diff.findBeyond(patch, ' FoO.* ', 0), 2)
   assert.equal(diff.findBeyond(patch, ' ', 0), -1)
   assert.equal(diff.findBeyond(patch, 'foo.b', 0), -1)
+})
+
+test('searching patches counts matching displayed rows, including context only once', () => {
+  const parts = [
+    'diff --git a/[x] b/[x]\nindex 123..abc\n--- a/[x]\n+++ b/[x]\n@@ -1 +1 @@\n-[X][x]\n+[x]\n [x]\n',
+    'diff --git a/b b/b\n@@ -0,0 +1 @@\n+' + 'x'.repeat(8000) + '[x]\n',
+    'diff --git a/c b/c\n@@ -9,2 +6,1 @@\n [X]\n-unrelated',
+  ]
+  const hits = diff.searchFiles(parts, ' [x] ')
+  assert.deepEqual([...hits.keys()], [0, 2])
+  assert.equal(hits.get(0).count, 3)
+  assert.equal(hits.get(2).count, 1)
+  assert.equal(diff.searchFiles(parts, '.*').size, 0)
+  assert.equal(diff.searchFiles(parts, 'long line clipped').size, 0)
+  assert.equal(
+    diff.searchFiles(['@@ -0,0 +1 @@\n+long line clipped\n'], 'clipped').size,
+    1,
+  )
+  assert.equal(diff.searchFiles(parts, ' ').size, 0)
+  assert.equal(diff.searchFiles([], 'anything').size, 0)
+})
+
+test('file search skips empty batches in both directions and wraps through listed files', () => {
+  const parts = [
+    '@@ -0,0 +1,6001 @@\n+needle\n' +
+      '+other\n'.repeat(3998) +
+      '+needle\n+needle\n' +
+      '+other\n'.repeat(1999) +
+      '+needle\n',
+    '@@ -1,2 +1,0 @@\n-needle\n-ignored\n',
+    '@@ -0,0 +1,2 @@\n+needle\n+needle\n',
+  ]
+  const d = {
+    hits: diff.searchFiles(parts, 'needle'),
+    index: 0,
+    visibleFiles: [0, 2],
+    start: 0,
+    limit: 800,
+  }
+  const next = () => diff.otherMatch(d, 1)
+  const previous = () => diff.otherMatch(d, -1)
+  assert.deepEqual(next(), { index: 0, row: 4000 })
+  assert.deepEqual(previous(), { index: 2, row: 2 })
+  d.start = 3200
+  d.limit = 1600
+  assert.deepEqual(next(), { index: 0, row: 6001 })
+  assert.deepEqual(previous(), { index: 0, row: 1 })
+  d.start = 4800
+  assert.deepEqual(next(), { index: 2, row: 1 })
+  assert.deepEqual(previous(), { index: 0, row: 4001 })
+  d.index = 2
+  d.start = 0
+  assert.deepEqual(next(), { index: 0, row: 1 })
+  assert.deepEqual(previous(), { index: 0, row: 6001 })
+  d.visibleFiles = [2]
+  assert.deepEqual(next(), { index: 2, row: 1 })
+  assert.deepEqual(previous(), { index: 2, row: 2 })
+})
+
+test('patch locations follow the correct side of a rename and refuse ambiguous display paths', () => {
+  const file = { from: 'old name.ts', path: 'lib/新しい.ts' }
+  assert.equal(diff.linePath(file, 'old'), 'old name.ts')
+  assert.equal(diff.linePath(file, 'new'), 'lib/新しい.ts')
+  assert.equal(diff.linePath({ ...file, from: '' }, 'old'), file.path)
+  for (const path of ['a\nb', 'a\rb', 'a�b', '']) {
+    assert.equal(diff.linePath({ path }, 'new'), '')
+    assert.equal(diff.linePath({ path, from: file.from }, 'old'), file.from)
+  }
 })
 
 test('split pages never pair a partial deletion block with the first additions', () => {

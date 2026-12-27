@@ -6,6 +6,9 @@ const {
   matchCursor,
   nearbyFiles,
   followPath,
+  lineRange,
+  selectedLines,
+  previewText,
   sourceLines,
   findLines,
   blameStart,
@@ -176,6 +179,93 @@ test('invalid paths never reinterpret untrusted names, traverse links or enter s
     /listing/,
   )
 })
+
+test('pasted locations resolve only the last component and prefer literal names', async () => {
+  const plain = file(2, 'guide')
+  const colon = file(3, 'guide:4')
+  const literal = file(4, 'guide:6-9')
+  const dir = folder(1, 'a:3')
+  const root = { id: oid(0), entries: [plain, colon, literal, dir] }
+  const stack = [root]
+  for (const entry of [colon, literal])
+    assert.deepEqual(await followPath(entry.name, stack, assert.fail, live), {
+      trail: stack,
+      entry,
+    })
+  for (const [path, entry, range] of [
+    ['guide:5', plain, '5'],
+    ['guide:4:2-6', colon, '2-6'],
+    ['guide:6-9:3', literal, '3'],
+  ])
+    assert.deepEqual(await followPath(path, stack, assert.fail, live), {
+      trail: stack,
+      entry,
+      range,
+    })
+  const nested = file(5, ' <i> watch:me ')
+  const requests = []
+  const read = async (id) => {
+    requests.push(id)
+    return id === root.id ? root : { entries: [nested] }
+  }
+  const unopened = [{ id: root.id }]
+  const result = await followPath(
+    'a:3/ <i> watch:me :400-402',
+    unopened,
+    read,
+    live,
+  )
+  assert.deepEqual(requests, [root.id, dir.id])
+  assert.equal(result.entry, nested)
+  assert.equal(result.range, '400-402')
+  assert.deepEqual(unopened, [{ id: root.id }])
+})
+
+test('ambiguous or unavailable locations leave the previous snapshot intact', async () => {
+  const root = {
+    id: oid(0),
+    entries: [
+      file(1, 'guide'),
+      folder(2, 'docs'),
+      { ...file(3, 'lossy�'), lossy: true },
+      { ...file(4, 'module'), kind: 'commit' },
+    ],
+  }
+  const before = structuredClone(root)
+  for (const path of [
+    'guide:7/',
+    'docs:7/chapter',
+    'lossy�:4',
+    'guide:1x',
+    'Guide:1',
+  ])
+    await assert.rejects(
+      followPath(path, [root], assert.fail, live),
+      /Path not found/,
+    )
+  for (const path of ['docs:3', 'module:3'])
+    await assert.rejects(
+      followPath(path, [root], assert.fail, live),
+      /text file/,
+    )
+  await assert.rejects(
+    followPath('guide:12', [{ ...root, clipped: true }], assert.fail, live),
+    /listing/,
+  )
+  const requests = []
+  const pending = [{ id: root.id }]
+  const read = async (id) => {
+    requests.push(id)
+    return root
+  }
+  assert.equal(
+    await followPath('docs/guide:2', pending, read, () => false),
+    undefined,
+  )
+  assert.deepEqual(requests, [root.id])
+  assert.deepEqual(root, before)
+  assert.deepEqual(pending, [{ id: root.id }])
+})
 test('cancellation and read errors preserve the previously open folder', async () => {
   const stack = [{ id: oid(0), entries: [folder(1, 'docs')] }]
   const before = structuredClone(stack)
@@ -236,6 +326,68 @@ test('source offsets preserve blank lines, trailing newlines, CRLF and Unicode',
   assert.equal(text.slice(offsets[1], offsets[3]), 'İ𝌆\r\n\n')
   assert.equal(text.slice(offsets.at(-1)), 'last line')
   assert.equal(sourceLines(text + '\n').lines.length, 5)
+})
+
+test('line and range jumps stay inside the available text preview', () => {
+  assert.deepEqual(lineRange('1', 1), { anchor: 1, line: 1 })
+  assert.deepEqual(lineRange('00400-0401', 805), { anchor: 400, line: 401 })
+  assert.deepEqual(lineRange('262144-262144', 262144, true), {
+    anchor: 262144,
+    line: 262144,
+  })
+  for (const input of [
+    '0',
+    '-1',
+    '4-2',
+    '2-',
+    '1--3',
+    '1:2',
+    '1.5',
+    '2e2',
+    '1+1',
+    ' 2 ',
+    '1-3-4',
+    '806',
+    '400-808',
+    '9'.repeat(4096),
+  ])
+    assert.throws(() => lineRange(input, 805), /1 to 805/)
+  assert.throws(() => lineRange('1', 0), /no text preview/)
+  assert.throws(() => lineRange('3-4', 3, true), /256 KiB/)
+})
+
+test('copying complete lines uses original text and normalized inclusive ranges across pages', () => {
+  const text = 'before\n'.repeat(399) + 'İ𝌆\r\n\n\tlast'
+  const file = { text, ...sourceLines(text), line: 400, anchor: 401 }
+  assert.deepEqual(selectedLines(file), {
+    first: 400,
+    last: 401,
+    range: '400-401',
+    partial: false,
+  })
+  assert.equal(previewText(file), 'İ𝌆\r\n\n')
+  assert.equal(previewText({ ...file, line: 401, anchor: 400 }), 'İ𝌆\r\n\n')
+  assert.equal(previewText({ ...file, line: 401 }), '\n')
+  assert.equal(previewText({ ...file, line: 402, anchor: 402 }), '\tlast')
+  const clipped = { ...file, clipped: true }
+  assert.equal(selectedLines(clipped).partial, false)
+  assert.deepEqual(selectedLines({ ...clipped, line: 402 }), {
+    first: 401,
+    last: 402,
+    range: '401-402',
+    partial: true,
+  })
+  assert.equal(previewText({ ...clipped, line: 402 }), '\n\tlast')
+  const all = '\n'.repeat(262144)
+  const many = {
+    text: all,
+    ...sourceLines(all),
+    clipped: true,
+    anchor: 1,
+    line: 262144,
+  }
+  assert.equal(previewText(many), all)
+  assert.equal(selectedLines(many).partial, false)
 })
 
 test('preview search treats code literally, matches lines once and honors page boundaries', () => {

@@ -10,14 +10,17 @@
     <title>Git Autopen</title>
     <link rel="stylesheet" href="icons.css" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="draft-preview.css" />
     <link rel="stylesheet" href="settings.css" />
     <link rel="stylesheet" href="history.css" />
     <link rel="stylesheet" href="editor.css" />
     <link rel="stylesheet" href="diff.css" />
     <link rel="stylesheet" href="finder.css" />
     <link rel="stylesheet" href="signing.css" />
+    <link rel="stylesheet" href="signing-review.css" />
     <script src="settings.js" defer></script>
     <script src="signing.js" defer></script>
+    <script src="signing-review.js" defer></script>
     <script src="graph.js" defer></script>
     <script src="diff.js" defer></script>
     <script src="editor.js" defer></script>
@@ -113,10 +116,42 @@
       <p></p>
     </dialog>
     <dialog id="repositories" closedby="any" aria-label="Repositories"></dialog>
+    <dialog id="labelDialog" aria-labelledby="labelTitle">
+      <form id="labelForm">
+        <h2 id="labelTitle">Label repository</h2>
+        <p>
+          Give this folder a name in Git Autopen. The folder and Git settings
+          stay unchanged.
+        </p>
+        <bdi class="mono" id="labelPath"></bdi>
+        <label for="recentLabel">Display label</label>
+        <input
+          id="recentLabel"
+          maxlength="64"
+          autocomplete="off"
+          spellcheck="false"
+          aria-describedby="labelHelp labelError"
+          autofocus
+        />
+        <p id="labelHelp">Leave blank to use the folder name.</p>
+        <p id="labelError" class="modal-error" role="alert"></p>
+        <div class="actions">
+          <button type="button" class="button" data-action="cancelLabel">
+            Cancel
+          </button>
+          <button type="submit" class="button primary">Save label</button>
+        </div>
+      </form>
+    </dialog>
     <dialog
       id="draftPreview"
       closedby="any"
       aria-labelledby="draftPreviewTitle"
+    ></dialog>
+    <dialog
+      id="signingReview"
+      closedby="any"
+      aria-labelledby="reviewHeading"
     ></dialog>
     <dialog id="finder" aria-label="Go to"></dialog>
     <dialog id="modal" aria-labelledby="recoveryTitle">

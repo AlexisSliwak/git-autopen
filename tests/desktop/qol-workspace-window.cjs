@@ -88,6 +88,19 @@ async function exercise({
   const exported = JSON.parse(await fs.readFile(file, 'utf8'))
   assert.equal(checked, exported.history.tip)
   assert.equal(exported.history.common.message, 'Keep this private text')
+  await click('[data-action=viewCurrentDraft]')
+  await expect('document.querySelector("#draftPreview").open')
+  assert.equal(
+    await js('document.querySelector("#draftPreview h2").textContent'),
+    'Current draft',
+  )
+  assert.ok(
+    await js(
+      'document.querySelector("#draftPreview").innerText.includes("Keep this private text")',
+    ),
+  )
+  await click('[data-draft-close]')
+  await expect('!document.querySelector("#draftPreview").open')
   await click('[data-action=resumeEditor]')
   await text('Commit message')
   await click('#previewEdits')
@@ -110,9 +123,26 @@ async function exercise({
     await expect(
       '!document.querySelector(".repository-check") && document.activeElement.matches("[role=alert]")',
     )
+    const blocker = await js(
+      'document.querySelector(".issue > span").innerText',
+    )
+    await click('[data-action=copyError]')
+    await waitFor(() => clipboardText() === blocker)
+    await shot('check-blocked')
+    await click('[data-action=blockedGuide]')
+    await expect(
+      'document.activeElement.matches("summary") && document.activeElement.innerText.includes("When a preview is blocked")',
+    )
+    await click('.guide-block[open] [data-action=checkRepository]')
+    await text('cherry-pick is in progress')
   } finally {
     await fs.unlink(operation)
   }
+  await click('.issue [data-action=checkRepository]')
+  await text('Repository checks passed')
+  await expect(
+    '!document.querySelector(".issue") && !!document.querySelector("[data-action=apply]")',
+  )
   await find('Check repository')
   await text('Repository checks passed')
   await text('Review and sign')
@@ -268,6 +298,14 @@ async function exercise({
   )
   await fill('#guideQuery', 'original tip')
   await click('.guide-block:not([hidden]) .guide-link[data-action=backups]')
+  await text('No backups yet')
+  await click('[data-page=guide]')
+  await expect(
+    'document.querySelector("#guideQuery")?.value === "original tip"',
+  )
+  await fill('#guideQuery', '')
+  assert.deepEqual(await opened(), [])
+  await click('[data-page=backups]')
   await text('No backups yet')
 
   // An unreadable copy must remain untouched until the user resolves it.
@@ -429,6 +467,41 @@ async function backups({
     `document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'f',${mod}:true, bubbles:true, cancelable:true}))`,
   )
   assert.equal(await js('document.activeElement.id'), 'backupQuery')
+  const pressBackupKey = (key) =>
+    js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:${JSON.stringify(key)}, bubbles:true, cancelable:true}))`,
+    )
+  await pressBackupKey('ArrowDown')
+  await expect(
+    'document.activeElement === document.querySelector("[data-action=inspectBackup]")',
+  )
+  await pressBackupKey('ArrowDown')
+  await expect(
+    'document.activeElement === document.querySelectorAll("[data-action=inspectBackup]")[1]',
+  )
+  await pressBackupKey('Escape')
+  assert.equal(await js('document.activeElement.id'), 'backupQuery')
+  await click('[data-action=backupFilters]')
+  assert.equal(await js('document.activeElement.id'), 'backupFrom')
+  await fill('#backupThrough', '1999-01-01')
+  await text('No matching backups')
+  await fill('#backupFrom', '2000-01-01')
+  await text('Choose an end date')
+  await fill('#backupThrough', '')
+  await text('3 backups')
+  await click('#latestBackup')
+  await expect('document.querySelectorAll(".backup-item").length === 1')
+  await shot('backup-latest')
+  await fill('#backupQuery', 'missing-backup')
+  await text('No matching backups')
+  await click('[data-action=showBackupSource]')
+  await expect(
+    'document.activeElement.closest(".backup-item")?.querySelector(".backup-badge")?.innerText.includes("Undo source")',
+  )
+  await expect(
+    '!document.querySelector("#latestBackup").checked && !document.querySelector("#backupFrom").value',
+  )
+  await click('[data-action=backupFilters]')
   await fill('#backupQuery', 'main ' + original.slice(0, 20))
   await text('2 backups')
   await click('#currentBackups')
@@ -504,6 +577,13 @@ async function backups({
   await expect(
     `document.querySelector(".backup-pin code").textContent === "${original.slice(0, 12)}"`,
   )
+  await click('[data-action=showPinnedBackup]')
+  assert.equal(
+    await js('document.activeElement.closest(".backup-item")?.dataset.ref'),
+    ref,
+  )
+  await text('3 backups')
+  await fill('#backupQuery', edited)
   await click('[data-action=backups]')
   await text('Compare with pin')
   await click('[data-action=compareSaved]')
@@ -670,6 +750,63 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
     ),
     '',
   )
+  await js('document.querySelector("#folderRows .recent-btn:enabled").focus()')
+  await key('F2')
+  await expect('document.activeElement.id === "recentLabel"')
+  assert.equal(
+    await js('document.querySelector("#labelPath").textContent'),
+    first,
+  )
+  const custom = 'Release <b>candidate</b>'
+  await fill('#recentLabel', custom)
+  await shot('recent-label')
+  await click('#labelForm [type=submit]')
+  await expect(
+    'document.querySelector("#labelError").innerText.includes("could not be saved") && document.activeElement.id==="recentLabel"',
+  )
+  assert.equal(await js('document.activeElement.value'), custom)
+  assert.equal(
+    await js(
+      'document.querySelector("#folderRows .recent-btn bdi").textContent',
+    ),
+    path.basename(first),
+  )
+  await click('#labelForm [type=submit]')
+  await expect(
+    '!document.querySelector("#labelDialog").open && document.querySelector("#repositories").open && document.activeElement.matches("[data-action=editRecentLabel]")',
+  )
+  assert.equal(
+    await js(
+      'document.querySelector("#folderRows .recent-btn bdi").textContent',
+    ),
+    custom,
+  )
+  assert.ok(await js('!document.querySelector("#folderRows .recent-btn b")'))
+  assert.equal(await js('document.querySelector("#folderQuery").value'), filter)
+  assert.deepEqual(await entries(), initial.slice().reverse())
+  await fill('#folderQuery', 'candidate ' + filter)
+  assert.equal(
+    await js(
+      'document.querySelectorAll("#folderRows .recent-entry:not([hidden])").length',
+    ),
+    1,
+  )
+  await click('#folderRows [data-action=editRecentLabel]')
+  await expect(
+    'document.querySelector("#recentLabel").value === ' +
+      JSON.stringify(custom),
+  )
+  await fill('#recentLabel', 'Canceled')
+  await click('[data-action=cancelLabel]')
+  await expect(
+    'document.querySelector("#repositories").open && !document.querySelector("#labelDialog").open',
+  )
+  assert.equal(
+    await js(
+      'document.querySelector("#folderRows .recent-btn bdi").textContent',
+    ),
+    custom,
+  )
   await fill('#folderQuery', path.basename(first))
   await shot('recent-same-name')
   const readable = (selector) =>
@@ -691,6 +828,10 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
   await key('Enter')
   await text('First workspace')
   assert.equal(await current(), first)
+  assert.equal(
+    await js('document.querySelector(".repo-switch bdi").textContent'),
+    custom,
+  )
   await text('1 selected')
   assert.equal(
     await js('document.querySelector("#historyQuery").value'),
@@ -722,6 +863,9 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
     await key('Enter')
     await expect('!document.querySelector("#finder").open')
   }
+  await click('[data-page=guide]')
+  await expect('!!document.querySelector("#guideQuery")')
+  await fill('#guideQuery', 'Second workspace only')
   await previous()
   await text('The previous view no longer matches this history')
   assert.equal(await current(), first)
@@ -731,6 +875,9 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
     ),
     ['', 0],
   )
+  await click('[data-page=guide]')
+  await expect('!!document.querySelector("#guideQuery")')
+  assert.equal(await js('document.querySelector("#guideQuery").value'), '')
   await click('[data-page=settings]')
   await text('Reopen last workspace')
   await click('[data-switch=restore]')
@@ -772,6 +919,12 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
   await fill('#welcomeQuery', '')
   await click('[data-action=goTo]')
   await expect('document.querySelector("#finder").open')
+  await fill('#jumpQuery', 'Release candidate')
+  await expect('document.querySelectorAll(".jump-item em").length===1')
+  assert.equal(
+    await js('document.querySelector(".jump-item em").textContent'),
+    first,
+  )
   await fill('#jumpQuery', path.basename(first))
   await expect('document.querySelectorAll(".jump-item em").length===2')
   assert.equal(
@@ -793,6 +946,23 @@ async function folders({ win, js, click, text, fill, expect, shot }) {
   for (const type of ['keyDown', 'keyUp'])
     win.webContents.sendInputEvent({ type, keyCode: 'Escape' })
   await expect('!document.querySelector("#finder").open')
+  await fill('#welcomeQuery', 'candidate')
+  await click(
+    '.welcome-recent .recent-entry:not([hidden]) [data-action=editRecentLabel]',
+  )
+  await expect('document.querySelector("#labelDialog").open')
+  await fill('#recentLabel', '')
+  await click('#labelForm [type=submit]')
+  await expect(
+    '!document.querySelector("#labelDialog").open && document.activeElement.id === "welcomeQuery" && !document.querySelector(".welcome-recent .no-folders").hidden',
+  )
+  await fill('#welcomeQuery', '')
+  assert.equal(
+    await js(
+      'document.querySelector(".welcome-recent .recent-btn bdi").textContent',
+    ),
+    path.basename(first),
+  )
 }
 
 module.exports = { exercise, backups, folders }

@@ -97,7 +97,7 @@ async function exercise({
   const size = win.getSize()
   win.setSize(820, 640)
   await expect('innerWidth < 850')
-  await expect(`[...document.querySelectorAll('.graph-tools, .filter-person')].every(el =>
+  await expect(`[...document.querySelectorAll('.graph-tools, .filter-person, #historyMatches, .topbar')].every(el =>
     el.offsetWidth && el.scrollWidth <= el.clientWidth + 1)`)
   await shot('history-filters')
   win.setSize(...size)
@@ -332,6 +332,8 @@ async function exercise({
   await click('.graph-footer ' + button('edit'))
   await text('Commit message')
   await fill('#historyQuery', 'Start the archive')
+  assert.equal(await key('F3', {}, '#historyQuery'), true)
+  await expect('document.querySelector("#historyMatches").hidden')
   await click(button('discardEdit'))
   await count('1 commit')
   assert.equal(await focused(), root)
@@ -357,6 +359,210 @@ async function exercise({
   )
   assert.equal(clipboardText(), head.slice(0, 8) + ' Archive revision 246')
   await expect('!document.querySelector(".commit-menu")')
+
+  // Keep multiple edits to the selection reversible, including across a
+  // successful refresh. A new selection after Undo starts a different path.
+  await changed('#selectionTools', 'author')
+  await count('247 selected')
+  await changed('#selectionTools', 'author')
+  await key('z', mod)
+  await count('247 commits')
+  await key(' ')
+  await key('ArrowDown', { shiftKey: true })
+  await key('ArrowUp', { shiftKey: true })
+  await count('1 selected')
+  await key('z', mod)
+  await count('247 commits')
+  await key('Z', { ...mod, shiftKey: true })
+  await count('1 selected')
+  await key('ArrowDown')
+  await key(' ')
+  await key('ArrowDown')
+  await key(' ')
+  await count('3 selected')
+  await key('z', mod)
+  await key('z', mod)
+  assert.deepEqual(await picked(), [head])
+  await key('Z', { ...mod, shiftKey: true })
+  assert.deepEqual(await picked(), [head, second])
+  await click(button('redoSelection'))
+  await count('3 selected')
+  await click(button('undoSelection'))
+  await key('End')
+  await key(' ')
+  await expect('!document.querySelector("[data-h=redoSelection]")')
+  await count('3 selected')
+  const originalScroll = await scroll()
+  await click(button('reload'))
+  await count('3 selected')
+  assert.equal(await focused(), root)
+  assert.equal(await scroll(), originalScroll)
+  await expect('!document.querySelector("[data-h=more]")')
+  await key('z', mod)
+  await count('2 selected')
+  await key('Z', { ...mod, shiftKey: true })
+  await count('3 selected')
+  await click(button('clear'))
+  await key(' ')
+  await count('1 selected')
+
+  // The last match (revision 24) is far from the other seven (240–246).
+  // Show its immediate neighbors, then move by match without losing the input.
+  await fill('#historyQuery', 'ARCHIVE REVISION 24')
+  await count('1 selected · 1 hidden')
+  await text('1 of 8 matches')
+  await expect(`Array.from(document.querySelectorAll('.subject mark'),
+    el => el.textContent).filter(t => t === 'Archive revision 24').length === 8`)
+  assert.equal(await key('F3', { shiftKey: true }, '#historyQuery'), false)
+  await expect(`document.activeElement.id === 'historyQuery' &&
+    document.querySelector('.focused .subject bdi').textContent === 'Archive revision 24'`)
+  const last = await focused()
+  await text('8 of 8 matches')
+  await click(button('showNeighbors'))
+  assert.equal(await focused(), last)
+  await count('1 selected')
+  await expect(`document.querySelector('.focused').getAttribute('aria-setsize') === '247' &&
+    document.querySelectorAll('.row-match').length === 1 &&
+    document.querySelector('.focused .row-match') &&
+    !document.querySelector('.focused + .commit-row mark')`)
+  await key('ArrowUp')
+  await expect(
+    "document.querySelector('.focused .subject bdi').textContent === 'Archive revision 25'",
+  )
+  assert.equal(await key('F3', { shiftKey: true }), false)
+  await expect(
+    "document.querySelector('.focused .subject bdi').textContent === 'Archive revision 240'",
+  )
+  await click(button('nextMatch'))
+  assert.equal(await focused(), last)
+  await key('ArrowDown')
+  await expect(
+    "document.querySelector('.focused .subject bdi').textContent === 'Archive revision 23'",
+  )
+  await key('ArrowDown', {}, '#historyQuery')
+  await expect('document.activeElement.id === "historyQuery"')
+  assert.equal(await focused(), head)
+  await click(button('previousMatch'))
+  assert.equal(await focused(), last)
+  await expect(`(() => {
+    const viewport = document.getElementById('graphViewport').getBoundingClientRect()
+    const row = document.querySelector('.focused').getBoundingClientRect()
+    return row.top >= viewport.top + row.height && row.bottom <= viewport.bottom - row.height
+  })()`)
+  await click(button('selectMatches'))
+  await count('9 selected')
+  await checked('mixed')
+  await expect(
+    `document.querySelector('[data-h=toggleVisible]').title.includes('including nonmatching rows')`,
+  )
+  await click(button('deselectMatches'))
+  await count('1 selected')
+  await key('s')
+  assert.deepEqual(await picked(), [root])
+  await key('s')
+  await click(button('selectMatches'))
+  await count('9 selected')
+  await shot('history-neighbors')
+  await key('s')
+  await count('9 selected')
+  await fill('#historyQuery', 'revision 24')
+  await count('9 selected · 1 hidden')
+  await click(button('reload'))
+  await count('9 selected · 1 hidden')
+  await expect(
+    `document.querySelector('.selection-tools #historyQuery').value === 'revision 24'`,
+  )
+  await expect(
+    '!document.querySelector("[data-h=showNeighbors], [data-h=selectMatches]")',
+  )
+  await key('s')
+  assert.equal(await focused(), last)
+  await expect('!!document.querySelector("[data-h=matchOnly]")')
+  await key('ArrowDown')
+  await click(button('matchOnly'))
+  assert.equal(await focused(), last)
+  await count('9 selected · 1 hidden')
+  await checked('true')
+  await key('z', mod)
+  await count('1 selected · 1 hidden')
+  await key('Z', { ...mod, shiftKey: true })
+  await count('9 selected · 1 hidden')
+  await key('F10', { shiftKey: true })
+  await click('[data-row-action=showNeighbors]')
+  await count('9 selected')
+  await expect('!document.querySelector(".commit-menu")')
+  await key('Escape')
+  await count('9 selected · 1 hidden')
+  await click(button('showNeighbors'))
+  await key('F10', { shiftKey: true })
+  await click('[data-row-action=matchOnly]')
+  await count('9 selected · 1 hidden')
+  await click(button('clearFilters'))
+  await count('9 selected')
+  await click(button('clear'))
+  await count('247 commits')
+  await key('Home')
+
+  // The quick search can hand a miss off to Git. Back restores the literal
+  // local search, including when the input looks like markup.
+  const missing = '<em>[nothing.*]</em>'
+  await fill('#historyQuery', missing)
+  await click(button('searchMessages'))
+  await text('Filtered history · messages · ' + missing)
+  await expect('!document.querySelector(".history-hint em")')
+  await click(button('back'))
+  await expect(`document.querySelector('#historyQuery').value === ${JSON.stringify(missing)}
+    && document.querySelector('#historySearchMode').value === 'loaded'`)
+  await click(button('clearFilters'))
+  await count('247 commits')
+  await changed('#historyScope', 'all')
+  await count('240+ commits')
+  await fill('#historyQuery', root.slice(0, 16))
+  await click(button('resolveCommit'))
+  await count('1 commit')
+  assert.equal(await focused(), root)
+  await click(button('back'))
+  await expect('!!document.querySelector("[data-h=resolveCommit]")')
+  await click(button('clearFilters'))
+  await count('240+ commits')
+  await click(button('back'))
+  await count('247 commits')
+
+  // Reject a stale second page atomically. A later refresh that sees a
+  // different first-page snapshot starts fresh without the old selection.
+  await key('End')
+  await key(' ')
+  await count('1 selected')
+  const { Workspace } = require('../../desktop/workspace.cjs')
+  const request = Workspace.prototype.request
+  let changedPage = '240'
+  Workspace.prototype.request = async function (name, ...args) {
+    const fields = await request.call(this, name, ...args)
+    if (name === 'graph' && args[4] === changedPage)
+      fields[4] = '0'.repeat(fields[4].length)
+    return fields
+  }
+  try {
+    await click(button('reload'))
+    await text('History changed while restoring')
+    await count('1 selected')
+    assert.equal(await focused(), root)
+    await expect('!document.querySelector("[data-h=more]")')
+    changedPage = '0'
+    await click(button('reload'))
+    await text('old selection cleared')
+    await count('240+ commits')
+    await expect(
+      '!document.querySelector("[data-h=undoSelection], [data-h=redoSelection]")',
+    )
+  } finally {
+    Workspace.prototype.request = request
+  }
+  await click(button('reload'))
+  await count('240+ commits')
+  await click(button('more'))
+  await count('247 commits')
+  await key('Home')
 }
 
 module.exports = { exercise }

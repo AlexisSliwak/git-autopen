@@ -475,6 +475,26 @@ async function exercise({
   await expect(
     'document.querySelector("#releaseNotes").open && document.activeElement.value === "" && !document.querySelector("#notesText mark")',
   )
+  // Reopen before the close event runs. Start at the first match, then
+  // verify that the delayed event leaves the new search position intact.
+  await js(`(async () => {
+    const notes = document.querySelector('#releaseNotes')
+    const closed = new Promise(resolve => notes.addEventListener('close', resolve, { once: true }))
+    notes.close()
+    document.querySelector('[data-action=offeredNotes]').click()
+    const search = notes.querySelector('#notesFind')
+    search.value = 'e'
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+    notes.querySelector('[data-notes-step="1"]').click()
+    notes.querySelector('#switchNotes').click()
+    await closed
+  })()`)
+  await expect(
+    'document.querySelector("#releaseNotes").open && document.querySelector("#notesVersion").textContent.includes("Stable")',
+  )
+  assert.match((await noteMatch())[0], /^1 of /)
+  await click('#switchNotes')
+  assert.deepEqual(await noteMatch(), second)
   await click('[data-action=closeNotes]')
   assert.ok(await js('document.querySelector("#updateStatus details").open'))
 

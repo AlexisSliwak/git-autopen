@@ -453,25 +453,14 @@ function displayNotes(dialog, offered, bookmark) {
 function showNotes(offered) {
   const dialog = document.querySelector('#releaseNotes')
   if (offered && !releaseNoteSource(model, true)) return
-  dialog.querySelector('#notesFind').value = ''
-  displayNotes(dialog, offered)
-  dialog.showModal()
-}
-function setupNotes(dialog) {
   const input = dialog.querySelector('#notesFind')
   const toggle = dialog.querySelector('#switchNotes')
   const body = dialog.querySelector('#notesText')
-  // Keep just the other version's position for the lifetime of this dialog.
-  // A replaced offer can reuse a version number with different text.
+  // Each opening owns its bookmark. A queued close event from the previous
+  // opening can arrive after the reader has already switched versions again.
   let bookmark
   dialog.onclose = () => {
-    bookmark = null
-  }
-  dialog
-    .querySelector('.notes-version')
-    .insertAdjacentHTML('afterend', '<div id="notesOffer" role="status"></div>')
-  toggle.onblur = () => {
-    if (toggle.ariaDisabled === 'true') toggle.hidden = true
+    if (!dialog.open) toggle.onclick = dialog.onclose = null
   }
   toggle.onclick = () => {
     if (toggle.ariaDisabled === 'true') return
@@ -484,6 +473,19 @@ function setupNotes(dialog) {
     }
     displayNotes(dialog, dialog.dataset.offered !== 'true', bookmark)
     bookmark = current
+  }
+  input.value = ''
+  displayNotes(dialog, offered)
+  dialog.showModal()
+}
+function setupNotes(dialog) {
+  const input = dialog.querySelector('#notesFind')
+  const toggle = dialog.querySelector('#switchNotes')
+  dialog
+    .querySelector('.notes-version')
+    .insertAdjacentHTML('afterend', '<div id="notesOffer" role="status"></div>')
+  toggle.onblur = () => {
+    if (toggle.ariaDisabled === 'true') toggle.hidden = true
   }
   for (const control of dialog.querySelectorAll('[data-notes-step]'))
     control.onclick = () => findNote(dialog, Number(control.dataset.notesStep))

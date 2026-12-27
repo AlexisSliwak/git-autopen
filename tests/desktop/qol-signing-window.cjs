@@ -704,6 +704,14 @@ async function review({ js, click, fill, waitFor, shot, ids, clipboardText }) {
     'Viewed 2 of 52 listed',
   )
   assert.ok(await field('#reviewViewed', '.checked'))
+  // A queued close must not strand the new reader on “Reading commit…”.
+  await js(`{
+    document.querySelector('#closeReview').click()
+    document.querySelector('#plan [data-action=inspectReplacements]').click()
+  }`)
+  await ready()
+  assert.equal(await selected(), ids[51])
+  assert.ok(await field('#reviewViewed', '.checked'))
   await key('#reviewDetail', 'v')
   assert.equal(await field('#reviewViewed', '.checked'), false)
 

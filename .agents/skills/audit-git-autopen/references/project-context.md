@@ -114,7 +114,7 @@ Trace these inputs to their consumers without dumping personal configuration or 
 | Input | Source and effective consumer | Investigation |
 | --- | --- | --- |
 | Folder selection | desktop/workspace.cjs open/request -> src/engine.rs -> src/git/repository.rs | The picker may resolve a subfolder. Move a nested checkout before confirmation and replace it with an identical clone. Check both repositories for profile, object and ref changes. |
-| Review and sign | desktop/workspace.cjs preview/apply -> native confirmation -> history::run_checked | Cancel preserves the preview. Apply consumes it and checks branch, tip, profile, counts and all original ID/action pairs. Trace the bounded list through desktop/renderer/signing-review.js. Reject altered rows and ignore stale detail replies. Search from the original tip, including pages of matches outside the plan. Verify that canceled reads, ID copies and viewed marks cannot change the plan. Check warnings with a second test key and a verified descendant whose parent changes. |
+| Review and sign | desktop/workspace.cjs preview/apply -> native confirmation -> history::run_checked | Cancel preserves the preview. Apply consumes it and checks branch, tip, profile, counts and all original ID/action pairs. Trace the bounded list through desktop/renderer/signing-review.js. Reject altered rows and ignore stale detail replies. Close and immediately reopen review. Confirm the selected commit loads and viewed marks stay with the same plan. Search from the original tip, including pages of matches outside the plan. Verify that canceled reads, ID copies and viewed marks cannot change the plan. Check warnings with a second test key and a verified descendant whose parent changes. |
 | Uncertain publication | src/git/transaction.rs -> recovery file in app data -> Workspace.open/acknowledge -> engine outcome | Lose the acknowledgement after a real commit. Inspect branch and backup across navigation and restart. Confirm a partial record blocks another apply and that failed backup reads cannot appear empty. |
 | Undo or redo | Workspace.reverse -> native confirmation -> history::reverse -> Git::publish_tip | Require the last confirmed in-memory result. Check repeated previews reuse the reader and still recheck the backup. Switch worktrees, change HEAD, alter the backup or dirty the checkout. Check the locked source ref, identical tree, fresh backup, matching receipt and clearing of reversal authority on reopen. |
 | Match field / stored version | Signing profile -> Profile::encode/decode -> history/commit parse_metadata | Author default for new setup, committer for legacy v1, explicit mode for v2 OpenPGP and v3 SSH. Change an external profile while editing and verify stale saves fail before writing. |
@@ -180,7 +180,10 @@ serialized diagnostic log for raw input, paths and tool output. Check shortcut l
 Swap two conflicting shortcuts, then race a move against another settings
 writer. Check the bindings together after a restart. Remove an update offer
 while searching its release notes and verify that text and selection stay put.
-Switch release summaries and check the restored position. Compare the copied support summary with the searched events, update activity and channel names.
+Switch release summaries and check the restored position. Close and immediately
+reopen What’s New. Verify the first search starts at the first match and the
+previous close event cannot reset the new search position. Compare the copied
+support summary with the searched events, update activity and channel names.
 
 Trace startup, six-hour and manual checks from preferences through
 desktop/controls.cjs, desktop/updater.cjs and desktop/releases.cjs to the exact

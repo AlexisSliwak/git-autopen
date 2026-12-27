@@ -579,8 +579,9 @@ const signingReview = (() => {
       }
     }
     dialog.onclose = () => {
-      clearTimeout(timer)
+      // A previous close can arrive after a new detail read is scheduled.
       if (dialog.open) return
+      clearTimeout(timer)
       dialog.onclose = dialog.onkeydown = dialog.oncancel = null
       dialog.replaceChildren()
     }

@@ -238,7 +238,7 @@ const guideTopics = [
     target: 'updates',
     copy: [
       'Choose manual checks or allow GitHub checks at startup and every six hours. Stable is the default. Select View update or open Settings → Updates for What’s New, channel selection and manual checks.',
-      'In What’s New, switch between running and offered notes. Use Ctrl/Cmd+F and F3 or Shift+F3 to find text. Returning to unchanged notes restores your place. A background check leaves open notes in place. Notifications and background downloads have separate switches. Paused means a preference needs automatic checks to take effect. Importing preferences asks separately before enabling new automatic checks or downloads. Turn off automatic checks or downloads to stop an automatic transfer. Keep your build if compatibility is uncertain.',
+      'In What’s New, switch between running and offered notes. Use Ctrl/Cmd+F and F3 or Shift+F3 to find text. Returning to unchanged notes restores your place until you close What’s New. A background check leaves open notes in place. Notifications and background downloads have separate switches. Paused means a preference needs automatic checks to take effect. Importing preferences asks separately before enabling new automatic checks or downloads. Turn off automatic checks or downloads to stop an automatic transfer. Keep your build if compatibility is uncertain.',
     ],
   },
   {

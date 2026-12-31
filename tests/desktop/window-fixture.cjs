@@ -1,12 +1,15 @@
 // Native pickers and modal responses are substituted. The sandboxed page,
 // preload, IPC, engine, temporary repository and keyring are real.
-const { app, dialog, shell, clipboard } = require('electron')
+const { app, dialog, shell, clipboard, Menu } = require('electron')
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const { execFileSync } = require('node:child_process')
 const path = require('node:path')
+const { atMaxZoom } = require('./window-controls-window.cjs')
 const fault = process.env.AUTOPEN_TEST_FAULT
 const historyTest = process.env.AUTOPEN_TEST_HISTORY
+// Opening a native popup would block unattended right-click tests.
+Menu.prototype.popup = function () {}
 let pasted = ''
 clipboard.writeText = async (value) => {
   pasted = value
@@ -70,9 +73,18 @@ if (stage === 'draft-relocated') {
   }
 }
 let settingsFixture
+// Windows stops drawing a window that others cover. Dialogs then never report
+// closing and resizes stall. Keep the tests independent of the desktop in use.
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
 app.setVersion(require('../../package.json').version)
 app.setPath('userData', testData)
 app.setPath('downloads', testData)
+// Keep window tests offline. Chromium rejects this restricted port before
+// sending a request, even on a clean profile without system dictionaries.
+app.on('session-created', (session) => {
+  if (process.platform !== 'darwin')
+    session.setSpellCheckerDictionaryDownloadURL('http://127.0.0.1:1/')
+})
 if (stage) {
   settingsFixture = require('./settings-window.cjs').install(testData, shell)
   if (stage === 'switch-nightly') app.setVersion(settingsFixture.nightly)
@@ -172,7 +184,10 @@ dialog.showMessageBox = async (win, options) => {
       assert.match(options.detail, /history/i)
       return { response: stage === 'draft-profile' ? 1 : 0 }
     }
-    if (options.title === 'Open verified download') {
+    if (options.title === 'Update and Restart') {
+      assert.match(options.detail, /recovery copy/)
+      assert.equal(options.defaultId, 0)
+      assert.equal(options.cancelId, 0)
       const attempts = dialogs.filter((item) => item.title === options.title)
       return { response: attempts.length === 1 ? 0 : 1 }
     }
@@ -323,6 +338,7 @@ async function exercise(win) {
           ')',
       ),
     )
+  const expect = (expression) => waitFor(() => js(expression))
   const click = (selector) =>
     js('document.querySelector(' + JSON.stringify(selector) + ').click()')
   const fill = (selector, value) =>
@@ -474,6 +490,7 @@ async function exercise(win) {
         reviewedTip,
       )
       await shot('signing-multiple')
+      await atMaxZoom({ win, js, expect }, 'Signing review')
       await require('./qol-signing-window.cjs').review({
         js,
         click,
@@ -632,6 +649,7 @@ async function exercise(win) {
   await text('Create recovery branch')
   await click('[data-action="recover"]')
   assert.ok(await js('document.querySelector("#modal").open'))
+  await atMaxZoom({ win, js, expect }, 'Recovery branch')
   await fill('#branchName', 'invalid name')
   await click('#recoveryForm [type="submit"]')
   await waitFor(() =>

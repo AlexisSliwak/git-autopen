@@ -6,6 +6,12 @@
   background: currentColor;
   mask: var(--icon) center/contain no-repeat;
 }
+@media (forced-colors: active) {
+  .icon {
+    /* The mask needs ink, including the system link and disabled colors. */
+    forced-color-adjust: preserve-parent-color;
+  }
+}
 .i-alert-circle {
   --icon: url('assets/icons/alert-circle.svg');
 }

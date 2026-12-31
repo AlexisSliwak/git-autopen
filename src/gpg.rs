@@ -143,7 +143,7 @@ impl VerificationKeys {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_secs();
-        // Parse first. RSA, ECDSA and unfamiliar packets use Git directly.
+        // Parse first. Unfamiliar packets never need the keyring and use Git.
         packet::verify(
             || {
                 self.0

@@ -1,6 +1,8 @@
 'use strict'
 
 const signingReview = (() => {
+  const { nextUnviewed, fitsClipboard } =
+    typeof module !== 'undefined' ? require('./review-list.js') : reviewList
   const actions = {
     replace: [
       'Replace signature',
@@ -60,21 +62,6 @@ const signingReview = (() => {
     for (const { id, message } of rows)
       if (listed.has(id)) subjects.set(id, message)
     return { offset: offset + rows.length, snapshot, more, subjects }
-  }
-  function nextUnviewed(rows, viewed, position, step) {
-    for (let distance = 1; distance < rows.length; distance++) {
-      const index = (position + distance * step + rows.length) % rows.length
-      if (!viewed.has(rows[index].id)) return index
-    }
-    return -1
-  }
-  function fitsClipboard(rows) {
-    // Main validates one ID width per plan and accepts 2 MiB of clipboard
-    // text. Full IDs and LF separators each take one byte per character.
-    return (
-      rows.length > 0 &&
-      rows.length * (rows[0].id.length + 1) - 1 <= 2 * 1024 * 1024
-    )
   }
   function targetIndex(value, length) {
     const text = value.trim()

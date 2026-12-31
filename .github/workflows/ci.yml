@@ -92,6 +92,9 @@ jobs:
       - name: Verify Linux installer dependencies, file paths and update formats
         if: runner.os == 'Linux' && !inputs.release_build
         run: bash scripts/verify-linux-installers.sh
+      - name: Install Stable, switch to Nightly and return to Stable
+        if: runner.os != 'Linux' && !inputs.release_build && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: node tests/desktop/installed-builds.cjs
 
   workflows:
     name: Workflow validation

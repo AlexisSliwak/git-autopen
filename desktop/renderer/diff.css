@@ -163,6 +163,10 @@
 .patch-title {
   gap: 4px;
 }
+.patch-title [data-h='diff-copy-all'] {
+  padding-inline: 5px;
+  font-size: 11.5px;
+}
 .patch-title > span:first-child {
   min-width: min(100%, 86px);
 }
@@ -368,6 +372,12 @@
   }
 }
 @container panel (max-width: 380px) {
+  .diff-file-bar label {
+    flex-basis: 88px;
+  }
+  .diff-file-nav {
+    gap: 2px;
+  }
   /* Keep the path and totals together above the revision and hunk controls. */
   .patch-title {
     gap: 2px 3px;
@@ -378,7 +388,7 @@
   .patch-title .diff-hunks {
     flex: 1 0 110px;
   }
-  .patch-title > .icon-button,
+  .patch-title > button,
   #diffSnapshot {
     order: 2;
   }

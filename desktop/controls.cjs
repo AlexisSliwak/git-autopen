@@ -1,6 +1,8 @@
 const path = require('node:path')
 const { watch } = require('node:fs')
-const { app, dialog, shell } = require('electron')
+const { app, session, shell } = require('electron')
+const { SpellChecker } = require('./spellcheck.cjs')
+const { dialog } = require('./dialogs.cjs')
 const { Preferences, decodePreferences } = require('./preferences.cjs')
 const { Session, layout } = require('./session.cjs')
 const { Diagnostics } = require('./diagnostics.cjs')
@@ -113,8 +115,7 @@ class Controls {
     this.window = window
     this.hasEdits = hasEdits
     const data = app.getPath('userData')
-    // The selected channel must survive an install in either direction. Keep
-    // session paths, logs and pending Git transactions private to each build.
+    // Keep the established settings path across Stable and Nightly updates.
     const settings = app.isPackaged
       ? path.join(app.getPath('appData'), 'Git Autopen Preferences')
       : data
@@ -193,17 +194,31 @@ class Controls {
       this.session.layout.page = 'workspace'
       this.session.history = null
     }
-    this.updater.configure(this.preferences.data.global)
+    this.spelling = new SpellChecker(
+      session.defaultSession,
+      process.platform,
+      app.getSystemLocale(),
+      (state) => {
+        const win = this.window()
+        if (win && !win.isDestroyed())
+          win.webContents.send('autopen:spelling', state)
+      },
+    )
+    this.configure(this.preferences.data.global)
     this.watchPermissions()
     this.timer = setInterval(
       async () => {
-        // The other channel may have disabled background requests.
+        // Preferences may have changed outside this process.
         await this.sync()
         await this.updater.check(true)
       },
       6 * 60 * 60 * 1000,
     )
     this.timer.unref()
+  }
+  configure(settings) {
+    this.spelling.configure(settings)
+    this.updater.configure(settings)
   }
   async readPermissions() {
     const current = new Preferences(this.preferences.file)
@@ -212,7 +227,7 @@ class Controls {
   }
   watchPermissions() {
     // Atomic replacement changes the inode. Watch the shared directory so an
-    // opt-out in the other channel also stops an in-flight automatic transfer.
+    // saved opt-out also stops an in-flight automatic transfer.
     const file = this.preferences.file
     try {
       this.watcher = watch(
@@ -224,7 +239,7 @@ class Controls {
           const timer = setTimeout(async () => {
             const permissions = await this.readPermissions()
             if (this.watcher && this.reloadTimer === timer)
-              this.updater.configure(permissions)
+              this.configure(permissions)
           }, 100)
           this.reloadTimer = timer
         },
@@ -245,7 +260,7 @@ class Controls {
         draft?.profile && 'Unsaved signing profile edits',
         draft?.history && 'Unsaved history edits',
         draft &&
-          'Keep a local draft to recover when you reopen this repository in this channel. Discard edits removes the draft. Neither choice changes Git.',
+          'Keep a local draft to recover when you reopen this repository. Discard edits removes the draft. Neither choice changes Git.',
         downloading &&
           'The current download will be canceled. You can download it again in Settings.',
       ]
@@ -327,6 +342,7 @@ class Controls {
       draftKey: this.drafts.key,
       recoveryDraft: this.drafts.offer,
       preferences: this.preferences.view(this.workspace.projectKey()),
+      spelling: this.spelling.view(),
       runningNotes: whatsNew(app.getVersion()),
       update: this.updater.view(),
       layout: this.session.layout,
@@ -337,14 +353,14 @@ class Controls {
   }
   async sync() {
     await this.preferences.load()
-    this.updater.configure(this.preferences.data.global)
+    this.configure(this.preferences.data.global)
     return this.view()
   }
   async edit(work) {
     try {
       await work()
     } finally {
-      this.updater.configure(this.preferences.data.global)
+      this.configure(this.preferences.data.global)
     }
     await this.saveSession()
     return this.view()
@@ -365,7 +381,7 @@ class Controls {
         'Finish your history edits and save your signing profile before installing. Choose Later to keep the download.',
       )
   }
-  register(handle) {
+  register(handle, install) {
     const win = this.window
     handle('pinRecent', (dir, pinned) =>
       this.session.pinRecent(win(), this.sessionRepository(), dir, pinned),
@@ -377,12 +393,18 @@ class Controls {
       this.session.labelRecent(win(), this.sessionRepository(), dir, label),
     )
     handle('layout', async (data, history) => {
-      this.session.layout = layout(data)
+      // Zoom is changed independently, including during an in-flight operation.
+      this.session.layout = layout({ ...data, zoom: this.session.layout.zoom })
       this.session.rememberHistory(history)
       await this.saveSession()
       return this.session.warning
     })
     handle('settings', () => this.sync())
+    handle('retryDictionaries', async () => {
+      await this.sync()
+      this.spelling.retry()
+      return this.view()
+    })
     handle('readDraft', () => this.drafts.read())
     handle('recheckDraft', () =>
       this.drafts.recheck(this.workspace.projectKey()),
@@ -482,7 +504,7 @@ class Controls {
           win(),
           'Restore defaults',
           'Restore default preferences for both channels?',
-          'This switches to Stable and manual checks, turns off background downloads and resets shortcuts, notices and appearance overrides. Your profiles, Git history, recent folders and recovery records will stay intact.',
+          'This switches to Stable and manual checks, turns off automatic installer downloads, restores spell checking in the system language and resets shortcuts, notices and appearance overrides. Your profiles, Git history, recent folders and recovery records will stay intact.',
           'Restore defaults',
         ))
       )
@@ -511,7 +533,9 @@ class Controls {
             (settings.autoDownload ? 'On' : 'Off') +
             '\nRestore last repository: ' +
             (settings.restore ? 'On' : 'Off') +
-            '\nThis also replaces shortcuts and appearance overrides. Signing profiles and recovery records stay intact. You’ll choose separately before enabling new automatic checks or downloads.',
+            '\nSpell checking: ' +
+            this.spelling.describe(settings) +
+            '\nThis also replaces shortcuts and appearance overrides. Signing profiles and recovery records stay intact. You’ll choose separately before enabling new automatic update checks or installer downloads.',
           'Import preferences',
         ))
       )
@@ -593,16 +617,16 @@ class Controls {
         async (asset) => {
           const accepted = await confirm(
             win(),
-            'Open verified download',
-            'Open the Git Autopen ' + asset.version + ' installer?',
+            'Update and Restart',
+            'Replace this copy with Git Autopen ' + asset.version + '?',
             asset.name +
-              '\n\nThe SHA-256 matches the GitHub release. Finish any work before installing. Review the publisher and any warnings from your operating system.',
-            'Open installer',
+              '\n\nGit Autopen will download a recovery copy of your current version from GitHub, verify both packages, then close and restart here. Your settings and repositories stay in place. Your system may ask for permission to install or restore the app.',
+            'Update and Restart',
           )
           if (accepted) await this.checkInstall()
           return accepted
         },
-        (file) => shell.openPath(file),
+        install,
         (file) => shell.showItemInFolder(file),
         revealOnly === true,
       )

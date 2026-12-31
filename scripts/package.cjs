@@ -1,4 +1,5 @@
-const { readFileSync } = require('node:fs')
+const { readFileSync, writeFileSync } = require('node:fs')
+const { createHash } = require('node:crypto')
 const path = require('node:path')
 const { build } = require('electron-builder')
 const { extractFile, listPackage } = require('@electron/asar')
@@ -31,16 +32,28 @@ async function afterPack({ appOutDir, packager }) {
           'Resources',
         )
       : path.join(appOutDir, 'resources')
-  const engine =
-    process.platform === 'win32' ? 'autopen-engine.exe' : 'autopen-engine'
-  const bundled = readFileSync(path.join(resources, 'engine', engine))
-  if (
-    !bundled.length ||
-    !bundled.equals(readFileSync(path.join('build', 'engine', engine)))
-  )
-    throw new Error('The bundled engine differs from the native release build.')
+  for (const name of ['autopen-engine', 'autopen-update']) {
+    const binary = name + (process.platform === 'win32' ? '.exe' : '')
+    const bundled = readFileSync(path.join(resources, 'engine', binary))
+    if (
+      !bundled.length ||
+      !bundled.equals(readFileSync(path.join('build', 'engine', binary)))
+    )
+      throw new Error(
+        'The bundled ' + name + ' differs from the native release build.',
+      )
+  }
 
   const archive = path.join(resources, 'app.asar')
+  // The supervisor can identify a completed replacement even if the native
+  // installer exits without reporting its result.
+  const digest = createHash('sha256')
+    .update(readFileSync(archive))
+    .digest('hex')
+  writeFileSync(
+    path.join(resources, 'update-version'),
+    metadata.version + '\n' + digest + '\n',
+  )
   const packed = JSON.parse(extractFile(archive, 'package.json').toString())
   for (const [key, value] of Object.entries(metadata)) {
     if (packed[key] !== value)
@@ -58,17 +71,21 @@ async function afterPack({ appOutDir, packager }) {
   for (const file of [
     'LICENSE',
     'desktop/main.cjs',
+    'desktop/window.cjs',
+    'desktop/dialogs.cjs',
     'desktop/preload.cjs',
     'desktop/workspace.cjs',
     'desktop/history.cjs',
     'desktop/controls.cjs',
     'desktop/preferences.cjs',
+    'desktop/spellcheck.cjs',
     'desktop/profile-transfer.cjs',
     'desktop/session.cjs',
     'desktop/storage.cjs',
     'desktop/diagnostics.cjs',
     'desktop/drafts.cjs',
     'desktop/updater.cjs',
+    'desktop/installation.cjs',
     'desktop/releases.cjs',
     'desktop/release-info.cjs',
     'desktop/renderer/index.html',
@@ -76,6 +93,7 @@ async function afterPack({ appOutDir, packager }) {
     'desktop/renderer/icons.css',
     'desktop/renderer/assets/ink.svg',
     'desktop/renderer/app.js',
+    'desktop/renderer/window.js',
     'desktop/renderer/navigation.js',
     'desktop/renderer/tracked-files.js',
     'desktop/renderer/backups.js',
@@ -94,11 +112,15 @@ async function afterPack({ appOutDir, packager }) {
     'desktop/renderer/commit-menu.js',
     'desktop/renderer/history.css',
     'desktop/renderer/signing.js',
+    'desktop/renderer/review-list.js',
     'desktop/renderer/signing-review.js',
     'desktop/renderer/signing-review.css',
     'desktop/renderer/diff.js',
+    'desktop/renderer/split-patch.js',
+    'desktop/renderer/editor-controls.js',
     'desktop/renderer/editor.js',
     'desktop/renderer/settings.js',
+    'desktop/renderer/spelling.js',
     'desktop/renderer/settings.css',
     'desktop/renderer/assets/icons/sliders.svg',
     'desktop/renderer/assets/icons/download.svg',
@@ -127,14 +149,14 @@ build({
     productName:
       process.platform === 'linux' ? metadata.name : metadata.productName,
     linux: { desktop: { entry: { Name: metadata.productName } } },
-    // Scope RPM directory ownership to this channel. The package manager
+    // Scope RPM directory ownership to this installation. The package manager
     // can then remove empty folders without deleting unexpected files.
     rpm: {
       fpm: [...manifest.build.rpm.fpm, '--directories=/opt/' + metadata.name],
     },
     extraMetadata: metadata,
     mac,
-    pkg: { mustClose: [appId] },
+    pkg: { ...manifest.build.pkg, mustClose: [appId] },
     afterPack,
   },
 }).catch((error) => {

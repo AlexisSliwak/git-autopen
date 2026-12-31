@@ -2,6 +2,14 @@
 use super::wire_string;
 use crate::crypto::{base64_encode, sha512};
 use std::io::{Read, Write};
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[cfg(unix)]
+mod private;
+
+// A stalled agent must not hold up a key pair that can sign without it.
+const LISTING_DEADLINE: Duration = Duration::from_secs(3);
 
 #[cfg(unix)]
 type Connection = std::os::unix::net::UnixStream;
@@ -33,14 +41,47 @@ pub(crate) struct Agent {
     connection: Connection,
     key: Vec<u8>,
     flags: u32,
+    // Stops our own agent after the connection above closes.
+    #[cfg(unix)]
+    _owned: Option<private::PrivateAgent>,
 }
 
 impl Agent {
-    pub fn connect(key: Vec<u8>, algorithm: &str) -> Option<Self> {
-        Some(Self {
-            connection: connect()?,
+    fn new(connection: Connection, key: Vec<u8>, algorithm: &str) -> Self {
+        Self {
+            connection,
             key,
             flags: flags(algorithm),
+            #[cfg(unix)]
+            _owned: None,
+        }
+    }
+
+    pub fn connect(key: Vec<u8>, algorithm: &str) -> Option<Self> {
+        Some(Self::new(connect()?, key, algorithm))
+    }
+
+    /// Connect only when the agent already lists this exact public key.
+    pub fn connect_if_loaded(key: &[u8], algorithm: &str) -> Option<Self> {
+        let connection = holds_key(connect, key)?;
+        Some(Self::new(connection, key.to_vec(), algorithm))
+    }
+
+    /// Load a key pair into an agent that lives as long as this session.
+    #[cfg(unix)]
+    pub fn private(
+        ssh_add: &std::path::Path,
+        file: &std::path::Path,
+        key: Vec<u8>,
+        algorithm: &str,
+    ) -> Option<Self> {
+        let owned = private::PrivateAgent::start(ssh_add, file)?;
+        let socket = owned.socket();
+        // The companion file could hold a different key. Use only the pin.
+        let connection = holds_key(move || Connection::connect(socket).ok(), &key)?;
+        Some(Self {
+            _owned: Some(owned),
+            ..Self::new(connection, key, algorithm)
         })
     }
 
@@ -52,6 +93,51 @@ impl Agent {
         let signature = response(&mut self.connection)?;
         Ok(armor(&envelope(&self.key, &signature)))
     }
+}
+
+// Windows named pipes have no read timeout. On a timeout the abandoned thread
+// keeps its own connection, so a late reply can never reach a signing request.
+fn holds_key(
+    open: impl FnOnce() -> Option<Connection> + Send + 'static,
+    key: &[u8],
+) -> Option<Connection> {
+    let key = key.to_vec();
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let connection = open().filter(|mut connection| {
+                // SSH_AGENTC_REQUEST_IDENTITIES
+                connection.write_all(&[0, 0, 0, 1, 11]).is_ok()
+                    && lists_key(&mut connection, &key) == Some(true)
+            });
+            let _ = send.send(connection);
+        })
+        .ok()?;
+    receive.recv_timeout(LISTING_DEADLINE).ok()?
+}
+
+// None means that the reply was malformed and the stream cannot be reused.
+fn lists_key(input: &mut impl Read, key: &[u8]) -> Option<bool> {
+    let mut size = [0; 4];
+    input.read_exact(&mut size).ok()?;
+    let size = u32::from_be_bytes(size) as usize;
+    if !(5..=1024 * 1024).contains(&size) {
+        return None;
+    }
+    let mut body = vec![0; size];
+    input.read_exact(&mut body).ok()?;
+    // SSH_AGENT_IDENTITIES_ANSWER, then a blob and comment for each key.
+    let (12, rest) = (body[0], &body[1..]) else {
+        return None;
+    };
+    let (count, mut rest) = rest.split_at_checked(4)?;
+    let count = u32::from_be_bytes(count.try_into().ok()?);
+    let mut found = false;
+    for _ in 0..count {
+        found |= wire_string(&mut rest)? == key;
+        wire_string(&mut rest)?;
+    }
+    rest.is_empty().then_some(found)
 }
 
 fn flags(algorithm: &str) -> u32 {
@@ -169,6 +255,56 @@ mod tests {
             assert_eq!(wire_string(&mut rest).unwrap(), field);
         }
         assert!(rest.is_empty());
+    }
+
+    fn listing(keys: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![12];
+        body.extend((keys.len() as u32).to_be_bytes());
+        for key in keys {
+            string(&mut body, key);
+            string(&mut body, b"comment");
+        }
+        let mut reply = (body.len() as u32).to_be_bytes().to_vec();
+        reply.extend(body);
+        reply
+    }
+
+    #[test]
+    fn identity_listings_match_whole_keys_and_leave_the_stream_reusable() {
+        let reply = listing(&[b"other", b"key", b"last"]);
+        for (key, expected) in [
+            (&b"key"[..], true),
+            (b"other", true),
+            (b"last", true),
+            (b"ke", false),
+            (b"keys", false),
+            (b"comment", false),
+            (b"", false),
+        ] {
+            let stream = [&reply[..], b"next reply"].concat();
+            let mut stream = &stream[..];
+            assert_eq!(lists_key(&mut stream, key), Some(expected));
+            assert_eq!(stream, b"next reply");
+        }
+        assert_eq!(lists_key(&mut &listing(&[])[..], b"key"), Some(false));
+        for end in 0..reply.len() {
+            assert_eq!(lists_key(&mut &reply[..end], b"key"), None);
+        }
+        let framed = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], body].concat();
+        for bad in [
+            // An agent failure, another reply type and empty or huge frames.
+            framed(&[5]),
+            framed(&[14, 0, 0, 0, 0]),
+            framed(&[12]),
+            framed(&[]),
+            (1024 * 1024 + 1u32).to_be_bytes().to_vec(),
+            // A count that disagrees with the identities that follow.
+            framed(&[&[12, 0, 0, 0, 1][..], &reply[9..]].concat()),
+            framed(&[&[12, 0xff, 0xff, 0xff, 0xff][..], &reply[9..]].concat()),
+            framed(&[&reply[4..], &[0]].concat()),
+        ] {
+            assert_eq!(lists_key(&mut &bad[..], b"key"), None, "{bad:?}");
+        }
     }
 
     #[test]

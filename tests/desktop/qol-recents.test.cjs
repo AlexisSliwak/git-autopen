@@ -26,8 +26,8 @@ async function fixture(t) {
     await fs.mkdir(dir, { recursive: true })
     return ['binding', dir, 'main', '']
   }
-  async function restart(channel = 'stable', restore = true) {
-    const folder = path.join(root, channel)
+  async function restart(installation = 'app', restore = true) {
+    const folder = path.join(root, installation)
     const workspace = new Workspace(
       engine,
       path.join(folder, 'recent-repositories.json'),
@@ -112,10 +112,7 @@ test('moving a pin rejects stale names, invalid positions and failed storage wit
 
 test('local labels identify recent folders without renaming, reordering or opening them', async (t) => {
   const { dirs, calls, restart } = await fixture(t)
-  const { workspace, session, save, pin, label } = await restart(
-    'stable',
-    false,
-  )
+  const { workspace, session, save, pin, label } = await restart('app', false)
   const [first, second] = dirs
   await workspace.open(first)
   await workspace.open(second)
@@ -139,9 +136,9 @@ test('local labels identify recent folders without renaming, reordering or openi
   const reopened = await restart()
   assert.deepEqual(reopened.workspace.state().recent, expected)
   assert.equal(calls.length, 2)
-  const nightly = await restart('nightly')
-  await nightly.workspace.open(first)
-  assert.equal(nightly.workspace.state().recent[0].label, undefined)
+  const legacy = await restart('old-nightly')
+  await legacy.workspace.open(first)
+  assert.equal(legacy.workspace.state().recent[0].label, undefined)
   await reopened.label(first, '')
   assert.deepEqual((await restart()).workspace.state().recent, state.recent)
 })
@@ -313,12 +310,12 @@ test('seven pins keep one slot free and eviction removes the oldest unpinned ent
   assert.equal(pinnedDirs(next.workspace.state()).length, 7)
 })
 
-test('pins stay private to the channel and independent of automatic reopen', async (t) => {
+test('pins stay private to the installation and independent of automatic reopen', async (t) => {
   const {
     dirs: [dir],
     restart,
   } = await fixture(t)
-  const { workspace, pin, session, save } = await restart('stable', false)
+  const { workspace, pin, session, save } = await restart('app', false)
   await workspace.open(dir)
   await Promise.all([pin(dir, true), save()])
   const data = await readJSON(session.file)
@@ -329,12 +326,12 @@ test('pins stay private to the channel and independent of automatic reopen', asy
   assert.ok(!JSON.stringify(data).includes(path.basename(dir)))
   assert.deepEqual(await readJSON(workspace.storage), [dir])
   assert.deepEqual(
-    pinnedDirs((await restart('stable', false)).workspace.state()),
+    pinnedDirs((await restart('app', false)).workspace.state()),
     [dir],
   )
-  const nightly = await restart('nightly', false)
-  await nightly.workspace.open(dir)
-  assert.deepEqual(pinnedDirs(nightly.workspace.state()), [])
+  const legacy = await restart('old-nightly', false)
+  await legacy.workspace.open(dir)
+  assert.deepEqual(pinnedDirs(legacy.workspace.state()), [])
   await Promise.all([pin(dir, false), save()])
   assert.deepEqual((await readJSON(session.file)).pinnedRecent, [])
 })

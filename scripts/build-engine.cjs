@@ -7,8 +7,7 @@ const result = spawnSync(
   'cargo',
   [
     'build',
-    '--bin',
-    'autopen-engine',
+    '--bins',
     '--release',
     '--locked',
     '--message-format=json-render-diagnostics',
@@ -17,18 +16,19 @@ const result = spawnSync(
 )
 if (result.error) throw result.error
 if (result.status !== 0) process.exit(result.status ?? 1)
-const artifact = result.stdout
+const artifacts = result.stdout
   .trim()
   .split('\n')
   .map(JSON.parse)
-  .find(
-    (record) => record.target?.name === 'autopen-engine' && record.executable,
-  )
-if (!artifact)
-  throw new Error('Cargo did not report the signing engine executable.')
+  .filter((record) => record.executable)
 const destination = path.join(root, 'build', 'engine')
 mkdirSync(destination, { recursive: true })
-copyFileSync(
-  artifact.executable,
-  path.join(destination, path.basename(artifact.executable)),
-)
+for (const name of ['autopen-engine', 'autopen-update']) {
+  const artifact = artifacts.find((record) => record.target?.name === name)
+  if (!artifact)
+    throw new Error('Cargo did not report the ' + name + ' executable.')
+  copyFileSync(
+    artifact.executable,
+    path.join(destination, path.basename(artifact.executable)),
+  )
+}

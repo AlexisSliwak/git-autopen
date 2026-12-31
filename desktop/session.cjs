@@ -9,7 +9,8 @@ const pages = [
   'settings',
   'guide',
 ]
-const sections = ['general', 'updates', 'shortcuts', 'support']
+const sections = ['general', 'editor', 'updates', 'shortcuts', 'support']
+const zoomLevels = [80, 90, 100, 110, 125, 150]
 
 function calendarDay(value) {
   return (
@@ -106,6 +107,7 @@ function layout({
   page,
   section,
   collapsed,
+  zoom,
   inspectorWidth = null,
   diffSplit,
 } = {}) {
@@ -119,6 +121,7 @@ function layout({
     page,
     section,
     collapsed,
+    zoom: zoomLevels.includes(zoom) ? zoom : 100,
     diffSplit: diffSplit === true,
     inspectorWidth:
       Number.isSafeInteger(inspectorWidth) &&
@@ -184,7 +187,11 @@ class Session {
   constructor(file, workspace) {
     this.file = file
     this.workspace = workspace
-    this.layout = { page: 'workspace', section: 'general', collapsed: false }
+    this.layout = layout({
+      page: 'workspace',
+      section: 'general',
+      collapsed: false,
+    })
     this.repository = null
     this.history = null
     this.maximized = false
@@ -270,4 +277,4 @@ class Session {
   }
 }
 
-module.exports = { Session, layout, windowBounds }
+module.exports = { Session, layout, windowBounds, zoomLevels }

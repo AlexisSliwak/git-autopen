@@ -1,6 +1,7 @@
 //! Stream undeltified objects into a single pack. Git installs the pack only
 //! after validating the trailer, so readers must wait for finish().
 use std::io::{self, BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
 use std::thread::{self, JoinHandle};
 
@@ -55,7 +56,7 @@ fn collect(handle: &mut Option<Reader>) -> Result<Vec<u8>, String> {
 /// transaction has finished. Never remove a marker owned by another writer.
 #[must_use]
 pub(crate) struct PackKeep {
-    path: std::path::PathBuf,
+    path: PathBuf,
     marker: String,
 }
 
@@ -85,7 +86,7 @@ impl Drop for PackKeep {
 
 struct IndexPack {
     marker: String,
-    directory: std::path::PathBuf,
+    directory: PathBuf,
     child: Child,
     input: Option<BufWriter<ChildStdin>>,
     output: Option<Reader>,
@@ -93,15 +94,20 @@ struct IndexPack {
 }
 
 impl IndexPack {
-    fn start(git: &Git) -> Result<Self, String> {
-        let path = git.capture(&[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects/pack",
-        ])?;
-        super::check_status(&path, "could not locate the Git pack directory")?;
-        let directory = super::path_from_output(path.stdout)?;
+    fn start(git: &Git, directory: Option<PathBuf>) -> Result<Self, String> {
+        let directory = match directory {
+            Some(path) => path,
+            None => {
+                let path = git.capture(&[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "objects/pack",
+                ])?;
+                super::check_status(&path, "could not locate the Git pack directory")?;
+                super::path_from_output(path.stdout)?
+            }
+        };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "could not timestamp the Git pack marker")?
@@ -258,6 +264,8 @@ fn entry_header(kind: u8, mut size: usize, out: &mut Vec<u8>) {
 
 pub struct CommitWriter<'a> {
     git: &'a Git,
+    // Known from the safety check when Git could report it on one line.
+    directory: Option<PathBuf>,
     process: Option<IndexPack>,
     checksum: Checksum,
     buffer: Vec<u8>,
@@ -269,6 +277,7 @@ impl<'a> CommitWriter<'a> {
         git: &'a Git,
         oid_len: usize,
         expected_objects: usize,
+        directory: Option<PathBuf>,
     ) -> Result<Self, String> {
         let checksum = match oid_len {
             40 => Checksum::Sha1(Sha1::new()),
@@ -278,6 +287,7 @@ impl<'a> CommitWriter<'a> {
         let header = pack_header(expected_objects)?;
         Ok(Self {
             git,
+            directory,
             process: None,
             checksum,
             buffer: header.to_vec(),
@@ -315,7 +325,9 @@ impl<'a> CommitWriter<'a> {
     fn send_entries(&mut self) -> Result<(), String> {
         let process = match &mut self.process {
             Some(process) => process,
-            None => self.process.insert(IndexPack::start(self.git)?),
+            None => self
+                .process
+                .insert(IndexPack::start(self.git, self.directory.take())?),
         };
         process.send(&self.buffer, false)?;
         self.checksum.update(&self.buffer);

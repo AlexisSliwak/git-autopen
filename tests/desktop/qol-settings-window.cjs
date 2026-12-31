@@ -498,7 +498,7 @@ async function exercise({
   await click('[data-action=closeNotes]')
   assert.ok(await js('document.querySelector("#updateStatus details").open'))
 
-  // Simulate the other channel withdrawing this offer. The displayed notes
+  // Simulate a channel change withdrawing this offer. The displayed notes
   // and search result stay readable until the user switches versions.
   await click('[data-action=offeredNotes]')
   await key('f', true)

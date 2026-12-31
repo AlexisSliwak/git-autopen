@@ -250,6 +250,63 @@ test('each drawn edge in a wide DAG lands on its parent, including independent f
     }
   }
 })
+test('new tracks always take the lowest free lane, including released and repeated ones', () => {
+  let seed = 7
+  const random = (n) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return Math.floor((seed / 2147483648) * n)
+  }
+  let released = 0
+  let repeated = 0
+  for (let round = 0; round < 60; round++) {
+    const rows = []
+    for (let n = 80; n > 0; n--) {
+      const parents = Array.from({ length: random(5) }, () =>
+        Math.max(1, n - 1 - random(12)),
+      ).filter((parent) => parent < n)
+      repeated += parents.length - new Set(parents).size
+      rows.push(row(n, ...parents))
+    }
+    // Replay the drawing and track which lanes are taken after each row.
+    const taken = new Map()
+    const lowest = () => {
+      let lane = 0
+      while (taken.has(lane)) lane++
+      return lane
+    }
+    for (const entry of graph.layout(rows, { laneSpan: 1000 }).entries) {
+      const arriving = [...taken].filter(([, id]) => id === entry.row.id)
+      assert.deepEqual(
+        entry.arrivals.map((lane) => lane.column).sort((a, b) => a - b),
+        arriving.map(([lane]) => lane).sort((a, b) => a - b),
+      )
+      const column = arriving.length
+        ? Math.min(...arriving.map(([lane]) => lane))
+        : lowest()
+      assert.equal(entry.column, column)
+      for (const [lane] of arriving) taken.delete(lane)
+      assert.deepEqual(
+        entry.through.map((lane) => lane.column),
+        [...taken.keys()].sort((a, b) => a - b),
+      )
+      assert.deepEqual(
+        entry.links.map((link) => link.id),
+        [...new Set(entry.row.parents)],
+      )
+      entry.links.forEach((link, index) => {
+        const waiting = [...taken].some(([, id]) => id === link.id)
+        if (index === 0) assert.equal(link.column, column)
+        else if (waiting) return assert.equal(taken.get(link.column), link.id)
+        else {
+          assert.equal(link.column, lowest())
+          if (link.column < Math.max(-1, ...taken.keys())) released++
+        }
+        taken.set(link.column, link.id)
+      })
+    }
+  }
+  assert.ok(released > 50 && repeated > 50)
+})
 test('shallow, filtered, paginated and first-parent views distinguish hidden and pending parents', () => {
   const [first] = merge
   assert.equal(graph.layout([first]).entries[0].hidden, 3)
@@ -512,6 +569,8 @@ test('a legacy shortcut file keeps a previous custom assignment of the new histo
     projects: {},
   }
   delete data.global.autoDownload
+  delete data.global.spellCheck
+  delete data.global.spellLanguages
   delete data.global.shortcuts.history
   assert.equal(decodePreferences(data).global.shortcuts.history, '4')
   data.global.shortcuts.settings = '4'
@@ -818,4 +877,76 @@ test('impossible signature totals and truncated impacts never become a review', 
     [12, '2'],
   ])
     assert.throws(() => history.summary(fields.with(i, v)), /inconsistent/)
+})
+
+test('the focus probe uses the verified folder and graph request without touching the review', async () => {
+  const options = {
+    scope: 'head',
+    order: 'topo',
+    filter: 'grep',
+    query: 'test',
+  }
+  const review = { id: 1 }
+  const workspace = {
+    binding: 'pinned',
+    checkedDirectory: async () => '/selected',
+    review,
+  }
+  const read = async (...args) => {
+    assert.deepEqual(args, [
+      '/selected',
+      'graph-snapshot',
+      'pinned',
+      'head',
+      'topo',
+      'grep',
+      'test',
+    ])
+    return ['', id(1), id(2)]
+  }
+  assert.deepEqual(await history.graphSnapshot(workspace, options, read), {
+    branch: '',
+    head: id(1),
+    snapshot: id(2),
+    original: id(2),
+  })
+  for (const fields of [
+    ['', '', 'HEAD'],
+    ['', 'HEAD', id(1)],
+    ['', '', id(2), id(3)],
+    [],
+  ])
+    await assert.rejects(
+      history.graphSnapshot(workspace, options, async () => fields),
+    )
+  const added = [{ name: 'refs/heads/recovered', tip: id(4) }]
+  const changed = await history.graphSnapshot(
+    workspace,
+    { ...options, added },
+    async (...args) => {
+      assert.equal(args.at(-1), 'refs/heads/recovered\t' + id(4))
+      return ['refs/heads/main', '', id(6), id(2)]
+    },
+  )
+  assert.equal(changed.original, id(2))
+  assert.equal(changed.head, '')
+  await assert.rejects(
+    history.graphSnapshot(workspace, { ...options, added: {} }, read),
+    /Invalid history selection/,
+  )
+  for (const name of [
+    'refs/tags/a',
+    'refs/heads/',
+    'refs/heads/a\tb',
+    'refs/heads/a\nb',
+  ])
+    await assert.rejects(
+      history.graphSnapshot(
+        workspace,
+        { ...options, added: [{ name, tip: id(2) }] },
+        read,
+      ),
+      /Invalid history selection/,
+    )
+  assert.equal(workspace.review, review)
 })

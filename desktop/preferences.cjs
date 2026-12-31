@@ -10,6 +10,7 @@ const {
 } = require('node:fs/promises')
 const path = require('node:path')
 const { readJSON, writeJSON } = require('./storage.cjs')
+const { validLanguages } = require('./spellcheck.cjs')
 
 const defaults = {
   channel: 'stable',
@@ -17,6 +18,8 @@ const defaults = {
   autoDownload: false,
   notify: true,
   restore: true,
+  spellCheck: true,
+  spellLanguages: [],
   match: 'author',
   density: 'comfortable',
   dates: 'local',
@@ -38,7 +41,9 @@ const projectOptions = {
   dates: ['local', 'utc'],
 }
 const legacy = 'git-autopen-preferences-v1'
-const format = 'git-autopen-preferences-v2'
+const previous = 'git-autopen-preferences-v2'
+const format = 'git-autopen-preferences-v3'
+const formats = [format, previous, legacy]
 const incompatible =
   'These preferences need a newer version of Git Autopen. Open the version that saved them before changing settings or installing an update.'
 const invalid =
@@ -58,6 +63,8 @@ function checkOptions(data, project = false) {
       throw new Error(invalid)
     } else if (key === 'channel') {
       if (!['stable', 'nightly'].includes(value)) throw new Error(invalid)
+    } else if (key === 'spellLanguages') {
+      if (!validLanguages(value)) throw new Error(invalid)
     } else if (key === 'shortcuts') {
       if (!record(value)) throw new Error(invalid)
       const used = new Set()
@@ -104,7 +111,7 @@ function checkOptions(data, project = false) {
 
 function decodePreferences(value) {
   if (
-    ![format, legacy].includes(value?.format) ||
+    !formats.includes(value?.format) ||
     !record(value.projects) ||
     Object.keys(value).some(
       (key) => !['format', 'global', 'projects'].includes(key),
@@ -121,6 +128,15 @@ function decodePreferences(value) {
       throw new Error(invalid)
     global.autoCheck = false
     global.autoDownload = false
+  }
+  if (value.format !== format) {
+    if (
+      Object.hasOwn(global, 'spellCheck') ||
+      Object.hasOwn(global, 'spellLanguages')
+    )
+      throw new Error(invalid)
+    global.spellCheck = defaults.spellCheck
+    global.spellLanguages = []
   }
   if (Object.keys(global).length !== Object.keys(defaults).length)
     throw new Error(invalid)
@@ -211,15 +227,16 @@ async function lockPreferences(file) {
 
 class Preferences {
   static inDirectory(directory) {
-    // Older builds reset files they cannot decode. Leave their v1 file intact.
+    // Older builds reject extra settings. Seed the new file once and leave their copies intact.
     return new Preferences(
+      path.join(directory, 'preferences-v3.json'),
       path.join(directory, 'preferences-v2.json'),
       path.join(directory, 'preferences.json'),
     )
   }
-  constructor(file, legacyFile) {
+  constructor(file, ...olderFiles) {
     this.file = file
-    this.legacyFile = legacyFile
+    this.olderFiles = olderFiles
     this.data = initial()
     this.warning = ''
     this.needsConsent = false
@@ -227,7 +244,7 @@ class Preferences {
 
   async initialize() {
     await this.load()
-    // A pending consent prompt writes the first v2 copy with the user's choice.
+    // A pending consent prompt writes the first copy with the user's choice.
     if (this.migrating && !this.needsConsent && !this.warning) {
       try {
         await this.replace(this.data)
@@ -240,16 +257,21 @@ class Preferences {
   async load() {
     this.migrating = false
     try {
-      const saved = await readJSON(this.file).catch(async (error) => {
-        if (error.code !== 'ENOENT' || !this.legacyFile) throw error
-        const previous = await readJSON(this.legacyFile)
-        this.migrating = true
-        return previous
-      })
+      let saved
+      const files = [this.file, ...this.olderFiles]
+      for (const file of files) {
+        try {
+          saved = await readJSON(file)
+          this.migrating = file !== this.file
+          break
+        } catch (error) {
+          if (error.code !== 'ENOENT' || file === files.at(-1)) throw error
+        }
+      }
       if (
         typeof saved?.format === 'string' &&
         saved.format.startsWith('git-autopen-preferences-') &&
-        ![legacy, format].includes(saved.format)
+        !formats.includes(saved.format)
       )
         throw new Error(incompatible)
       this.data = decodePreferences(saved)
@@ -261,10 +283,11 @@ class Preferences {
       this.warning = ''
       if (!this.needsConsent) {
         this.data.global.restore = false
+        this.data.global.spellCheck = false
         this.warning =
           error.message === incompatible
             ? incompatible
-            : 'Preferences could not be read. Automatic checks and workspace restoration are off. Import a backup or restore defaults in Settings.'
+            : 'Preferences could not be read. Automatic checks, spell checking and workspace restoration are off. Import a backup or restore defaults in Settings.'
       }
     }
   }
@@ -340,7 +363,7 @@ class Preferences {
     } finally {
       await unlock().catch(() => {
         this.warning =
-          'The preferences folder is locked. Close both channels and reopen Git Autopen before saving again.'
+          'The preferences folder is locked. Close any other copies of Git Autopen and reopen the app before saving again.'
       })
     }
   }

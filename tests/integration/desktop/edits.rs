@@ -329,6 +329,7 @@ fn a_profile_swap_after_the_review_snapshot_cannot_choose_a_different_signer() {
 #[test]
 fn editing_an_unsigned_tip_leaves_signed_ancestors_out_of_verification() {
     let c = crate::signing::configured_with_algorithm("rsa2048");
+    crate::signing::write_gpg_options(&c, crate::signing::EXTERNAL_DIGEST);
     let base = c.signed_commit("signed ancestor", MATCHING, MATCHING);
     let tip = c.commit("unsigned tip", MATCHING, MATCHING);
     let trace = c.root.join("preview.trace");
@@ -590,9 +591,106 @@ fn selected_ssh_signature_uses_same_profile_and_verification_as_bulk_signing() {
     c.assert_unsigned("HEAD");
 }
 
+#[test]
+fn a_bad_signature_found_during_an_edit_never_publishes() {
+    let c = TestContext::new();
+    crate::signing::install_tampering_gpg(&c);
+    for i in 0..4 {
+        c.commit(&format!("commit {i}"), MATCHING, MATCHING);
+    }
+    let tip = c.rev_parse("HEAD");
+    let rows: Vec<_> = c
+        .commits_oldest_first()
+        .iter()
+        .map(|id| row(id, "sign", "keep", ""))
+        .collect();
+    let request = edit(&c, &rows);
+    let plan = fields(send(
+        operation(&c, None).env("AUTOPEN_REAL_GPG", &c.gpg_program),
+        &request,
+    ));
+    for bad in ["1", "2", "4"] {
+        let result = send(
+            operation(&c, Some(&plan[0]))
+                .env("AUTOPEN_REAL_GPG", &c.gpg_program)
+                .env("AUTOPEN_TAMPER_LOG", c.root.join(format!("signed-{bad}")))
+                .env("AUTOPEN_TAMPER_AT", bad),
+            &request,
+        );
+        assert_refused(&result, "did not verify with the configured fingerprint");
+        c.assert_unpublished(&tip);
+        crate::signing::assert_no_unfinished_packs(&c);
+        assert!(!c.root.join("edit-receipt").exists());
+    }
+    fields(send(
+        operation(&c, Some(&plan[0])).env("AUTOPEN_REAL_GPG", &c.gpg_program),
+        &request,
+    ));
+    c.assert_single_backup(&tip);
+    for id in c.commits_oldest_first() {
+        c.assert_signed(&id);
+    }
+}
+
+// Add a surplus zero byte to r in the ECDSA signature of a commit. OpenSSH
+// accepts it, but the engine leaves such encodings alone.
+#[cfg(unix)]
+fn with_padded_ecdsa_integer(raw: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const END: &str = "\n -----END SSH SIGNATURE-----";
+    let start = raw.find("BEGIN SSH SIGNATURE-----\n ").unwrap() + 26;
+    let end = raw.find(END).unwrap();
+    let mut blob = Vec::new();
+    let (mut bits, mut count) = (0u32, 0);
+    for byte in raw[start..end].bytes() {
+        if let Some(value) = ALPHABET.iter().position(|item| *item == byte) {
+            bits = bits << 6 | value as u32;
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                blob.push((bits >> count) as u8);
+                bits &= (1 << count) - 1;
+            }
+        }
+    }
+    // Skip the magic, version, key, namespace, reserved field and hash.
+    let length =
+        |blob: &[u8], at: usize| u32::from_be_bytes(blob[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = 10;
+    for _ in 0..4 {
+        at += 4 + length(&blob, at);
+    }
+    // The signature holds an algorithm name, then a string with r and s.
+    let value = at + 8 + length(&blob, at + 4);
+    let r = value + 4;
+    for field in [at, value, r] {
+        let longer = (length(&blob, field) + 1) as u32;
+        blob[field..field + 4].copy_from_slice(&longer.to_be_bytes());
+    }
+    blob.insert(r + 4, 0);
+    let mut encoded = String::new();
+    for (index, chunk) in blob.chunks(3).enumerate() {
+        if index % 16 == 0 && index != 0 {
+            encoded.push_str("\n ");
+        }
+        let word = chunk
+            .iter()
+            .fold(0u32, |word, byte| word << 8 | u32::from(*byte))
+            << (8 * (3 - chunk.len()));
+        for position in 0..4 {
+            encoded.push(if position <= chunk.len() {
+                char::from(ALPHABET[(word >> (18 - 6 * position)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    format!("{}{encoded}{}", &raw[..start], &raw[end..])
+}
+
 #[cfg(unix)]
 #[test]
-fn ssh_verification_only_invokes_keygen_for_matching_external_keys() {
+fn ssh_verification_only_invokes_keygen_for_external_signatures_and_one_revocation_probe() {
     use std::os::unix::fs::PermissionsExt;
     for kind in ["ed25519", "rsa", "ecdsa"] {
         let c = TestContext::new();
@@ -635,43 +733,116 @@ exec "$REAL_KEYGEN" "$@"
         )
         .unwrap();
         let trace = c.root.join("verify.trace");
-        let mut args: Vec<&str> = vec!["verify", &pgp, &changed];
+        let log_file = c.root.join("keygen.log");
+        // Return each verdict and the ssh-keygen calls it took.
+        let traced = |args: &[&str]| {
+            let _ = fs::remove_file(&log_file);
+            let result = fields(
+                request(&c, args)
+                    .env("GIT_TRACE", &trace)
+                    .env("REAL_KEYGEN", find_on_path("ssh-keygen".as_ref()).unwrap())
+                    .env("PATH", &path)
+                    .run(),
+            );
+            let log = fs::read_to_string(&log_file).unwrap_or_default();
+            assert!(!fs::read_to_string(&trace).unwrap().contains("%G?"));
+            assert!(!log.contains("find-principals"));
+            (result, log)
+        };
+        let verify = |ids: &[&str]| {
+            let args = [&["verify"], ids].concat();
+            let (result, log) = traced(&args);
+            let verdicts: Vec<_> = result
+                .chunks_exact(2)
+                .map(|row| {
+                    assert_eq!(&row[1], pin);
+                    row[0].clone()
+                })
+                .collect();
+            assert_eq!(verdicts.len(), ids.len());
+            (verdicts, log)
+        };
+        let calls = |log: &str| {
+            log.lines()
+                .filter(|line| line.starts_with("-Y verify "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        let mut args: Vec<&str> = vec![&pgp, &changed];
         args.extend(ids.iter().map(String::as_str));
         args.push(&ids[0]);
-        let result = fields(
-            request(&c, &args)
-                .env("GIT_TRACE", &trace)
-                .env("REAL_KEYGEN", find_on_path("ssh-keygen".as_ref()).unwrap())
-                .env("PATH", path)
-                .run(),
-        );
-        assert_eq!(result.len(), 16);
-        for (i, row) in result.chunks_exact(2).enumerate() {
-            assert_eq!(row[0], if i < 2 { "unverified" } else { "verified" });
-            assert_eq!(&row[1], pin);
+        let (verdicts, log) = verify(&args);
+        for (i, verdict) in verdicts.iter().enumerate() {
+            assert_eq!(verdict, if i < 2 { "unverified" } else { "verified" });
         }
-        let log = fs::read_to_string(c.root.join("keygen.log")).unwrap_or_default();
-        assert!(!fs::read_to_string(trace).unwrap().contains("%G?"));
-        assert!(!log.contains("find-principals"));
-        if kind == "ed25519" {
-            assert!(log.is_empty(), "{log}");
-        } else {
-            assert_eq!(log.lines().filter(|line| *line == "-?").count(), 1, "{log}");
-            let calls: Vec<_> = log
-                .lines()
-                .filter(|line| line.starts_with("-Y verify "))
+        assert!(log.is_empty(), "{log}");
+
+        // Only OpenSSH decides unusual encodings. Its workers share one
+        // capability probe and one allowed signers file.
+        if kind == "ecdsa" {
+            let padded: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let raw = with_padded_ecdsa_integer(&c.raw_commit(id));
+                    c.write_commit_object(raw.as_bytes())
+                })
                 .collect();
+            let broken = c.raw_commit(&padded[1]).replace("ssh 0", "changed");
+            let broken = c.write_commit_object(broken.as_bytes());
+            let mut args: Vec<_> = padded.iter().map(String::as_str).collect();
+            args.push(&broken);
+            let (verdicts, log) = verify(&args);
+            assert_eq!(verdicts[..5], ["verified"; 5]);
+            assert_eq!(verdicts[5], "unverified");
+            assert_eq!(log.lines().filter(|line| *line == "-?").count(), 1, "{log}");
+            let calls = calls(&log);
             assert_eq!(calls.len(), 6, "{log}");
             let allowed = calls[0].split(" -I ").next().unwrap();
             assert!(calls.iter().all(
                 |line| line.starts_with(allowed) && line.contains(" -I git-autopen -n git -s ")
             ));
         }
+
+        // One check of the pinned key answers for every valid signature. An
+        // invalid signature never needs it.
+        let other = keys::generate_ssh(&c, "other");
+        let everything: Vec<&str> = args.clone();
+        for (file, verdict) in [
+            (other.with_extension("pub"), "verified"),
+            (dir.join("key.pub"), "unverified"),
+            (dir.join("missing"), "unverified"),
+        ] {
+            c.git(["config", "gpg.ssh.revocationFile"])
+                .arg(&file)
+                .checked("select a revocation file");
+            let (verdicts, log) = verify(&everything);
+            assert_eq!(verdicts[..2], ["unverified", "unverified"]);
+            assert!(verdicts[2..].iter().all(|item| item == verdict));
+            let calls = calls(&log);
+            assert_eq!(calls.len(), 1, "{log}");
+            assert!(
+                calls[0].ends_with(&format!(" -r {}", file.display())),
+                "{log}"
+            );
+            assert!(verify(&[&pgp, &changed]).1.is_empty());
+        }
+
+        // Signing reuses the answer from the existing signatures.
         c.git(["config", "gpg.ssh.revocationFile"])
-            .arg(dir.join("key.pub"))
-            .checked("revoke the selected key");
-        let revoked = fields(engine(&c, &["verify", &ids[0], &ids[1]]));
-        assert_eq!((&*revoked[0], &*revoked[2]), ("unverified", "unverified"));
+            .arg(other.with_extension("pub"))
+            .checked("select a list without the signing key");
+        fs::remove_file(c.root.join("publication")).ok();
+        for i in 0..3 {
+            c.commit(&format!("more ssh {i}"), MATCHING, MATCHING);
+        }
+        let token = signing_token(&fields(engine(&c, &["preview"])));
+        let (_, log) = traced(&["apply", &token]);
+        assert_eq!(calls(&log).len(), 1, "{log}");
+        let ids = c.commits_oldest_first();
+        assert_eq!(ids.len(), 8);
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        assert!(verify(&ids).0.iter().all(|verdict| verdict == "verified"));
     }
 }
 
@@ -766,6 +937,74 @@ fn split_and_reorder_rebuild_nested_binary_trees_on_both_object_formats() {
         let names = stdout_text(&c.git_ok(["ls-tree", "--name-only", "-r", "HEAD^"]));
         assert_eq!(names.lines().collect::<Vec<_>>(), ["lib.txt", "lib/note"]);
         c.git_ok(["fsck", "--full"]);
+    }
+}
+
+#[test]
+fn reordering_a_wide_tree_matches_the_trees_git_writes() {
+    for format in ["sha1", "sha256"] {
+        let c = TestContext::new_with_object_format(Some(format));
+        // These names sort differently as files and as directories.
+        for dir in ["a", "a/b", "a-b", "a0", "z/deep/er"] {
+            fs::create_dir_all(c.repository.join(dir)).unwrap();
+            for i in 0..60 {
+                fs::write(
+                    c.repository.join(dir).join(format!("f{i}")),
+                    format!("{dir} {i}"),
+                )
+                .unwrap();
+            }
+        }
+        for name in ["a.txt", "a.b", "b", "z.txt", "z0"] {
+            fs::write(c.repository.join(name), name).unwrap();
+        }
+        c.git_ok(["add", "."]);
+        c.commit("base", MATCHING, MATCHING);
+        let steps: [(&str, &[(&str, &str)]); 5] = [
+            ("edit nested", &[("a/b/f1", "changed"), ("a/f2", "changed")]),
+            (
+                "add names",
+                &[("a.a", "new"), ("a/b.c", "new"), ("a1/x", "new")],
+            ),
+            ("edit another", &[("z/deep/er/f3", "changed")]),
+            ("remove", &[("a0/f4", ""), ("b", "")]),
+            (
+                "file becomes a directory",
+                &[("z0", ""), ("z0/inside", "new")],
+            ),
+        ];
+        let mut ids = Vec::new();
+        for (message, changes) in steps {
+            for (path, value) in changes {
+                let file = c.repository.join(path);
+                if value.is_empty() {
+                    fs::remove_file(file).unwrap();
+                } else {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, value).unwrap();
+                }
+            }
+            c.git_ok(["add", "--all"]);
+            ids.push(c.commit(message, MATCHING, MATCHING));
+        }
+        ids.reverse();
+        let order = structure(
+            &c,
+            "reorder",
+            &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        apply(&c, &order);
+        c.git_ok(["fsck", "--full", "--strict"]);
+        // Replay the same order with Git and compare every tree.
+        c.git_ok(["checkout", "-q", "--detach", &format!("{}^", ids[4])]);
+        for (position, id) in ids.iter().enumerate() {
+            c.git(["cherry-pick", id])
+                .env("GIT_COMMITTER_NAME", OTHER_NAME)
+                .env("GIT_COMMITTER_EMAIL", OTHER_EMAIL)
+                .checked("replay a commit");
+            let rebuilt = format!("main~{}^{{tree}}", ids.len() - 1 - position);
+            assert_eq!(c.rev_parse(&rebuilt), c.rev_parse("HEAD^{tree}"), "{id}");
+        }
     }
 }
 

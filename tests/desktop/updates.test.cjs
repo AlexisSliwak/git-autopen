@@ -22,7 +22,7 @@ const linux = { platform: 'linux', arch: 'x64', packageType: 'deb' }
 function release(version) {
   return {
     tag_name: 'v' + version,
-    body: '<!-- git-autopen-data:2 -->\n## What’s new\nReview your changes offline.',
+    body: '<!-- git-autopen-data:3 -->\n## What’s new\nReview your changes offline.',
     draft: false,
     prerelease: version.includes('nightly'),
     assets: expectedAssets(version).map((name) => ({
@@ -435,8 +435,9 @@ test('a release with missing, conflicting or incompatible data support can be re
   for (const body of [
     undefined,
     '',
-    '<!-- git-autopen-data:3 -->',
-    '<!-- git-autopen-data:2 -->\n<!-- git-autopen-data:1 -->',
+    '<!-- git-autopen-data:2 -->',
+    '<!-- git-autopen-data:4 -->',
+    '<!-- git-autopen-data:3 -->\n<!-- git-autopen-data:1 -->',
   ]) {
     const { updater, configure, requests } = setup(t, {
       downloads: await downloads(t),
@@ -615,7 +616,7 @@ test('a verified installer requires consent, is checked again before use, and ca
   )
 })
 
-test('an OS launch failure offers a local fallback without leaking platform errors', async (t) => {
+test('a failed installation preparation offers a safe retry without leaking platform errors', async (t) => {
   const { updater, configure } = setup(t, {
     downloads: await downloads(t),
     device: { platform: 'darwin', arch: 'arm64' },
@@ -628,7 +629,7 @@ test('an OS launch failure offers a local fallback without leaking platform erro
   await updater.download()
   await assert.rejects(
     updater.open(() => true, failed, assert.fail),
-    /Show the file in Downloads/,
+    /Could not prepare the update.*try again/,
   )
   await assert.rejects(
     updater.open(assert.fail, assert.fail, failed, true),
@@ -667,7 +668,7 @@ test('checking again reuses only an unchanged verified package and drops a moved
   )
 })
 
-test('nightly downloads follow only GitHub asset redirects and a Linux installer opens only with consent', async (t) => {
+test('nightly downloads follow only GitHub asset redirects and a Linux installation starts only with consent', async (t) => {
   const dir = await downloads(t)
   const target = 'https://release-assets.githubusercontent.com/asset?example'
   const { updater, configure } = setup(t, {

@@ -41,14 +41,9 @@ function packageIdentity(version = manifest.version) {
     throw new Error(
       'Nightly version does not match the next patch and a valid UTC date.',
     )
-  const appId = manifest.build.appId + '.nightly'
-  return {
-    name: 'git-autopen-nightly',
-    productName: manifest.productName + ' Nightly',
-    appId,
-    desktopName: appId + '.desktop',
-    version,
-  }
+  // A channel switch must replace the installed package, including its
+  // shortcuts and user data path. Only the version distinguishes the build.
+  return { ...packageIdentity(), version }
 }
 
 function releasePlan({ event, ref, run, date, versions, published }) {

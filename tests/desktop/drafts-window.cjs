@@ -411,9 +411,16 @@ async function exercise({
     const reloaded = new Promise((resolve) =>
       win.webContents.once('did-finish-load', resolve),
     )
+    await js('window.autopen.zoom(125)')
+    await waitFor(
+      () => Math.abs(win.webContents.getZoomFactor() - 1.25) < 0.001,
+    )
+    win.webContents.setZoomFactor(0.8)
     win.webContents.forcefullyCrashRenderer()
     await reloaded
     await text('Recover draft')
+    assert.ok(Math.abs(win.webContents.getZoomFactor() - 1.25) < 0.001)
+    await js('window.autopen.zoom(100)')
     await text('The window stopped unexpectedly.')
     assert.match(
       await js('window.autopen.preview().then(()=>"unexpected", e=>e.message)'),

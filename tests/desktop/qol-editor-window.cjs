@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { atMaxZoom } = require('./window-controls-window.cjs')
 
 const primary = process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'
 const press = (js, key, options = {}) =>
@@ -347,7 +348,16 @@ async function batch({ js, click, fill, changed, expect, fits, shot }) {
   await fits()
 }
 
-async function review({ js, click, fill, changed, expect, fits, shot }) {
+async function review({
+  js,
+  click,
+  fill,
+  changed,
+  expect,
+  fits,
+  shot,
+  clipboardText,
+}) {
   const count = () =>
     js('document.querySelectorAll(".impact-list article").length')
   const all = await count()
@@ -356,8 +366,27 @@ async function review({ js, click, fill, changed, expect, fits, shot }) {
   await fill('#impactFind', 'batch: ')
   await changed('#impactSide', 'after')
   assert.equal(await count(), 4)
+  const visibleIds = () =>
+    js(
+      '[...document.querySelectorAll("[data-view-impact]")].map(el=>el.dataset.viewImpact)',
+    )
+  const editedIds = await visibleIds()
+  await click('[data-h=copyImpacts]')
+  await expect(
+    `document.querySelector('#toast').textContent === 'Copied 4 original commit IDs.'`,
+  )
+  assert.equal(clipboardText(), editedIds.join('\n'))
+  await click('.impact-list article:nth-child(3) [data-h=copyImpact]')
+  await expect(
+    `document.querySelector('#toast').textContent === 'Original commit ID copied.'`,
+  )
+  assert.equal(clipboardText(), editedIds[2])
   await changed('#impactSide', 'before')
   assert.equal(await count(), 0)
+  assert.equal(
+    await js('!!document.querySelector("[data-h=copyImpacts]")'),
+    false,
+  )
   await expect(
     'document.querySelector("#applyScope").innerText.includes("Apply all edits")',
   )
@@ -385,10 +414,22 @@ async function review({ js, click, fill, changed, expect, fits, shot }) {
   assert.equal(await count(), all)
   assert.equal(await js('document.activeElement.id'), 'impactFind')
   assert.equal(await press(js, 'v'), false)
+  assert.equal(await press(js, 'n'), false)
   assert.ok(await press(js, 'Enter'))
   await expect(
     'document.activeElement.matches(".impact-list article:first-child")',
   )
+  await js(
+    'getSelection().selectAllChildren(document.activeElement.querySelector("header"))',
+  )
+  assert.ok(await js('getSelection().toString().length > 0'))
+  assert.equal(await press(js, 'c', { [primary]: true }), false)
+  await js('getSelection().removeAllRanges()')
+  assert.ok(await press(js, 'c', { [primary]: true }))
+  await expect(
+    `document.querySelector('#toast').textContent === 'Original commit ID copied.'`,
+  )
+  assert.equal(clipboardText(), (await visibleIds())[0])
   assert.ok(await press(js, 'j'))
   await expect(
     'document.activeElement.matches(".impact-list article:nth-child(2)")',
@@ -399,8 +440,25 @@ async function review({ js, click, fill, changed, expect, fits, shot }) {
     'document.querySelector(".impact-list article:first-child [data-view-impact]").checked',
   )
   assert.ok(await press(js, 'v', { repeat: true }))
+  await click('[data-h=firstUnviewed]')
+  await expect(
+    'document.activeElement.matches(".impact-list article:nth-child(2)")',
+  )
+  assert.ok(await press(js, 'N', { shiftKey: true }))
+  await expect(
+    'document.activeElement.matches(".impact-list article:last-child")',
+  )
+  assert.ok(await press(js, 'n'))
+  await expect(
+    'document.activeElement.matches(".impact-list article:nth-child(2)")',
+  )
   await click('#impactHideViewed')
   assert.equal(await count(), all - 1)
+  await click('[data-h=copyImpacts]')
+  await expect(
+    `document.querySelector('#toast').textContent === 'Copied ${all - 1} original commit IDs.'`,
+  )
+  assert.equal(clipboardText(), (await visibleIds()).join('\n'))
   await expect(
     'document.querySelector("#applyScope").innerText.includes("Apply all edits")',
   )
@@ -509,11 +567,121 @@ async function review({ js, click, fill, changed, expect, fits, shot }) {
   )
 }
 
-async function split({ js, click, fill, changed, expect, fits }) {
+async function split({ js, click, fill, changed, expect, fits, win, shot }) {
   const paths = () =>
     js(
       '[...document.querySelectorAll("[data-path-index]:checked")].map(el => el.nextElementSibling.textContent)',
     )
+  const preview = '[data-h=splitPatch]'
+  const close = async () => {
+    await click('#splitClose')
+    await expect('!document.querySelector("#splitPatch")')
+  }
+  await shot('split-editor')
+  await click(preview)
+  await expect(`document.activeElement.matches('#splitPatch .patch') &&
+    document.querySelector('#splitPatch .patch-title bdi').textContent === 'timeline.test.ts' &&
+    document.querySelectorAll('#splitPatch .code-line').length === 800 &&
+    document.querySelector('#splitEarlier').disabled &&
+    document.querySelector('#splitPatch .split-count strong').textContent === '0 in first · 2 in second' &&
+    document.querySelector('#splitPatch [aria-pressed=true]').value === '2'`)
+  await atMaxZoom({ win, js, expect }, 'Split patch')
+  const nextTop = await js(
+    'document.querySelector("#splitNext").getBoundingClientRect().top',
+  )
+  await click('#splitMore')
+  await expect(`document.querySelector('#splitPatch .patch').innerText.includes('qol-tail-marker') &&
+    !document.querySelector('#splitEarlier').disabled`)
+  for (let page = 2; page <= 4; page++) await click('#splitMore')
+  await expect(`document.querySelector('#splitPatch .patch').innerText.includes('qol-final-marker') &&
+    document.querySelector('#splitMore').disabled &&
+    document.querySelectorAll('#splitPatch .code-line').length <= 800`)
+  await click('#splitEarlier')
+  assert.equal(await js('document.querySelector("#splitMore").disabled'), false)
+  assert.ok(await press(js, 'f', { [primary]: true }))
+  await expect('document.activeElement.id === "splitPatchFind"')
+  for (const key of ['j', 'k', '1', '2'])
+    assert.equal(await press(js, key), false)
+  await fill('#splitPatchFind', 'QOL-')
+  assert.ok(await press(js, 'Enter'))
+  await expect(`document.activeElement.id === 'splitPatchFind' &&
+    document.querySelector('#splitMatches').textContent === '1 of 2' &&
+    document.querySelector('#splitPatch .current-hit strong').textContent === 'qol-' &&
+    document.querySelector('#splitPatch .current-hit').textContent.includes('qol-tail-marker')`)
+  assert.ok(await press(js, 'F3', { shiftKey: true }))
+  await expect(`document.querySelector('#splitMatches').textContent === '2 of 2' &&
+    document.querySelector('#splitPatch .current-hit').textContent.includes('qol-final-marker') &&
+    document.querySelector('#splitMore').disabled`)
+  await click('#splitFindNext')
+  await expect(
+    `document.querySelector('#splitMatches').textContent === '1 of 2'`,
+  )
+  await fill('#splitPatchFind', '<b id=fake>')
+  await click('#splitFindPrevious')
+  await expect(`document.querySelector('#splitMatches').textContent === 'No matches' &&
+    !document.querySelector('#splitPatch .current-hit, #fake')`)
+  const savedTop = await js(`(() => {
+    const patch = document.querySelector('#splitPatch .patch')
+    patch.focus()
+    patch.scrollTop = 196
+    return patch.scrollTop
+  })()`)
+  assert.ok(savedTop > 0)
+  assert.ok(await press(js, 'j'))
+  await expect(`document.querySelector('#splitPatch .patch-title bdi').textContent === 'timeline.ts' &&
+    document.querySelector('#splitPatch .patch').scrollTop === 0 &&
+    document.querySelector('#splitPatchFind').value === '' &&
+    document.querySelector('#splitPatch .add mark').innerText.includes('step = 1') &&
+    !document.querySelector('#splitPatch .patch button') &&
+    document.querySelector('#splitPatch .split-paging').hidden`)
+  assert.equal(
+    await js(
+      'document.querySelector("#splitNext").getBoundingClientRect().top',
+    ),
+    nextTop,
+  )
+  await fill('#splitPatchFind', 'number, step = 1')
+  await js('document.querySelector("#splitPatchFind").focus()')
+  assert.ok(await press(js, 'Enter', { shiftKey: true }))
+  await expect(`document.querySelector('#splitMatches').textContent === '1 of 1' &&
+    document.querySelector('#splitPatch .current-hit mark').innerText.includes('step = 1')`)
+  assert.ok(await press(js, 'Escape'))
+  await expect(`document.querySelector('#splitPatchFind').value === '' &&
+    document.activeElement.matches('#splitPatch .patch') &&
+    !document.querySelector('#splitPatch .hit')`)
+  assert.ok(await press(js, '1'))
+  assert.ok(await press(js, '2', { repeat: true }))
+  assert.equal(await press(js, '2', { [primary]: true }), false)
+  await expect(`document.querySelector('#splitPatch [aria-pressed=true]').value === '1' &&
+    document.querySelector('#splitPatch .split-count strong').textContent === '1 in first · 1 in second'`)
+  await shot('split-patch')
+  const size = win.getSize()
+  win.setSize(820, 640)
+  await expect('innerWidth < 850')
+  assert.ok(await press(js, 'k'))
+  await expect(`document.querySelector('#splitPatch [aria-pressed=true]').value === '2' &&
+    document.querySelector('#splitPatch .patch').scrollTop === ${savedTop} &&
+    document.querySelector('#splitPatch .split-paging span').textContent === 'Patch rows 801–1600' &&
+    document.querySelector('#splitPatch').scrollWidth <= document.querySelector('#splitPatch').clientWidth+1 &&
+    document.querySelector('#splitPatch footer').getBoundingClientRect().bottom <= innerHeight`)
+  await shot('split-patch-small')
+  await click('#splitPrevious')
+  await js(`document.querySelector('#splitClose').click()
+    document.activeElement.click()`)
+  await expect(`document.querySelectorAll('#splitPatch').length === 1 &&
+    document.querySelector('#splitPatch[open] .patch-title bdi').textContent === 'timeline.ts'`)
+  win.focus()
+  for (const type of ['keyDown', 'keyUp'])
+    win.webContents.sendInputEvent({ type, keyCode: 'Escape' })
+  await expect('!document.querySelector("#splitPatch")')
+  assert.deepEqual(await paths(), ['timeline.ts'])
+  await expect(
+    `document.activeElement.matches('[data-h=splitPatch][data-index="1"]')`,
+  )
+  assert.ok(await press(js, 'z', { [primary]: true }))
+  assert.deepEqual(await paths(), [])
+  win.setSize(...size)
+  await expect('innerWidth > 1250')
   await fill('#splitFind', 'TIMELINE.TEST')
   await findHere(js, '#edit-groupMessage', 'splitFind')
   await click('[data-h=includePaths]')
@@ -549,6 +717,18 @@ async function split({ js, click, fill, changed, expect, fits }) {
   )
   await changed('#splitPart', 'first')
   await expect('document.querySelectorAll("[data-path-index]").length === 1')
+  await click(preview)
+  assert.ok(await js('!document.querySelector("#splitNext, #splitPrevious")'))
+  await click('#splitPatch [value="2"]')
+  await close()
+  await expect(
+    'document.activeElement.id === "splitPart" && !!document.querySelector("#noSplitPaths")',
+  )
+  await changed('#splitPart', 'second')
+  await expect('document.querySelectorAll("[data-path-index]").length === 2')
+  await changed('#splitPart', 'all')
+  await click(`[data-path-index="${testFile}"]`)
+  await changed('#splitPart', 'first')
   await click('[data-h=excludePaths]')
   await expect(
     'document.activeElement.id === "splitPart" && !!document.querySelector("#noSplitPaths")',
@@ -579,4 +759,4 @@ async function split({ js, click, fill, changed, expect, fits }) {
   )
 }
 
-module.exports = { batch, review, split }
+module.exports = { batch, review, split, press }

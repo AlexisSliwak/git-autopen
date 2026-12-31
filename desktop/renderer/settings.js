@@ -2,6 +2,7 @@
 
 const sections = {
   general: 'General',
+  editor: 'Editor',
   updates: 'Updates',
   shortcuts: 'Shortcuts',
   support: 'Support',
@@ -17,13 +18,17 @@ const commandNames = {
   guide: 'Open history guide',
   toggleRail: 'Toggle sidebar',
 }
-const builtInShortcuts = {
-  P: 'Go to',
-  K: 'Actions',
-  F: 'Find',
-  'Shift+O': 'Switch repository',
-  L: 'Open by path',
-}
+// An object would list the 0 key first.
+const builtInShortcuts = new Map([
+  ['P', 'Go to'],
+  ['K', 'Actions'],
+  ['F', 'Find'],
+  ['Shift+O', 'Switch repository'],
+  ['L', 'Open by path'],
+  ['+', 'Zoom in'],
+  ['-', 'Zoom out'],
+  ['0', 'Reset zoom'],
+])
 const optionNames = {
   match: [
     'New profile default',
@@ -137,12 +142,23 @@ function generalSettings() {
     <section class="panel">${panelHead('Workspace', 'panels-top-left')}
       ${switchRow('restore', 'Reopen last workspace', 'Save this window’s repository, history filters and selection locally. Restore them only if the folder and history still match.')}
       ${selectRow('density', 'Adjust spacing in the workspace.')}
+      ${settingRow(
+        'windowZoom',
+        'Zoom',
+        'Saved with the window layout on this device.',
+        `<select id="windowZoom" aria-label="Zoom" aria-describedby="windowZoomHint">${model.zoomLevels
+          .map(
+            (level) =>
+              `<option value="${level}" ${model.zoom === level ? 'selected' : ''}>${level}%</option>`,
+          )
+          .join('')}</select>`,
+      )}
       ${selectRow('dates', 'Time zone for commits and backups.')}
       ${selectRow('match', 'Used for new signing profiles only.')}
     </section>
     <section class="panel project-options">${panelHead('Project overrides', 'folder-git-2')}${project}</section>
   </div><section class="panel section">${panelHead('Manage preferences', 'sliders')}
-    <div class="settings-foot"><p>Both channels use these preferences. Exports include shortcuts and worktree overrides. Signing profiles are separate.</p>
+    <div class="settings-foot"><p>Both channels use these preferences. Exports include spelling choices, shortcuts and worktree overrides. Signing profiles are separate.</p>
     <div class="actions">${button('exportPreferences', 'Export', 'download', 'mini')}${button('importPreferences', 'Import…', null, 'mini')}${button('reset', 'Restore defaults', null, 'quiet mini')}</div></div>
   </section>`
 }
@@ -229,7 +245,7 @@ function updateStatus(update = model.update) {
         : 'Downloading ' + available.name + ' · ' + percent + '%'
     actions = button('cancelUpdate', 'Cancel', null, 'mini')
     if (phase === 'downloading')
-      detail = `<progress value="${percent}" max="100" aria-label="Download progress"></progress><p>${installerSize(available.size)} · Git Autopen will verify the download before you can open it.</p>`
+      detail = `<progress value="${percent}" max="100" aria-label="Download progress"></progress><p>${installerSize(available.size)} · Git Autopen will verify the download before installation.</p>`
   } else if (phase === 'current') {
     message = 'You’re up to date on ' + name + '.'
     detail = ''
@@ -246,10 +262,10 @@ function updateStatus(update = model.update) {
       message = name + ' v' + available.version + ' · Installation paused'
     } else if (phase === 'ready') {
       detail = `<p>${escape(available.name)} · ${installerSize(available.size)}</p>
-      <p>${later ? 'Saved for later. ' : ''}Finish your work, follow the system installer prompts, then open the installed app.</p>
+      <p>${later ? 'Saved for later. ' : ''}Finish your edits before restarting. Git Autopen keeps a recovery copy until the new version starts.</p>
       <details><summary>Verified SHA-256</summary><code>${escape(available.sha256)}</code>${button('copyDigest', 'Copy SHA-256', 'copy', 'mini quiet')}</details>`
       actions =
-        button('install', 'Open installer', 'check', 'primary mini') +
+        button('install', 'Update and Restart', 'check', 'primary mini') +
         (later ? '' : button('later', 'Later', null, 'mini')) +
         button('reveal', 'Show in folder', 'folder-open', 'mini') +
         check
@@ -534,7 +550,7 @@ function updateSettings() {
 function shortcutMatches(filter, current, original) {
   if (filter === 'customized') return current !== original
   if (filter === 'unassigned') return !current
-  if (filter === 'reassigned') return Object.hasOwn(builtInShortcuts, current)
+  if (filter === 'reassigned') return builtInShortcuts.has(current)
   return true
 }
 function shortcutReference(preferences, filter, isMac = mac) {
@@ -543,8 +559,9 @@ function shortcutReference(preferences, filter, isMac = mac) {
   for (const { current, original, name } of shortcutCommands(preferences))
     if (shortcutMatches(filter, current, original)) add(current, name)
   if (!filter)
-    for (const [key, name] of Object.entries(builtInShortcuts))
+    for (const [key, name] of builtInShortcuts)
       if (!shortcutOwner(key, preferences.global.shortcuts)) add(key, name)
+  if (!filter) lines.push('F5\tRefresh the current view')
   return lines.join('\n')
 }
 function filterShortcuts(filter) {
@@ -570,7 +587,7 @@ function shortcutLink(owner, assigned = false) {
 function setShortcutLookup(control, listening) {
   control.ariaPressed = String(listening)
   content.querySelector('#shortcutLookup').textContent = listening
-    ? `Press ${mac ? '⌘' : 'Ctrl'} with a letter, number or comma to find its command. Shift is optional. Esc cancels.`
+    ? `Press ${mac ? '⌘' : 'Ctrl'} with a letter, number, comma, plus or minus to find its command. Shift is optional. Esc cancels.`
     : ''
 }
 
@@ -580,12 +597,14 @@ function lookupShortcut(event) {
     setShortcutLookup(event.target, false)
     return
   }
-  const key = shortcutCombination(event)
+  const key =
+    shortcutCombination(event) ||
+    { in: '+', out: '-', reset: '0' }[windowTools.zoomKey(event, mac)]
   if (!key) return
   event.preventDefault()
   if (event.repeat) return
   const owner = shortcutOwner(key)
-  if (!owner && !builtInShortcuts[key]) {
+  if (!owner && !builtInShortcuts.has(key)) {
     content.querySelector('#shortcutLookup').textContent =
       shortcutLabel(key) +
       ' has no binding here. Try another shortcut or press Esc.'
@@ -594,7 +613,9 @@ function lookupShortcut(event) {
   setShortcutLookup(event.target, false)
   revealSetting(owner ? `[data-binding="${owner}"]` : `[data-builtin="${key}"]`)
   announce(
-    shortcutLabel(key) + ' · ' + (commandNames[owner] || builtInShortcuts[key]),
+    shortcutLabel(key) +
+      ' · ' +
+      (commandNames[owner] || builtInShortcuts.get(key)),
   )
 }
 
@@ -662,7 +683,7 @@ function shortcutSettings() {
     const active = model.recording === action
     const label = active ? 'Press a shortcut…' : shortcutLabel(current)
     const owner = changed && shortcutOwner(original)
-    const builtIn = builtInShortcuts[current]
+    const builtIn = builtInShortcuts.get(current)
     const restore = changed
       ? `<button type="button" class="button mini quiet" data-restore-binding="${action}" aria-label="Restore ${escape(shortcutLabel(original))} for ${escape(name)}" ${owner ? 'data-block disabled' : ''}>Restore ${escape(shortcutLabel(original))}</button>`
       : ''
@@ -676,7 +697,7 @@ function shortcutSettings() {
         ${clear}</div>
       <p class="shortcut-conflict issue" role="alert"></p></div>`
   })
-  const hints = Object.entries(builtInShortcuts).map(([key, name]) => {
+  const hints = Array.from(builtInShortcuts, ([key, name]) => {
     const owner = shortcutOwner(key)
     return `<span tabindex="-1" data-builtin="${key}"><kbd>${shortcutLabel(key)}</kbd> ${owner ? '<s>' + name + '</s> · ' + shortcutLink(owner, true) : name}</span>`
   })
@@ -696,7 +717,7 @@ function shortcutSettings() {
       <p class="settings-note" id="shortcutLookup" role="status"></p>
       <p class="settings-note" id="recordHint">Use ↑ ↓ to move. Select a shortcut and press ${mac ? '⌘' : 'Ctrl'} with a letter, number or comma. Shift is optional. Backspace clears. Esc cancels.</p>
     </div>
-    <div class="builtin-shortcuts" role="group" aria-label="Built-in shortcuts">${hints.join('')}</div>
+    <div class="builtin-shortcuts" role="group" aria-label="Built-in shortcuts">${hints.join('')}<span tabindex="-1" data-builtin="F5"><kbd>F5</kbd> Refresh the current view</span></div>
     ${items.join('')}</section>`
 }
 
@@ -891,7 +912,10 @@ function supportSettings() {
 
 // The local search and Go to share the same destinations. A result can
 // only focus a control, including for imports, resets and online checks.
-function settingsDestinations({ repo, preferences } = model, isMac = mac) {
+function settingsDestinations(
+  { repo, preferences, dictionaries = [] } = model,
+  isMac = mac,
+) {
   const { global, overrides = {}, defaultGlobal = global } = preferences
   const entries = []
   function add(section, label, selector, hint, details = {}) {
@@ -935,6 +959,7 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
     '[data-switch=restore]',
     'Restore the repository and history selection at startup',
   )
+  add('general', 'Zoom', '#windowZoom', 'Window magnification · 80% to 150%')
   for (const [key, [label, options]] of Object.entries(optionNames)) {
     const values = Object.values(options).join(' · ')
     const keywords =
@@ -992,6 +1017,39 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
     '[data-action=reset]',
     'Reset preferences in both channels',
   )
+  const spellingTerms = 'spellchecker spell-checker spelling'
+  addGlobal(
+    'editor',
+    'spellCheck',
+    'Check spelling as you type',
+    '[data-switch=spellCheck]',
+    isMac
+      ? 'macOS manages spelling languages'
+      : 'Check commit messages locally',
+    spellingTerms,
+  )
+  if (!isMac) {
+    const { spellLanguages = [] } = global
+    const names = dictionaries
+      .filter((item) => spellLanguages.includes(item.code))
+      .map((item) => item.name)
+    const summary =
+      names.length > 3 ? names.length + ' languages' : names.join(', ')
+    add(
+      'editor',
+      'Spelling languages',
+      '[data-action=chooseLanguages]',
+      summary ? summary + ' · Default System language' : 'System language',
+      {
+        scope: 'global',
+        customized: spellLanguages.length > 0,
+        keywords:
+          spellingTerms +
+          ' dictionaries dictionary ' +
+          dictionaries.map((item) => item.name).join(' '),
+      },
+    )
+  }
   addGlobal(
     'updates',
     'channel',
@@ -1056,7 +1114,7 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
   for (const { action, name, current, original, changed } of shortcutCommands(
     preferences,
   )) {
-    const builtIn = builtInShortcuts[current]
+    const builtIn = builtInShortcuts.get(current)
     shortcut(
       name,
       `[data-binding="${action}"]`,
@@ -1066,7 +1124,7 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
       changed,
     )
   }
-  for (const [key, name] of Object.entries(builtInShortcuts)) {
+  for (const [key, name] of builtInShortcuts) {
     if (shortcutOwner(key, global.shortcuts)) continue
     shortcut(
       name,
@@ -1077,6 +1135,12 @@ function settingsDestinations({ repo, preferences } = model, isMac = mac) {
         : ' · Built-in',
     )
   }
+  add(
+    'shortcuts',
+    'Shortcut · Refresh the current view',
+    '[data-builtin="F5"]',
+    'F5',
+  )
   add(
     'shortcuts',
     'Find by key',
@@ -1310,7 +1374,7 @@ function returnToSettingsResults() {
   next.focus()
   return true
 }
-// A policy change in the other channel can add or remove a Customized
+// An external preference change can add or remove a Customized
 // result on any tab. Keep the focused destination, even if its index moves.
 function refreshSettingsPolicy(previous) {
   const { channel, permissions } = model.update
@@ -1476,7 +1540,22 @@ function settingsClick(event) {
     return
   const { settingIndex, clearBinding, restoreBinding, showBinding, action } =
     item.dataset
-  if (item.id === 'findShortcut') {
+  if (action === 'retryDictionaries') {
+    content
+      .querySelector('[data-action=chooseLanguages]')
+      .focus({ preventScroll: true })
+    run('Retrying dictionaries…', async () =>
+      readSettings(await api.retryDictionaries()),
+    )
+  } else if (action === 'chooseLanguages') {
+    item.focus()
+    chooseLanguages()
+  } else if (action === 'systemLanguage') {
+    content
+      .querySelector('[data-action=chooseLanguages]')
+      .focus({ preventScroll: true })
+    editSettings('preferences', 'global', 'spellLanguages', [])
+  } else if (item.id === 'findShortcut') {
     item.focus()
     setShortcutLookup(item, item.ariaPressed !== 'true')
   } else if (item.dataset.restoreOption) {
@@ -1559,6 +1638,7 @@ function settingsView() {
     .join('')
   const renderSection = {
     general: generalSettings,
+    editor: editorSettings,
     updates: updateSettings,
     shortcuts: shortcutSettings,
     support: supportSettings,

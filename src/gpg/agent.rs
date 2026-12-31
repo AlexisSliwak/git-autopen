@@ -106,9 +106,16 @@ impl Agent {
         Some(agent)
     }
 
-    fn command(&mut self, line: &str) -> Result<Vec<u8>, Failure> {
+    fn send(&mut self, lines: &str) -> Result<(), Failure> {
         let input = self.child.stdin.as_mut().ok_or_else(disconnected)?;
-        writeln!(input, "{line}").map_err(|_| disconnected())?;
+        input
+            .write_all(lines.as_bytes())
+            .and_then(|()| input.flush())
+            .map_err(|_| disconnected())
+    }
+
+    fn command(&mut self, line: &str) -> Result<Vec<u8>, Failure> {
+        self.send(&format!("{line}\n"))?;
         response(&mut self.output)
     }
 
@@ -119,21 +126,22 @@ impl Agent {
             .and_then(|d| u32::try_from(d.as_secs()).ok())
             .ok_or(Failure::Fallback)?;
         let pending = self.template.prepare(payload, time);
-        let command = format!(
+        let hash = format!(
             "SETHASH {} {}",
             self.template.hash,
             encode_hex(&pending.digest)
         );
-        if let Err(error) = self.command(&command) {
-            return Err(if self.started {
-                error
-            } else {
-                Failure::Fallback
-            });
+        if self.started {
+            // The agent accepted this key and hash before. Save a round trip.
+            self.send(&format!("{hash}\nPKSIGN\n"))?;
+            response(&mut self.output)?;
+        } else {
+            self.command(&hash).map_err(|_| Failure::Fallback)?;
+            // Never retry an ambiguous signing result or a rejected device prompt.
+            self.started = true;
+            self.send("PKSIGN\n")?;
         }
-        // Never retry an ambiguous signing result or a rejected device prompt.
-        self.started = true;
-        let signature = self.command("PKSIGN")?;
+        let signature = response(&mut self.output)?;
         pending
             .finish(&signature)
             .ok_or_else(|| Failure::Error("gpg-agent returned a malformed signature.".into()))

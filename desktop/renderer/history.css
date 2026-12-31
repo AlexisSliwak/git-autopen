@@ -543,6 +543,20 @@
   height: 14px;
   width: 14px;
 }
+#externalChange {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  background: var(--amber-wash);
+  border-block: 1px solid var(--amber-line);
+}
+#externalChange strong {
+  color: var(--amber);
+}
+#externalChange span {
+  flex: 1 1 220px;
+  white-space: normal;
+  line-height: 1.45;
+}
 .history-hint kbd {
   color: var(--ink);
   font-size: 10px;
@@ -802,6 +816,22 @@
 }
 .commit-row.selected:not(.focused) {
   background: color-mix(in srgb, var(--accent-wash) 55%, var(--panel));
+}
+@media (forced-colors: active) {
+  .commit-row.focused {
+    border-inline-start: 4px solid CanvasText;
+  }
+  .commit-row.selected {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  [data-h='toggleVisible'][aria-checked='mixed']::after {
+    border-top: 2px solid ButtonText;
+  }
+  .commit-menu button:focus {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 .row-left {
   gap: 1px;
@@ -1163,6 +1193,12 @@
   width: 28px;
   height: 28px;
   color: var(--accent);
+}
+/* Keep the footer on one line. Actions can still load ten pages. */
+@container commits (max-width:680px) {
+  .graph-footer [data-h='morePages'] {
+    display: none;
+  }
 }
 @container commits (max-width:610px) {
   .graph-labels,
@@ -1539,7 +1575,10 @@
   resize: vertical;
   color: var(--text);
   font: 12px/1.6 var(--mono);
-  max-height: 430px;
+  field-sizing: content;
+  min-height: min(attr(rows type(<number>)) * 1lh + 18px, 40vh);
+  max-height: 40vh;
+  overflow-y: auto;
 }
 .edit-field textarea:focus-visible {
   outline: 2px solid var(--accent);
@@ -1640,7 +1679,7 @@
   background: var(--field);
 }
 .edit-order li + li,
-.split-paths label + label {
+.split-file + .split-file {
   border-top: 1px solid var(--faint);
 }
 .edit-order bdi {
@@ -2599,6 +2638,18 @@
   }
 }
 @container studio (max-width:610px) {
+  .history-commands :is([data-action='preview'], [data-action='profile']) span {
+    display: none;
+  }
+  .history-commands {
+    gap: 3px;
+  }
+  .history-commands .button {
+    margin-left: 0;
+  }
+  .scope-control {
+    flex: 1 1 108px;
+  }
   #paneDivider {
     display: none;
   }
@@ -2608,11 +2659,37 @@
   .history-split:not(.expanded),
   .history-split.editing:not(.expanded) {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(160px, 1fr) minmax(100px, 1fr);
+    grid-template-rows: minmax(230px, 1fr) minmax(310px, 1.5fr);
     overflow: auto;
   }
   .inspector {
     border-top: 1px solid var(--edge);
     border-left: 0;
+  }
+}
+/* Let the whole page scroll when filters and notices leave little space.
+   Keep a usable viewport for the virtual graph and the editor underneath. */
+@media (max-height: 540px), (max-width: 720px) {
+  .show-history {
+    overflow: auto;
+    scroll-padding-top: 58px;
+  }
+  .show-history .page,
+  .history-workspace {
+    flex: 1 0 auto;
+  }
+  .history-split {
+    flex: 1 0 max(305px, 70vh);
+  }
+  @container studio (max-width:610px) {
+    .history-split:not(.expanded) {
+      flex-basis: max(550px, 113vh);
+    }
+  }
+  #finder[open] {
+    overflow: auto;
+  }
+  #jumpResults {
+    min-height: 106px;
   }
 }

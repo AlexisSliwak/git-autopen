@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 
 use super::{BatchCatFile, Git, parse_signature_verification, validate_oid};
 use crate::history::commit::{SignedCommit, extract_signature};
@@ -14,7 +14,10 @@ use crate::{gpg, ssh};
 
 const PARALLEL_THRESHOLD: usize = 4;
 const MAX_WORKERS: usize = 16;
-const BATCH_BYTES: usize = 4 * 1024 * 1024;
+// Starting a thread costs about as much as several in-process checks.
+const CHECKS_PER_WORKER: usize = 16;
+const QUEUED_COMMITS: usize = 64;
+pub(crate) const BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 impl Git {
     pub(crate) fn signature_verifier<'a>(&'a self, profile: &'a Profile) -> SignatureVerifier<'a> {
@@ -36,6 +39,9 @@ impl Git {
     }
 }
 
+/// Accepts the ID and bytes of a newly signed commit.
+pub(crate) type Submit<'a> = dyn FnMut(&str, Vec<u8>) -> Result<(), String> + 'a;
+
 pub(crate) struct SignatureVerifier<'a> {
     git: &'a Git,
     profile: &'a Profile,
@@ -43,6 +49,7 @@ pub(crate) struct SignatureVerifier<'a> {
     ssh: OnceLock<Result<ssh::VerificationKey, String>>,
     allowed: OnceLock<Result<PublicFile, String>>,
     revocations: OnceLock<Result<Option<PathBuf>, String>>,
+    ssh_revocation_ok: OnceLock<Result<bool, String>>,
     available: usize,
     pending: Vec<String>,
 }
@@ -56,6 +63,7 @@ impl<'a> SignatureVerifier<'a> {
             ssh: OnceLock::new(),
             allowed: OnceLock::new(),
             revocations: OnceLock::new(),
+            ssh_revocation_ok: OnceLock::new(),
             available: std::thread::available_parallelism().map_or(1, |count| count.get()),
             pending: Vec::new(),
         }
@@ -96,7 +104,10 @@ impl<'a> SignatureVerifier<'a> {
                     .get_or_init(|| ssh::VerificationKey::new(key, &self.profile.fingerprint))
                     .as_ref()
                     .map_err(Clone::clone)?;
-                Ok(public.verify(armor, payload, self.revocations()?.is_some()))
+                match public.verify_crypto(armor, payload) {
+                    Some(true) => self.not_revoked(key, signed).map(Some),
+                    result => Ok(result),
+                }
             }
             Signer::OpenPgp(program) => {
                 if !armor.starts_with(b"-----BEGIN PGP SIGNATURE-----") {
@@ -107,6 +118,38 @@ impl<'a> SignatureVerifier<'a> {
                     .verify(program, &self.profile.fingerprint, armor, payload))
             }
         }
+    }
+
+    // Every accepted signature uses the one pinned key, and a revocation list
+    // or KRL applies to keys. One OpenSSH check of a good signature therefore
+    // answers for the whole operation.
+    fn not_revoked(&self, key: &ssh::SshKey, signed: &SignedCommit) -> Result<bool, String> {
+        let Some(path) = self.revocations()? else {
+            return Ok(true);
+        };
+        self.ssh_revocation_ok
+            .get_or_init(|| self.verify_external(key, signed, Some(path)))
+            .clone()
+    }
+
+    fn verify_external(
+        &self,
+        key: &ssh::SshKey,
+        signed: &SignedCommit,
+        revocations: Option<&Path>,
+    ) -> Result<bool, String> {
+        let allowed = self
+            .allowed
+            .get_or_init(|| {
+                // Serialize the first capability probe with the shared
+                // file. A failed probe can retry on the next request.
+                ssh::keygen()?;
+                key.allowed_signers()
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let output = ssh::verify_external(allowed, &signed.payload, &signed.armor, revocations)?;
+        Ok(output.status.success())
     }
 
     pub fn verify_raw_commit(&self, oid: &str, raw: &[u8]) -> Result<Option<bool>, String> {
@@ -175,7 +218,7 @@ impl<'a> SignatureVerifier<'a> {
                 size += raw.len();
                 bodies.push((*oid, raw));
                 if size >= BATCH_BYTES || i + 1 == chunk.len() {
-                    results.extend(self.verify_group(&bodies)?);
+                    results.extend(self.verify_raw_batch(&bodies)?);
                     size = 0;
                     bodies.clear();
                 }
@@ -184,46 +227,38 @@ impl<'a> SignatureVerifier<'a> {
         Ok(positions.into_iter().map(|i| results[i]).collect())
     }
 
-    fn verify_group(&self, bodies: &[(&str, Vec<u8>)]) -> Result<Vec<bool>, String> {
-        let checked = map_partitions(bodies, worker_count(bodies.len(), self.available), |part| {
+    /// Verify commits that the caller has already read, in their given order.
+    pub fn verify_raw_batch(&self, items: &[(&str, Vec<u8>)]) -> Result<Vec<bool>, String> {
+        let workers =
+            worker_count(items.len(), self.available).min(items.len().div_ceil(CHECKS_PER_WORKER));
+        let checked = map_partitions(items, workers, |part| {
             part.iter()
-                .map(|(oid, raw)| {
-                    let Some(signed) = extract_signature(raw, oid.len())? else {
-                        return Ok(Some(false));
-                    };
-                    match (self.verify(&signed)?, &self.profile.signer) {
-                        (None, Signer::Ssh(key)) => {
-                            let allowed = self
-                                .allowed
-                                .get_or_init(|| {
-                                    // Serialize the first capability probe with the shared
-                                    // file. A failed probe can retry on the next request.
-                                    ssh::keygen()?;
-                                    key.allowed_signers()
-                                })
-                                .as_ref()
-                                .map_err(Clone::clone)?;
-                            let output = ssh::verify_external(
-                                allowed,
-                                &signed.payload,
-                                &signed.armor,
-                                self.revocations()?,
-                            )?;
-                            Ok(Some(output.status.success()))
-                        }
-                        (result, _) => Ok(result),
-                    }
-                })
+                .map(|(oid, raw)| self.verify_raw_commit(oid, raw))
                 .collect()
         })?;
-        let unresolved: Vec<_> = bodies
+        let unresolved: Vec<_> = items
             .iter()
             .zip(&checked)
-            .filter_map(|((oid, _), result)| result.is_none().then_some(*oid))
+            .filter_map(|(item, result)| result.is_none().then_some(item))
             .collect();
         let fallback = match &self.profile.signer {
-            Signer::OpenPgp(program) => self.git_verify(&unresolved, program)?,
-            Signer::Ssh(_) => Vec::new(),
+            Signer::OpenPgp(program) => {
+                let ids: Vec<_> = unresolved.iter().map(|(oid, _)| *oid).collect();
+                self.git_verify(&ids, program)?
+            }
+            Signer::Ssh(key) => {
+                let workers = worker_count(unresolved.len(), self.available);
+                map_partitions(&unresolved, workers, |part| {
+                    part.iter()
+                        .map(|(oid, raw)| {
+                            let Some(signed) = extract_signature(raw, oid.len())? else {
+                                return Ok(false);
+                            };
+                            self.verify_external(key, &signed, self.revocations()?)
+                        })
+                        .collect()
+                })?
+            }
         };
         let mut fallback = fallback.into_iter();
         checked
@@ -234,6 +269,118 @@ impl<'a> SignatureVerifier<'a> {
                     .ok_or_else(|| "Missing signature verification result".into())
             })
             .collect()
+    }
+
+    /// Run `write` while a worker checks each commit that it submits. Submitting
+    /// fails once a check has failed. The worker always finishes before this
+    /// returns, and an earlier failed check takes priority over a later error.
+    pub fn check_while<T>(
+        &mut self,
+        expected_commits: usize,
+        write: impl FnOnce(&mut Submit<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if expected_commits < 2 {
+            return write(&mut |oid, raw| self.check_new(oid, &raw));
+        }
+        std::thread::scope(|scope| {
+            let (send, receive) = mpsc::sync_channel::<(String, Vec<u8>)>(QUEUED_COMMITS);
+            let (checked, finished) = mpsc::channel();
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || -> Result<(), String> {
+                    for (oid, raw) in receive {
+                        self.check_new(&oid, &raw)?;
+                        let size = raw.len();
+                        drop(raw);
+                        let _ = checked.send(size);
+                    }
+                    Ok(())
+                })
+                .map_err(|error| {
+                    format!("could not start signature verification worker: {error}")
+                })?;
+            // The worker drops both channel ends when a check fails.
+            const STOPPED: &str = "signature verification stopped";
+            let mut queued = 0;
+            let result = write(&mut |oid, raw| {
+                while queued != 0 && queued + raw.len() > BATCH_BYTES {
+                    queued -= finished.recv().map_err(|_| STOPPED)?;
+                }
+                queued += raw.len();
+                send.send((oid.to_owned(), raw)).map_err(|_| STOPPED.into())
+            });
+            drop(send);
+            worker
+                .join()
+                .map_err(|_| "signature verification worker panicked")??;
+            result
+        })
+    }
+}
+
+/// Existing signatures from one chunk of a walk. Checks them in bounded groups
+/// without asking Git for the same commits again.
+pub(crate) struct SignedCommits<'v, 'a, 'id> {
+    verifier: &'v SignatureVerifier<'a>,
+    group: Vec<(&'id str, Vec<u8>)>,
+    positions: Vec<usize>,
+    size: usize,
+    oversized: Vec<(usize, &'id str)>,
+    results: Vec<bool>,
+}
+
+impl<'a> SignatureVerifier<'a> {
+    pub fn signed_commits<'v, 'id>(&'v self) -> SignedCommits<'v, 'a, 'id> {
+        SignedCommits {
+            verifier: self,
+            group: Vec::new(),
+            positions: Vec::new(),
+            size: 0,
+            oversized: Vec::new(),
+            results: Vec::new(),
+        }
+    }
+}
+
+impl<'id> SignedCommits<'_, '_, 'id> {
+    /// Larger commits are drained during the walk and read again one at a time.
+    pub const MAX_BODY: usize = BATCH_BYTES;
+
+    /// Add the next commit. `None` means that its body was too large to retain.
+    pub fn push(&mut self, oid: &'id str, body: Option<Vec<u8>>) -> Result<(), String> {
+        let position = self.results.len();
+        self.results.push(false);
+        let Some(body) = body else {
+            self.oversized.push((position, oid));
+            return Ok(());
+        };
+        self.size += body.len();
+        self.group.push((oid, body));
+        self.positions.push(position);
+        if self.size >= BATCH_BYTES {
+            self.check_group()?;
+        }
+        Ok(())
+    }
+
+    fn check_group(&mut self) -> Result<(), String> {
+        let checked = self.verifier.verify_raw_batch(&self.group)?;
+        for (position, valid) in self.positions.drain(..).zip(checked) {
+            self.results[position] = valid;
+        }
+        self.group.clear();
+        self.size = 0;
+        Ok(())
+    }
+
+    /// Return one result per pushed commit. The reader must have no queued work.
+    pub fn finish(mut self, batch: &mut BatchCatFile) -> Result<Vec<bool>, String> {
+        self.check_group()?;
+        let ids: Vec<_> = self.oversized.iter().map(|(_, oid)| *oid).collect();
+        let checked = self.verifier.verify_oids(&ids, batch)?;
+        for ((position, _), valid) in self.oversized.iter().zip(checked) {
+            self.results[*position] = valid;
+        }
+        Ok(self.results)
     }
 }
 
@@ -540,10 +687,10 @@ mod tests {
         assert!(unique_requests(&["--all"]).is_err());
     }
 
-    #[test]
-    fn empty_verification_does_not_spawn_a_process() {
+    // Neither program exists, so any process these tests start is an error.
+    fn without_programs() -> (Git, Profile) {
         let git = Git {
-            program: "nonexistent-git-for-empty-verification".into(),
+            program: "nonexistent-git-for-verification".into(),
             repository: None,
         };
         let profile = Profile {
@@ -551,8 +698,97 @@ mod tests {
             email: "probe@example.test".into(),
             fingerprint: FINGERPRINT.into(),
             match_field: MatchField::Author,
-            signer: Signer::OpenPgp("nonexistent-gpg-for-empty-verification".into()),
+            signer: Signer::OpenPgp("nonexistent-gpg-for-verification".into()),
         };
+        (git, profile)
+    }
+
+    // Without a signature the check fails at once. A well-formed signature that
+    // only GnuPG can judge stays pending.
+    fn raw_commit(pending: bool, size: usize) -> Vec<u8> {
+        let mut raw = format!("tree {FIRST}\nauthor A <a> 0 +0000\ncommitter A <a> 0 +0000\n");
+        if pending {
+            // An empty version 4 signature with SHA-224 as its digest.
+            raw.push_str("gpgsig -----BEGIN PGP SIGNATURE-----\n \n iAoEABYLAAAAAAAA\n -----END PGP SIGNATURE-----\n");
+        }
+        raw.push('\n');
+        let mut raw = raw.into_bytes();
+        raw.resize(raw.len() + size, b'x');
+        raw
+    }
+
+    fn numbered(index: usize) -> String {
+        format!("{index:040x}")
+    }
+
+    #[test]
+    fn background_checks_see_every_commit_in_order_with_bounded_queues() {
+        let (git, profile) = without_programs();
+        // One commit is checked inline. The rest use the worker, including one
+        // that is larger than the whole budget and more than fit the queue.
+        for sizes in [
+            vec![0],
+            vec![10; 3 * QUEUED_COMMITS],
+            vec![BATCH_BYTES + 1, 0, BATCH_BYTES + 1],
+            vec![BATCH_BYTES / 2; 6],
+        ] {
+            let mut verifier = git.signature_verifier(&profile);
+            let count = sizes.len();
+            let result = verifier.check_while(count, |submit| {
+                for (index, size) in sizes.into_iter().enumerate() {
+                    submit(&numbered(index), raw_commit(true, size))?;
+                }
+                Ok("written")
+            });
+            assert_eq!(result.unwrap(), "written");
+            let expected: Vec<_> = (0..count).map(numbered).collect();
+            assert_eq!(verifier.pending, expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_background_check_stops_the_writer_and_wins_over_its_error() {
+        let (git, profile) = without_programs();
+        for (count, failing) in [(1, 0), (2, 0), (2, 1), (500, 7), (500, 499)] {
+            for size in [0, BATCH_BYTES / 2] {
+                if size != 0 && count > 100 && failing > 10 {
+                    continue;
+                }
+                let mut submitted = 0;
+                let mut verifier = git.signature_verifier(&profile);
+                let result = verifier.check_while(count, |submit| {
+                    for index in 0..count {
+                        submit(&numbered(index), raw_commit(index != failing, size))?;
+                        submitted += 1;
+                    }
+                    Err::<(), _>("a later writer error".to_owned())
+                });
+                assert_eq!(result, Err(failed_verification(&numbered(failing))));
+                // Only a bounded number of commits can follow the bad one.
+                assert!(submitted <= failing + QUEUED_COMMITS + 3, "{submitted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_writer_error_is_returned_after_the_queued_checks_finish() {
+        let (git, profile) = without_programs();
+        for count in [1, 2, 40] {
+            let mut verifier = git.signature_verifier(&profile);
+            let result = verifier.check_while(count, |submit| {
+                for index in 0..count {
+                    submit(&numbered(index), raw_commit(true, 100))?;
+                }
+                Err::<(), _>("signing failed".to_owned())
+            });
+            assert_eq!(result.unwrap_err(), "signing failed");
+            assert_eq!(verifier.pending.len(), count);
+        }
+    }
+
+    #[test]
+    fn empty_verification_does_not_spawn_a_process() {
+        let (git, profile) = without_programs();
         assert_eq!(
             git.signatures_match_profile(&[], &profile, &mut None)
                 .unwrap(),

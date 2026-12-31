@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::process::check_status;
+use crate::process::{both, check_status};
 use crate::profile::{CONFIG_KEY, Profile};
 
 mod batch;
@@ -15,12 +15,12 @@ mod transaction;
 mod trees;
 pub(crate) use trees::{PendingTrees, TreeBuilder};
 mod verify;
+pub(crate) use verify::{SignatureVerifier, SignedCommits, Submit};
 mod walk;
 mod write;
 pub use batch::BatchCatFile;
 pub use browse::GraphQuery;
-use write::CommitWriter;
-pub(crate) use write::PackKeep;
+pub(crate) use write::{CommitWriter, PackKeep};
 
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -213,9 +213,17 @@ impl Git {
     }
 
     pub fn prepare_history_rewrite(&self) -> Result<(String, String), String> {
+        let (branch, tip, _) = self.prepare_history_rewrite_with_pack()?;
+        Ok((branch, tip))
+    }
+
+    /// Also return the pack directory when Git could report it unambiguously.
+    pub(crate) fn prepare_history_rewrite_with_pack(
+        &self,
+    ) -> Result<(String, String, Option<PathBuf>), String> {
         // Ask for the OID before switching rev-parse to symbolic output.
-        // Only accept the combined result when both native paths fit one line.
-        let output = self.capture(&[
+        // Only accept the combined result when every native path fits one line.
+        let query = [
             "rev-parse",
             "--is-bare-repository",
             "--is-shallow-repository",
@@ -224,13 +232,25 @@ impl Git {
             "HEAD",
             "--git-path",
             "info/grafts",
+            "--git-path",
+            "objects/pack",
             "HEAD^{commit}",
             "--symbolic-full-name",
             "HEAD",
-        ])?;
+        ];
+        // Run the read-only checks together, but judge them in a fixed order
+        // below. Only a bound repository is known to have a worktree in advance.
+        // Other ref listings omit dangling symbolic refs, so ask git-replace.
+        let has_worktree = self.repository.as_ref().is_some_and(|repo| !repo.bare);
+        let ((output, replacements), early_status) = both(
+            || both(|| self.capture(&query), || self.capture(&["replace", "-l"])),
+            || has_worktree.then(|| self.tracked_status()),
+        )
+        .and_then(|(first, status)| Ok((first?, status)))?;
+        let output = output?;
         let lines: Vec<_> = output.stdout.split_inclusive(|b| *b == b'\n').collect();
         let (state, grafts, resolved) = match lines.as_slice() {
-            [bare, shallow, head, grafts, oid, branch]
+            [bare, shallow, head, grafts, pack, oid, branch]
                 if output.status.success()
                     && branch.starts_with(b"refs/heads/")
                     && output.stderr.is_empty() =>
@@ -241,6 +261,7 @@ impl Git {
                     Some((
                         parse_one_line(branch.to_vec(), "current branch")?,
                         parse_oid_output(oid.to_vec())?,
+                        Some(path_from_output(pack.to_vec())?),
                     )),
                 )
             }
@@ -290,7 +311,7 @@ impl Git {
             );
         }
 
-        let replacements = self.capture(&["replace", "-l"])?;
+        let replacements = replacements?;
         check_status(&replacements, "could not inspect replacement objects")?;
         if !replacements.stdout.is_empty() {
             return Err(
@@ -324,7 +345,7 @@ impl Git {
         }
 
         if !state.is_bare {
-            let status = self.tracked_status()?;
+            let status = early_status.unwrap_or_else(|| self.tracked_status())?;
             if !status.is_empty() {
                 // The status bytes alone block rewriting, even if the details are malformed.
                 let details = tracked_changes(&status)
@@ -352,7 +373,7 @@ impl Git {
         let head = self.capture(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
         check_status(&head, "the current branch has no commit history")?;
         let head = parse_oid_output(head.stdout)?;
-        Ok((branch, head))
+        Ok((branch, head, None))
     }
 
     fn tracked_status(&self) -> Result<Vec<u8>, String> {
@@ -396,8 +417,9 @@ impl Git {
         &self,
         oid_len: usize,
         expected_objects: usize,
+        directory: Option<PathBuf>,
     ) -> Result<CommitWriter<'_>, String> {
-        CommitWriter::start(self, oid_len, expected_objects)
+        CommitWriter::start(self, oid_len, expected_objects, directory)
     }
 
     pub fn update_branch_with_backup(

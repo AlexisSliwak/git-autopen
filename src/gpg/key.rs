@@ -1,5 +1,6 @@
 //! Parse GnuPG key metadata without process or filesystem access.
 
+use crate::crypto::{PreparedEcdsaKey, PreparedEd25519Key, PreparedRsaKey};
 use crate::profile::normalize_fingerprint;
 
 #[derive(Debug)]
@@ -134,10 +135,11 @@ pub(super) fn signing_grip(
         return None;
     }
     match (algorithm, key.curve.as_str(), hash) {
-        (1, _, 8 | 10)
+        (1, _, 8..=10)
         | (22, "ed25519", 8 | 10)
         | (19, "nistp256" | "secp256k1", 8 | 10)
-        | (19, "nistp384" | "nistp521", 10) => key.grip,
+        | (19, "nistp384", 9 | 10)
+        | (19, "nistp521", 10) => key.grip,
         _ => None,
     }
 }
@@ -278,13 +280,23 @@ fn parse_key_record(mut fields: std::str::Split<'_, char>) -> KeyRecord {
     }
 }
 
+/// Prepared public material from an export that matched the listed fingerprint.
+#[derive(Debug)]
+pub(super) enum PublicKeyMaterial {
+    /// `None` is a noncanonical or small-order point. No signature can match.
+    Ed25519(Option<PreparedEd25519Key>),
+    Rsa(PreparedRsaKey),
+    Ecdsa(PreparedEcdsaKey),
+}
+
 pub(super) struct PublicKey {
     pub fingerprint: [u8; 20],
     pub created: u64,
     pub expires: Option<u64>,
     pub valid: bool,
     pub signing: bool,
-    pub ed25519: Option<[u8; 32]>,
+    /// `None` leaves this key's signatures to GnuPG.
+    pub material: Option<PublicKeyMaterial>,
 }
 
 // Require an unambiguous v4 certificate. Never interpret public records as
@@ -318,8 +330,8 @@ pub(super) fn public_keys(listing: &[u8], primary: &str) -> Option<Vec<PublicKey
                     expires,
                     valid: record.valid
                         && (tag == b"sub" || record.aggregate_signing || record.signing),
-                    signing: record.signing && record.algorithm == Some(22),
-                    ed25519: None,
+                    signing: record.signing && matches!(record.algorithm, Some(1 | 19 | 22)),
+                    material: None,
                 });
             }
             b"fpr" => {
@@ -479,6 +491,7 @@ mod tests {
             assert_eq!(lookup(&good).as_deref(), Some(FALLBACK_SUBKEY));
             assert!(signing_grip(good.as_bytes(), PRIMARY, SUBKEY, 1, 10).is_none());
             assert!(signing_grip(good.as_bytes(), PRIMARY, SUBKEY, 22, 9).is_none());
+            assert!(signing_grip(good.as_bytes(), PRIMARY, SUBKEY, 22, 11).is_none());
             assert!(lookup(&format!("{good}{grip}")).is_none());
             assert!(lookup(&good.replace(FALLBACK_SUBKEY, "not-hex")).is_none());
             assert!(lookup(&good.replace(PRIMARY, OTHER_PRIMARY)).is_none());
@@ -492,6 +505,33 @@ mod tests {
             ("u", "s", ""),
         ] {
             assert!(lookup(&format!("{primary}{}{grip}", subkey(v, c, m, SUBKEY))).is_none());
+        }
+    }
+
+    #[test]
+    fn agent_reuse_is_limited_to_hashes_that_fit_the_key() {
+        for (algorithm, curve, hashes) in [
+            (1, "", &[8, 9, 10][..]),
+            (22, "ed25519", &[8, 10]),
+            (19, "nistp256", &[8, 10]),
+            (19, "secp256k1", &[8, 10]),
+            (19, "nistp384", &[9, 10]),
+            (19, "nistp521", &[10]),
+            (19, "brainpoolP256r1", &[]),
+            (22, "ed448", &[]),
+            (17, "", &[]),
+        ] {
+            let listing = format!(
+                "sec:u:255:{algorithm}:KEY:0:0::u:::scSC:::+::{curve}::0:\nfpr:::::::::{PRIMARY}:\ngrp:::::::::{FALLBACK_SUBKEY}:\n"
+            );
+            for hash in [1, 2, 8, 9, 10, 11] {
+                let grip = signing_grip(listing.as_bytes(), PRIMARY, PRIMARY, algorithm, hash);
+                assert_eq!(
+                    grip.is_some(),
+                    hashes.contains(&hash),
+                    "{algorithm} {curve} {hash}"
+                );
+            }
         }
     }
 

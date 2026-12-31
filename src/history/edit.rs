@@ -7,10 +7,15 @@ use super::{
     commit::{self, Changes, CommitMetadata},
     structure::{self, Group},
 };
-use crate::git::{BatchCatFile, Git, PackKeep, PendingTrees};
-use crate::profile::Profile;
+use crate::git::{
+    BatchCatFile, CommitWriter, Git, PackKeep, PendingTrees, SignatureVerifier, SignedCommits,
+    Submit,
+};
+use crate::process::both;
+use crate::profile::{Profile, SigningSession};
 use request::{Request, Signing};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 pub const MAX_REQUEST: usize = 8 * 1024 * 1024;
 const NO_PROFILE: &str =
@@ -76,31 +81,18 @@ impl Plan {
     // Finished batches have exact replacements. Inside this parent-first
     // batch, conservatively include descendants of every selection because
     // verifying a selected signature can itself decide if its ID changes.
-    fn verification_candidates<'a>(
+    fn could_affect(
         &self,
-        items: &'a [Inspected],
+        id: &str,
+        meta: &CommitMetadata,
         request: &Request,
-    ) -> Vec<&'a str> {
-        let signed = |item: &Inspected| item.meta.has_signature && item.meta.identity_matches;
-        if !items.iter().any(signed) {
-            return Vec::new();
-        }
-        let mut possible = HashSet::new();
-        let mut candidates = Vec::new();
-        for item in items {
-            if request.selected.contains_key(&item.oid)
-                || item.meta.parents.iter().any(|id| {
-                    possible.contains(id.as_str())
-                        || self.positions.get(id).is_some_and(Option::is_some)
-                })
-            {
-                possible.insert(item.oid.as_str());
-                if signed(item) {
-                    candidates.push(item.oid.as_str());
-                }
-            }
-        }
-        candidates
+        possible: &HashSet<&str>,
+    ) -> bool {
+        request.selected.contains_key(id)
+            || meta.parents.iter().any(|id| {
+                possible.contains(id.as_str())
+                    || self.positions.get(id).is_some_and(Option::is_some)
+            })
     }
 
     fn target(&self, oid: &str) -> Result<Target, String> {
@@ -348,39 +340,50 @@ fn describe(oid: &str, raw: &[u8], updated: &[u8]) -> [String; 7] {
     fields
 }
 
+// Also return the body when `retain` asks for it and it is small enough or
+// already in memory.
 fn inspect(
     batch: &mut BatchCatFile,
-    id: String,
+    id: &str,
     request: &Request,
     profile: Option<&Profile>,
-) -> Result<Inspected, String> {
+    retain: impl FnOnce(&CommitMetadata) -> bool,
+) -> Result<(Inspected, Option<Vec<u8>>), String> {
     let changes = request
         .selected
-        .get(&id)
+        .get(id)
         .map(|selection| &selection.changes)
         .filter(|changes| !changes.is_empty());
     if let Some(changes) = changes {
-        let raw = batch.read_commit(&id)?;
+        let raw = batch.read_commit(id)?;
         let meta = commit::inspect(&raw, profile)?;
         let transformed = commit::transform(&raw, changes)?;
         let still_matches = commit::inspect(&transformed, profile)?.identity_matches;
-        let description = describe(&id, &raw, &transformed);
-        Ok(Inspected {
-            oid: id,
+        let description = describe(id, &raw, &transformed);
+        let retained = retain(&meta);
+        let item = Inspected {
+            oid: id.to_owned(),
             meta,
             changed: raw != transformed,
             still_matches,
             description,
-        })
+        };
+        Ok((item, retained.then_some(raw)))
     } else {
-        let meta = commit::inspect(batch.read_commit_headers(&id)?, profile)?;
-        Ok(Inspected {
-            oid: id,
+        let (meta, body) =
+            batch.read_commit_headers_or_body(id, SignedCommits::MAX_BODY, |raw| {
+                let meta = commit::inspect(raw, profile)?;
+                let retained = retain(&meta);
+                Ok((meta, retained))
+            })?;
+        let item = Inspected {
+            oid: id.to_owned(),
             still_matches: meta.identity_matches,
             meta,
             changed: false,
             description: Default::default(),
-        })
+        };
+        Ok((item, body))
     }
 }
 
@@ -388,6 +391,7 @@ fn build(
     git: &Git,
     request: &Request,
     profile: Option<&Profile>,
+    verifier: Option<&SignatureVerifier<'_>>,
     reader: &mut Option<BatchCatFile>,
 ) -> Result<Plan, String> {
     let batch = git.reader(reader)?;
@@ -398,7 +402,6 @@ fn build(
             interior.insert(pair[0].clone(), pair[1].clone());
         }
     }
-    let verifier = profile.map(|p| git.signature_verifier(p));
     // Excluding the parents of a common ancestor cannot exclude a selection
     // or its descendants. Only a single anchor permits ancestry filtering.
     let anchor = group
@@ -445,34 +448,42 @@ fn build(
         let queued: Vec<_> = ids.iter().map(String::as_str).collect();
         batch.queue_commits(&queued)?;
         let mut items = Vec::with_capacity(ids.len());
-        for id in ids {
-            let item = inspect(batch, id.clone(), request, profile)
-                .map_err(|error| format!("Cannot edit {}. {error}", super::abbreviate(&id)))?;
+        let mut possible = HashSet::new();
+        let mut signed = verifier.map(SignatureVerifier::signed_commits);
+        for id in &ids {
+            let mut candidate = false;
+            let (item, body) = inspect(batch, id, request, profile, |meta| {
+                if plan.could_affect(id, meta, request, &possible) {
+                    possible.insert(id.as_str());
+                    candidate = meta.has_signature && meta.identity_matches;
+                }
+                candidate
+            })
+            .map_err(|error| format!("Cannot edit {}. {error}", super::abbreviate(id)))?;
             if item
                 .meta
                 .parents
                 .iter()
-                .any(|parent| interior.get(parent).is_some_and(|child| child != &id))
+                .any(|parent| interior.get(parent).is_some_and(|child| child != id))
             {
                 return Err(format!(
                     "Cannot change this range. Another child, {}, depends on an intermediate commit.",
-                    super::abbreviate(&id)
+                    super::abbreviate(id)
                 ));
             }
-            items.push(item);
-        }
-        let mut verified = HashSet::new();
-        if let Some(verifier) = &verifier {
-            let signed = plan.verification_candidates(&items, request);
-            let matches = verifier.verify_oids(&signed, batch)?;
-            for (id, valid) in signed.into_iter().zip(matches) {
-                if valid {
-                    verified.insert(id.to_owned());
-                }
+            // An identity can only match when there is a profile to verify with.
+            if let (true, Some(signed)) = (candidate, &mut signed) {
+                signed.push(id, body)?;
             }
+            items.push((item, candidate));
         }
-        for item in items {
-            let valid = verified.contains(&item.oid);
+        let verified = match signed {
+            Some(signed) => signed.finish(batch)?,
+            None => Vec::new(),
+        };
+        let mut verified = verified.into_iter();
+        for (item, candidate) in items {
+            let valid = candidate && verified.next().unwrap_or(false);
             plan.add(item, request, valid, &mut group)?;
         }
         Ok(())
@@ -502,13 +513,15 @@ fn apply(
     git: &Git,
     plan: &mut Plan,
     profile: Option<&Profile>,
+    verifier: Option<SignatureVerifier<'_>>,
     tip: &str,
+    directory: Option<PathBuf>,
 ) -> Result<(String, Option<PackKeep>), String> {
     // Dropping an empty tip may reuse its existing parent without writing objects.
     let (written, pack) = if plan.steps.is_empty() {
         (Vec::new(), None)
     } else {
-        let (written, keep) = write_steps(git, plan, profile, tip)?;
+        let (written, keep) = write_steps(git, plan, profile, verifier, tip, directory)?;
         (written, Some(keep))
     };
     let new_tip = plan.target(tip)?.resolve(&written)?.to_owned();
@@ -536,21 +549,52 @@ fn write_steps(
     git: &Git,
     plan: &mut Plan,
     profile: Option<&Profile>,
+    verifier: Option<SignatureVerifier<'_>>,
     tip: &str,
+    directory: Option<PathBuf>,
 ) -> Result<(Vec<String>, PackKeep), String> {
     let header = commit::signature_header_for_oid(tip)?;
     let count = plan.steps.iter().filter(|step| step.sign).count();
-    let mut verifier = profile.map(|p| git.signature_verifier(p));
-    let mut signer = if count == 0 {
+    let mut signing = if count == 0 {
         None
     } else {
-        Some(profile.ok_or(NO_PROFILE)?.signing_session(count)?)
+        let session = profile.ok_or(NO_PROFILE)?.signing_session(count)?;
+        Some((session, verifier.ok_or(NO_PROFILE)?))
     };
     let mut batch = git.cat_file_batch()?;
+    let objects = plan.steps.len() + plan.trees.len();
+    let mut writer = git.commit_writer(tip.len(), objects, directory)?;
+    writer.write_trees(std::mem::take(&mut plan.trees))?;
+    let written = match &mut signing {
+        Some((signer, verifier)) => verifier.check_while(count, |check_new| {
+            write_commits(
+                plan,
+                &mut batch,
+                &mut writer,
+                header,
+                Some((signer, check_new)),
+            )
+        }),
+        None => write_commits(plan, &mut batch, &mut writer, header, None),
+    }?;
+    drop(batch);
+    let verifier = signing.map(|(_, verifier)| verifier);
+    let pack = writer.finish()?;
+    if let Some(verifier) = verifier {
+        verifier.verify_signed()?;
+    }
+    Ok((written, pack))
+}
+
+fn write_commits(
+    plan: &Plan,
+    batch: &mut BatchCatFile,
+    writer: &mut CommitWriter,
+    header: &[u8],
+    mut signing: Option<(&mut SigningSession<'_>, &mut Submit<'_>)>,
+) -> Result<Vec<String>, String> {
     let mut written = Vec::with_capacity(plan.steps.len());
     let mut unique = HashSet::with_capacity(plan.steps.len());
-    let mut writer = git.commit_writer(tip.len(), plan.steps.len() + plan.trees.len())?;
-    writer.write_trees(std::mem::take(&mut plan.trees))?;
     for chunk in plan.steps.chunks(BatchCatFile::MAX_REQUESTS) {
         batch.queue_commits(
             &chunk
@@ -576,7 +620,8 @@ fn write_steps(
                 commit::rewrite_commit(raw, parents.into_iter().map(Some))?
             };
             let edited = if step.sign {
-                let signature = signer.as_mut().ok_or(NO_PROFILE)?.sign(&unsigned)?;
+                let (signer, _) = signing.as_mut().ok_or(NO_PROFILE)?;
+                let signature = signer.sign(&unsigned)?;
                 commit::embed_signature(unsigned, &signature, header)?
             } else {
                 unsigned
@@ -595,21 +640,13 @@ fn write_steps(
                 ));
             }
             if step.sign {
-                verifier
-                    .as_mut()
-                    .ok_or(NO_PROFILE)?
-                    .check_new(&id, &edited)?;
+                let (_, check_new) = signing.as_mut().ok_or(NO_PROFILE)?;
+                check_new(&id, edited)?;
             }
             written.push(id);
         }
     }
-    drop(signer);
-    drop(batch);
-    let pack = writer.finish()?;
-    if let Some(verifier) = verifier {
-        verifier.verify_signed()?;
-    }
-    Ok((written, pack))
+    Ok(written)
 }
 
 pub fn run(
@@ -619,7 +656,7 @@ pub fn run(
     reader: &mut Option<BatchCatFile>,
 ) -> Result<Vec<String>, String> {
     let request = Request::parse(input)?;
-    let (branch, tip) = git.prepare_history_rewrite()?;
+    let (branch, tip, pack) = git.prepare_history_rewrite_with_pack()?;
     if branch != request.branch || tip != request.tip {
         return Err("The branch or tip changed. Refresh history and preview again.".into());
     }
@@ -636,7 +673,9 @@ pub fn run(
         _ if needs_profile => return Err(NO_PROFILE.into()),
         _ => None,
     };
-    let mut plan = build(git, &request, profile.as_ref(), reader)?;
+    // Apply reuses the public keys and policy that the plan was built with.
+    let verifier = profile.as_ref().map(|p| git.signature_verifier(p));
+    let mut plan = build(git, &request, profile.as_ref(), verifier.as_ref(), reader)?;
     let mut fields = vec![
         branch.clone(),
         tip.clone(),
@@ -671,9 +710,13 @@ pub fn run(
             );
         }
         *reader = None;
-        let (new_tip, _pack) = apply(git, &mut plan, profile.as_ref(), &tip)?;
-        super::recheck_tip(git, &branch, &tip)?;
-        if git.profile_bytes()? != original_profile {
+        let (new_tip, _pack) = apply(git, &mut plan, profile.as_ref(), verifier, &tip, pack)?;
+        let (safe, current_profile) = both(
+            || super::recheck_tip(git, &branch, &tip),
+            || git.profile_bytes(),
+        )?;
+        safe?;
+        if current_profile? != original_profile {
             return Err("The signing profile changed during editing. Preview again.".into());
         }
         let backup =

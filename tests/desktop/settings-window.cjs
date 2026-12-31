@@ -37,8 +37,8 @@ function install(data, shell) {
     tag_name: 'v' + v,
     body:
       (compatible
-        ? '<!-- git-autopen-data:2 -->'
-        : '<!-- git-autopen-data:3 -->') +
+        ? '<!-- git-autopen-data:3 -->'
+        : '<!-- git-autopen-data:2 -->') +
       '\n## What’s new\nReview edits <img src=x> safely.',
     draft: false,
     prerelease: v === nightly,
@@ -104,11 +104,29 @@ function install(data, shell) {
   shell.openExternal = async (url) => {
     links.push(url)
   }
-  shell.openPath = async (file) => {
+  let cancelPreparation = stage === 'switch-nightly'
+  shell.openPath = () => assert.fail('The app must handle installation itself')
+  require('../../desktop/installation.cjs').applyUpdate = async ({
+    file,
+    asset,
+    checkpoint,
+    progress,
+    signal,
+  }) => {
+    assert.equal(asset.name, path.basename(file))
+    assert.ok(!signal.aborted)
+    progress(50)
+    if (cancelPreparation) {
+      cancelPreparation = false
+      await new Promise((resolve) =>
+        signal.addEventListener('abort', resolve, { once: true }),
+      )
+      signal.throwIfAborted()
+    }
+    await checkpoint()
     opened.push(file)
     if (stage === 'switch-stable' && opened.length === 1)
-      return 'OS handoff failed'
-    return ''
+      throw new Error('OS handoff failed')
   }
   shell.showItemInFolder = (file) => {
     reveals.push(file)
@@ -399,7 +417,7 @@ function install(data, shell) {
         await text('compatible settings')
         assert.doesNotMatch(
           await js('document.querySelector(".switch-pending").innerText'),
-          /Install and open/,
+          /Update and Restart/,
         )
         assert.ok(
           await js(
@@ -414,17 +432,40 @@ function install(data, shell) {
       await text('v' + target + ' is available')
       await click(button('download'))
       await text('v' + target + ' is verified')
+      await text('Update and Restart')
+      await screenshot('verified-' + stage)
       await click(button('install'))
-      await waitFor(() => dialogs.at(-1)?.title === 'Open verified download')
+      await waitFor(() => dialogs.at(-1)?.title === 'Update and Restart')
       assert.equal(opened.length, 0)
       await click(button('install'))
-      if (!onNightly) {
-        await text('system could not open the installer')
+      if (onNightly) {
+        for (let n = 0; n < 100; n++) {
+          if (
+            await js(
+              '!document.querySelector("#cancelRead").hidden && document.querySelector(".busy-line").innerText.includes("50%")',
+            )
+          )
+            break
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+        assert.ok(
+          await js(
+            '!document.querySelector("#cancelRead").hidden && document.querySelector(".busy-line").innerText.includes("50%")',
+          ),
+        )
+        await click('#cancelRead')
+        await text('Update canceled.')
+        assert.deepEqual(opened, [])
+        await text('v' + target + ' is verified')
+        await click(button('install'))
+      } else {
+        await text('Could not prepare the update')
+        assert.equal(await js('document.body.inert'), false)
         await text('Running v' + running)
         await click(button('install'))
       }
       await expect(
-        'document.querySelector("#toast").innerText.includes("Installer opened")',
+        'document.querySelector("#toast").innerText.includes("Restarting Git Autopen")',
       )
       assert.ok(
         opened.every((file) => file === opened[0] && file.includes(target)),
@@ -447,6 +488,7 @@ function install(data, shell) {
         autoCheck: true,
         autoDownload: true,
         density: 'compact',
+        spellLanguages: ['fr', 'de'],
       })
       await fs.writeFile(
         path.join(data, 'git-autopen-preferences.json'),
@@ -459,6 +501,14 @@ function install(data, shell) {
         return preferences.data.global
       }
       const first = await imported()
+      assert.deepEqual(first.spellLanguages, ['fr', 'de'])
+      if (!mac) {
+        assert.deepEqual(win.webContents.session.getSpellCheckerLanguages(), [
+          'fr',
+          'de',
+        ])
+        assert.match(dialogs[0].detail, /Spell checking: French, German/)
+      }
       assert.equal(first.autoCheck, false)
       assert.equal(first.autoDownload, false)
       assert.deepEqual(requests, [])
@@ -500,6 +550,12 @@ function install(data, shell) {
     }
     if (stage === 'import-restart') {
       await text('Running v' + version)
+      assert.equal(win.webContents.session.isSpellCheckerEnabled(), true)
+      if (!mac)
+        assert.deepEqual(win.webContents.session.getSpellCheckerLanguages(), [
+          'fr',
+          'de',
+        ])
       await text('up to date on Stable')
       assert.ok(await js('document.body.classList.contains("compact")'))
       assert.equal(requests.length, 1)
@@ -567,6 +623,15 @@ function install(data, shell) {
           name.startsWith('Git Autopen '),
         ),
       )
+      await require('./spellcheck-window.cjs').sharedChanges({
+        win,
+        js,
+        click,
+        fill,
+        expect,
+        text,
+        second,
+      })
       return
     }
     if (stage.startsWith('draft-'))
@@ -745,6 +810,9 @@ function install(data, shell) {
     if (stage === 'reopen') {
       await text('Running v' + version)
       await text('Nightly selected')
+      assert.equal(win.webContents.session.isSpellCheckerEnabled(), false)
+      if (!mac)
+        assert.deepEqual(win.webContents.session.getSpellCheckerLanguages(), [])
       await periodicCheck()
       assert.equal(requests.length, 0)
       const bounds = win.getNormalBounds()
@@ -792,8 +860,20 @@ function install(data, shell) {
       )
       await click(button('reset'))
       await shortcut('O')
+      assert.equal(win.webContents.session.isSpellCheckerEnabled(), true)
+      if (!mac)
+        assert.deepEqual(win.webContents.session.getSpellCheckerLanguages(), [
+          await js('window.autopen.state().then(s=>s.spelling.system)'),
+        ])
       await click(button('importPreferences'))
       await shortcut('K')
+      assert.equal(win.webContents.session.isSpellCheckerEnabled(), false)
+      assert.match(dialogs.at(-1).detail, /Spell checking: Off/)
+      if (!mac)
+        assert.deepEqual(
+          await js('window.autopen.state().then(s=>s.spelling.spellLanguages)'),
+          ['fr', 'de'],
+        )
       assert.deepEqual(
         dialogs.map((d) => d.title),
         ['Restore defaults', 'Import preferences'],
@@ -1032,8 +1112,8 @@ function install(data, shell) {
     await click(button('download'))
     await text('is verified')
     await click(button('install'))
-    await waitFor(() => dialogs.at(-1)?.title === 'Open verified download')
-    assert.equal(dialogs.at(-1).buttons[1], 'Open installer')
+    await waitFor(() => dialogs.at(-1)?.title === 'Update and Restart')
+    assert.equal(dialogs.at(-1).buttons[1], 'Update and Restart')
     assert.deepEqual(opened, [])
     await click(button('install'))
     await waitFor(() => opened.length === 1)
@@ -1085,6 +1165,16 @@ function install(data, shell) {
           url.startsWith(repo + '/issues/new?') && !url.includes(backup.email),
       ),
     )
+    await require('./spellcheck-window.cjs').exercise({
+      win,
+      js,
+      click,
+      fill,
+      expect,
+      text,
+      fits,
+      screenshot,
+    })
     await click(tab('updates'))
     await text('Nightly selected')
     await click('#toggleRail')

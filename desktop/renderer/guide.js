@@ -29,6 +29,8 @@ const guideTopics = [
       'Use Browse refs in the sidebar or the source menu above the graph to explore branches, tags and backups without switching checkouts. The menu stays available in narrow windows. Compare a sidebar ref with the focused commit without changing sources. Diamonds are merges. Dashed edges leave the visible graph. Use ← to follow a parent and → for a loaded child. Choose a commit at a fork.',
       'Search loaded rows or select a field and press Enter to search Git. Code changes finds additions or removals of exact, case-sensitive text. With renames follows one path across detected renames. Show in history finds a result in the first ten unfiltered pages or opens history from that commit. Back and Forward restore selections only when the history snapshot still matches.',
       'Choose Filters to narrow loaded rows by name, email or date. Pick Author or Committer to change both the person and date columns. Dates… offers recent periods, the focused day and the selection’s date range. From and Through include both days in the displayed time zone. Use the filter beside a person in Details to see their commits. In Name or email, use ↑ and ↓ to inspect matches and Enter to focus the graph.',
+      'Load more adds up to 240 commits. Choose Load 2,400 or Actions → Load 2,400 more commits to read up to ten pages at once. A narrow commit list hides the button, so use Actions there. If you cancel or a page fails to load, your list, selection and scroll position stay in place.',
+      'When you return to the window, History checks the branch, tip and refs. If you see History changed outside Git Autopen, choose Refresh or Dismiss. During an edit or review the notice only offers Dismiss. Your work stays intact. Apply still rechecks the branch and tip.',
       'Find older matches loads up to ten more pages, stopping at the first page with a new match. Show context puts matches back among the surrounding commits. F3 and Shift+F3 move between matches. Select matches and Deselect matches keep other selections intact. Press Escape in the graph to return to Matches only. Refresh keeps your place if the Git snapshot and rows still match.',
       'Go to finds commits, refs, stashes and the local HEAD reflog. In Refs, filter by type or copy a full ref name. Press Shift+Enter on a result that offers comparison to compare it with HEAD.',
     ],
@@ -40,9 +42,10 @@ const guideTopics = [
     copy: [
       'Drag the divider between the graph and inspector, or focus it and press ← or →. Double-click or press Enter to reset the width. Expand inspector hides the graph and filters. Show graph brings them back.',
       'Changes compares the commit with a parent. For merges, choose a parent. Filter files matches either name of a rename. Use ↑ and ↓ in the filter to change files. Filter and sort files narrows by change type or orders by lines changed. Copy matching paths takes the current list. Focus the patch and press [ or ] to reach hunks beyond the visible lines.',
+      'Copy file patch copies one file. Copy all takes the available text of the entire comparison, including files hidden by filters. The copy may be incomplete if the comparison was clipped. Binary content and some encodings cannot be represented in text.',
       'In Find in file, search all lines, changed lines, additions or deletions. Press Enter or Shift+Enter to move between matching lines. Context lines count once in Split view. Find earlier and Find later reach beyond the displayed lines within the available patch. Show more lines and Show earlier lines move through a long patch.',
       'Choose Search files or press Alt+Enter in Find in file to search all listed patches. File filters and Hide viewed narrow the search. Enter and Shift+Enter move between results across files. Search skips clipped text. Click an old or new line number to copy its path and line. Shift-click it or press Shift+Enter to open that side in Files at the selected line. Choose Blame there to trace it. Open… shows a whole file before or after the change.',
-      'Press J or K in the patch or file list to move between files and F3 or Shift+F3 to move between search hits. Mark a file Viewed with V. Hide viewed narrows the list to files left to review. Changing the compared commits or Ignore spaces resets these marks.',
+      'Press J or K in the patch or file list to move between files and F3 or Shift+F3 to move between search hits. Mark a file Viewed with V. N and Shift+N skip viewed files in the current order. Hide viewed narrows the list to files left to review. Changing the compared commits or Ignore spaces resets these marks.',
     ],
   },
   {
@@ -71,6 +74,8 @@ const guideTopics = [
     target: 'history',
     copy: [
       'Choose Edit commit or Edit selection. Add a trailer, reword a message, replace text or change names, emails and timestamps. Use an explicit UTC offset for a new date. Copy author and Copy author date fill the committer fields.',
+      'The message box grows with your text, then scrolls. When you reword one commit, Restore original puts its message back. You can undo this in the message field.',
+      'Start typing a name or email to see frequent people from loaded history and your saved signing identity. Use ↑ and ↓, then Enter, or click a person to fill both fields. Escape keeps your text. In Trailer, choosing a person adds a Co-authored-by trailer.',
       'In Apply to, changing a field for one commit overrides group settings for that commit. Use Next override to check exceptions. Choose Manage group or press Ctrl/Cmd+F to find a commit by ID, subject, author, committer or position such as #42. Search includes original and edited subjects. Above 128 commits, use the search box directly.',
       'With Keep message selected for the group, choose Edit subjects for up to eight first lines at a time. Enter and Shift+Enter move between rows and pages. Edit shown subjects works on the current Manage group page. Changed subjects become individual overrides with the current settings and keep the message body. Open the full editor for unusual messages or other message modes.',
       'Filter the group by Using group settings, Individual edits or Skipped edits. Skip leaves a commit’s fields alone. Its ID can still change if a parent is rewritten. Skip shown and Rejoin shown affect only eligible rows on this page. Undo reset restores the last individual override you reset.',
@@ -83,7 +88,9 @@ const guideTopics = [
     copy: [
       'Choose Review changes or press Ctrl/Cmd+Enter in the editor. A preview checks your selection and affected descendants on the current branch without writing Git objects or refs.',
       'Check Affected commits. Before only and After only search changed values on one side. Search all text includes IDs and subjects. Filter by change type and page through up to 150 items at a time. Clear filters keeps viewed marks. Applying still covers the entire plan. Branch impact shows the reviewed tip, additional descendants, new commit count and signature actions. Back to edit returns to your draft and requires a new preview.',
-      'Press Enter in review search to focus a result. Use J or K to move through cards and V to mark one viewed. Hide viewed narrows the list for this preview only. Use Individual overrides to check exceptions and Skipped · parent changed to find skipped commits with a new parent ID. Inspect signature replacements and removals separately. Choose Edit on a selected commit to adjust it, then preview again. Ctrl/Cmd+F finds entries in the review or split file list.',
+      'Press Enter in review search to focus a result. Use J or K to move through cards and V to mark one viewed. First unviewed returns to the first unchecked match. N and Shift+N skip viewed cards across pages. Hide viewed narrows the list for this preview only.',
+      'Click a short ID to copy the full original ID. Ctrl/Cmd+C does the same on a focused card when no text is selected. Copy matching IDs includes all listed matches in order. If the list exceeds 2 MiB, use Copy page IDs or narrow the search.',
+      'Use Individual overrides to check exceptions and Skipped · parent changed to find skipped commits with a new parent ID. Inspect signature replacements and removals separately. Choose Edit on a selected commit to adjust it, then preview again. Ctrl/Cmd+F finds entries in the review or split file list.',
       'Select up to 10,000 commits for metadata edits or 128 for structural changes. Keep each message within 1 MiB of UTF-8 text. If the encoded request exceeds 8 MiB, split your work into smaller batches.',
     ],
   },
@@ -92,9 +99,11 @@ const guideTopics = [
     key: 'structure',
     target: 'history',
     copy: [
-      'Select consecutive unsigned commits without merges or dependent side children. Squash joins messages. Fix up keeps the oldest message. Reorder independent changes by moving a commit to a numbered position, or reset the order. You can also remove empty commits after the root.',
+      'Select consecutive unsigned commits without merges or dependent side children. Squash joins messages. Fix up keeps the oldest message. To reorder independent changes, drag a numbered handle, click it to choose a position or press Alt+↑ or Alt+↓ on a row button. Drag near the edge to scroll. Escape cancels a drag. Undo reverses one drop. You can also remove empty commits after the root.',
       'Leave the squash message empty to preview the originals joined in order. Edit combined message starts a new draft from the complete text if it fits within 128 KiB. Review again after editing.',
       'To split a commit, filter by either path of a rename. First commit only and Second commit only let you check each side and move paths between them. Moving, selecting, clearing or inverting shown paths affects only this page of up to 200 files. A rename counts as two of the 4,096 paths allowed in the first commit.',
+      'Click the diff icon beside a file to inspect its changes. J and K browse the files that matched when the preview opened. Press 1 or 2 to place the file in the first or second commit. You can inspect each group’s patches again in the read-only review.',
+      'In a split preview, press Ctrl/Cmd+F and type a phrase. Enter or F3 finds the next matching line across pages. Hold Shift to go back. Escape clears a query in the search field or closes the preview with your file choices intact.',
       'Use Undo and Redo to revisit up to 20 changes to the split paths or commit order. Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z work in these lists. Run structural operations separately from signing. The final file tree stays identical.',
     ],
   },
@@ -180,7 +189,7 @@ const guideTopics = [
     key: 'pending',
     target: 'backups',
     copy: [
-      'Git may already have finished. Reopen the same folder in the same app channel and choose Inspect outcome before retrying. Copy refs and tips puts both ref names and expected commit IDs on the clipboard. Compare them with the branch and backup.',
+      'Git may already have finished. Reopen the same folder in the same installation and choose Inspect outcome before retrying. Copy refs and tips puts both ref names and expected commit IDs on the clipboard. Compare them with the branch and backup.',
       'Keep the local record until you have checked the result, even if Git confirmed the rewrite and only cleanup failed. Dismiss record clears the notice without changing Git history.',
     ],
   },
@@ -188,9 +197,10 @@ const guideTopics = [
     title: 'Resume a workspace',
     target: 'repositories',
     copy: [
-      'Press Ctrl/Cmd+Shift+O or select the repository name in the top bar to switch folders, remove a recent entry or close the repository. Use the pencil or press F2 on a recent folder to give it a label. Search by name, label or path. The path stays visible and the folder name on disk stays the same. A channel remembers eight folders. Pin up to seven at the top, leaving space for a new one. Choose a pin number to set the order. Removing or clearing entries removes their labels and pins.',
+      'Press Ctrl/Cmd+Shift+O or select the repository name in the top bar to switch folders, remove a recent entry or close the repository. Use the pencil or press F2 on a recent folder to give it a label. Search by name, label or path. The path stays visible and the folder name on disk stays the same. Git Autopen remembers eight folders. Pin up to seven at the top, leaving space for a new one. Choose a pin number to set the order. Removing or clearing entries removes their labels and pins.',
+      'The window title shows the current repository label and branch, or Detached HEAD. Choose Show in folder from Overview or Actions to locate the repository in your file manager. Right-click a field to edit text or a text selection to copy it. Commit rows have their own menu.',
       'Overview → Last history view shows loaded and selected counts. Return via the focused commit or choose Copy view summary to copy the IDs, subject and counts.',
-      'Settings → General can reopen your last trusted worktree after checking the folder and Git directories. Removing that folder prevents automatic reopening. A matching history snapshot restores up to ten pages with your search, selection and comparison pin. Window position, sidebar, inspector width and diff layout are saved separately.',
+      'Settings → General can reopen your last trusted worktree after checking the folder and Git directories. Removing that folder prevents automatic reopening. A matching history snapshot restores up to ten pages with your search, selection and comparison pin. For larger views the focus, selection and scroll position must fit in the first 2,400 commits. Window position, zoom, sidebar, inspector width and diff layout are saved separately.',
       'When Reopen last workspace is on, this window also remembers history views for recent folders as you switch. In Actions, choose Previous repository to go back. Only the last workspace can reopen after you quit. Edits, reviews and undo permissions never travel with a view.',
     ],
   },
@@ -203,7 +213,7 @@ const guideTopics = [
       'View draft shows the saved branch, tip, selected IDs, edits and any signing profile. Unused text comes from a message mode you left. You can look through individual overrides or copy saved text even when the checkout has changed. View current draft inspects your unsaved work.',
       'Press Ctrl/Cmd+F to find individual overrides by ID or text, including unused messages. Enter and Shift+Enter move between matches. Escape clears the search. Group settings returns to the shared fields. View inactive edits reveals metadata excluded from a structural operation. Inactive structural edits lists any unused paths, messages or commit order.',
       'Press Ctrl/Cmd+Shift+F to find text in the current entry, including long fields, paths and profile details. If there are no overrides, Ctrl/Cmd+F works too. Enter or Shift+Enter opens the relevant part of a long field. Copy takes the full value unless it exceeds the clipboard limit. For larger fields, copy a part at a time or export the draft. Viewing a draft leaves the recovery copy intact.',
-      'Reopen the worktree in the same channel and choose Recover draft. Check any interrupted rewrite first. Recovery checks the branch, tip and commits. If the branch moved, export the draft to keep your text. For a combined draft, save a complete copy to recover just the profile. Always review a fresh preview.',
+      'Reopen the same worktree and choose Recover draft. Check any interrupted rewrite first. Recovery checks the branch, tip and commits. If the branch moved, export the draft to keep your text. For a combined draft, save a complete copy to recover just the profile. Always review a fresh preview.',
       'Discarding a draft leaves the saved profile and Git history intact. If the app cannot remove the recovery copy when closing, it may appear again.',
     ],
   },
@@ -218,6 +228,7 @@ const guideTopics = [
   {
     title: 'Cancel a slow read',
     copy: [
+      'Long operations can show activity on the taskbar or Dock. Elapsed time appears after five seconds. If a preview, signing run or rewrite takes over ten seconds and finishes in the background, the window can flash until you return. Hover over a temporary notice to pause its timer, or click to close it.',
       'Press Escape while Cancel is available to stop a slow read or preview and keep editing. Let writes finish. Canceling a refresh after a write leaves the completed change and its backup in place.',
     ],
   },
@@ -226,10 +237,22 @@ const guideTopics = [
     key: 'settings',
     target: 'general',
     copy: [
-      'The workspace follows your system’s light or dark appearance. Set spacing, the time zone for commits and backups, and defaults for new profiles globally or for this worktree. Choose Use global to remove an override.',
+      'Press F5 to refresh History, Backups, Tracked changes or diagnostics, or check the repository from Overview. The same confirmation prompts apply.',
+      'Change Zoom in Settings → General or choose Zoom in, Zoom out or Reset zoom in Actions. Press Ctrl++ or Ctrl+= to zoom in, Ctrl+- to zoom out and Ctrl+0 for 100%. The number pad works too. Use ⌘ on macOS. Custom shortcuts take priority. Zoom ranges from 80% to 150% and stays with the window layout.',
+      'The workspace follows your system’s light, dark or high contrast appearance. Set spacing, the time zone for commits and backups, and defaults for new profiles globally or for this worktree. Choose Use global to remove an override.',
       'Search Settings by task or shortcut and press Enter to focus a control. Use F3 and Shift+F3 to step between matches. Choose Back to results or press Alt+Left to return to your search. Customized shows global changes, changed shortcuts and explicit worktree overrides. Search for “customized global” or “customized project” to narrow the list. In General you can restore one global choice at a time.',
       'In Shortcuts, choose Find by key and press a shortcut to locate its command. The command and its binding stay unchanged. Escape cancels lookup. Filter by Unassigned to find commands without keys or Replaces built-in to see which shortcuts take priority. Copy shown shortcuts takes the filtered list. Use ↑, ↓, Home or End to navigate. If keys conflict, Show command takes you to the current binding. Swap shortcuts exchanges two keys. Move shortcut here leaves the previous command unassigned. Clear or Restore affects one command. Restore shortcuts resets all bindings.',
       'Both channels share the new preferences format. Settings are copied once from older builds. Version 0.4.0 keeps its own settings and update permissions. If another window changed them, reopen Settings before retrying. Export or import them in General. Restore defaults keeps recent folders, signing profiles, Git history and recovery records.',
+    ],
+  },
+  {
+    title: 'Check spelling in several languages',
+    key: 'editor',
+    target: 'editor',
+    copy: [
+      'Spell checking is on by default and runs locally. Turn it on or off in Settings → Editor. On macOS, choose spelling languages in System Settings → Keyboard.',
+      'On Windows and Linux, the default follows your system language at launch, with US English as a fallback. Select Choose languages… to search and select one or more dictionaries. Filtering keeps your selections. Choose Save languages to keep this list even if your system language changes. Select Use system language to restore the default.',
+      'Sizes cover full dictionaries. While checking is on, missing dictionaries download automatically from Google. Installed languages may need no download. If a download fails, reconnect and select Retry download. Turning checking off keeps your choices and cached dictionaries.',
     ],
   },
   {
@@ -238,7 +261,7 @@ const guideTopics = [
     target: 'updates',
     copy: [
       'Choose manual checks or allow GitHub checks at startup and every six hours. Stable is the default. Select View update or open Settings → Updates for What’s New, channel selection and manual checks.',
-      'In What’s New, switch between running and offered notes. Use Ctrl/Cmd+F and F3 or Shift+F3 to find text. Returning to unchanged notes restores your place until you close What’s New. A background check leaves open notes in place. Notifications and background downloads have separate switches. Paused means a preference needs automatic checks to take effect. Importing preferences asks separately before enabling new automatic checks or downloads. Turn off automatic checks or downloads to stop an automatic transfer. Keep your build if compatibility is uncertain.',
+      'In What’s New, switch between running and offered notes. Use Ctrl/Cmd+F and F3 or Shift+F3 to find text. Returning to unchanged notes restores your place until you close What’s New. A background check leaves open notes in place. Notifications and automatic installer downloads have separate switches. Paused means a preference needs automatic checks to take effect. Importing preferences asks separately before enabling new automatic checks or downloads. Turn off automatic checks or downloads to stop an automatic transfer. Keep your build if compatibility is uncertain.',
     ],
   },
   {
@@ -246,8 +269,10 @@ const guideTopics = [
     target: 'updates',
     copy: [
       'Choose Download and verify or use a verified background download. Later keeps the file in Downloads. Check again after reopening to reuse it. Show in folder locates the verified file without interrupting edits. Older installers stay in Downloads until you remove them.',
-      'Finish your edits and inspect pending rewrites before choosing Open installer. Follow the system prompts and open the installed app to finish switching.',
-      'Removing the app keeps local data by default. On Windows you can separately confirm deletion of this channel’s records and drafts. Repositories, keys and shared preferences stay in place.',
+      'Finish edits and resolve pending rewrites before choosing Update and Restart. Git Autopen checks the installation, downloads the current version from GitHub for recovery and verifies both packages. You can cancel until the app closes.',
+      'Stable and Nightly use the same app, shortcuts, settings and workspace data. You can switch back to a lower Stable version. Linux needs pkexec and a desktop authorization agent. Linux and macOS may ask for permission to install or restore the app.',
+      'If the new version cannot start, Git Autopen tries to restore the previous version. After an interruption, check the running version in Settings → Updates before retrying. If neither version starts, repair it with the matching installer from Releases and keep your app data.',
+      'Removing the app keeps local data by default. On Windows you can separately confirm deletion of this installation’s records and drafts. Repositories, keys and shared preferences stay in place.',
     ],
   },
   {
@@ -279,7 +304,7 @@ function helpTopic() {
   if (model.recoveryDraft)
     return model.recoveryDraft.unreadable ? 'unreadable' : 'draft'
   if (model.page === 'settings')
-    return ['updates', 'support'].includes(model.section)
+    return ['editor', 'updates', 'support'].includes(model.section)
       ? model.section
       : 'settings'
   if (model.page === 'workspace') {
@@ -493,7 +518,7 @@ function guideView() {
     (model.repo ? draftTools() : '') +
     (model.recent.length
       ? `<div class="panel pad section"><h3>Recent repositories</h3>
-      <p class="hint">Clear all recent folders, labels and pins for this channel. Your repositories and drafts stay in place.</p>
+      <p class="hint">Clear all recent folders, labels and pins for this installation. Your repositories and drafts stay in place.</p>
       ${button('clearRecent', 'Clear recent list', 'history')}</div>`
       : '')
   )

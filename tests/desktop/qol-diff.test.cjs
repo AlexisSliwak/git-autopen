@@ -205,6 +205,36 @@ test('changed file pages stay bounded and keep original patch indices after filt
   assert.equal(diff.filePage([0, 1], 1).position, 1)
 })
 
+test('split previews keep the same patch rows and clipping without interactive line numbers', () => {
+  const file = { path: 'after', from: 'before' }
+  const text =
+    '@@ -6 +9,2 @@\n-old title\n+new title\n+' + 'x'.repeat(7999) + '📁hidden\n'
+  const page = { start: 0, limit: 3, pages: [] }
+  const changes = diff.patchRows(text, page, file)
+  const preview = diff.patchRows(text, page)
+  assert.deepEqual(preview.rows, changes.rows)
+  assert.equal(preview.more, true)
+  assert.match(changes.content, /data-h="diff-location"/)
+  assert.doesNotMatch(preview.content, /<button/)
+  assert.match(preview.content, /<span>6<\/span><span><\/span>/)
+  assert.match(preview.content, /<mark>new<\/mark>/)
+  const end = diff.patchRows(text, { ...page, start: 3 })
+  assert.equal(end.more, false)
+  assert.equal(end.rows[0].right, 10)
+  assert.match(end.content, /data-clipped>x{7999}<\/code>/)
+  assert.doesNotMatch(end.content, /hidden/)
+  assert.equal(diff.searchFiles([text], 'hidden').size, 0)
+  const binary = diff.patchRows(
+    'diff --git a/a b/a\nBinary files a/a and b/a differ\n',
+    page,
+  )
+  assert.deepEqual(
+    binary.rows.map((row) => row.text),
+    ['Binary files a/a and b/a differ'],
+  )
+  assert.doesNotMatch(binary.content, /<button/)
+})
+
 test('paired line accents isolate replacements, insertions and removals without splitting Unicode', () => {
   const changed = (a, b) => {
     const span = diff.changedSpan(a, b)
@@ -678,4 +708,32 @@ test('split pages never pair a partial deletion block with the first additions',
     [802, 3],
     [803, 4],
   ])
+})
+
+test('copy all uses the original comparison, including hidden files and any partial final file', (t) => {
+  const copies = []
+  global.copyWorkspaceText = (...args) => copies.push(args)
+  t.after(() => delete global.copyWorkspaceText)
+  const first = 'diff --git a/a b/a\n@@ -1 +1 @@\n-before\n+after\n'
+  const last = 'diff --git a/b b/b\nBinary files a/b and b/b differ\n'
+  for (const clipped of [false, true]) {
+    const patch = first + (clipped ? last.slice(0, 22) : last)
+    const comparison = {
+      patch,
+      parts: diff.sections(patch),
+      clipped,
+      index: 0,
+      visibleFiles: [0],
+    }
+    diff.command({ comparison }, 'diff-copy-all')
+    assert.deepEqual(copies.pop(), [
+      patch,
+      'All changes',
+      clipped ? 'Available changes copied. They may be incomplete.' : undefined,
+    ])
+    diff.command({ comparison }, 'diff-copy')
+    assert.deepEqual(copies.pop(), [first, 'File patch', undefined])
+  }
+  diff.command({ comparison: { patch: '' } }, 'diff-copy-all')
+  assert.deepEqual(copies, [])
 })

@@ -230,6 +230,29 @@ async function exercise({
       expect,
       shot,
     })
+  if (process.env.AUTOPEN_TEST_HISTORY === 'window')
+    return require('./window-controls-window.cjs').exercise({
+      win,
+      js,
+      click,
+      text,
+      fill,
+      expect,
+      waitFor,
+      shot,
+      dialogs,
+    })
+  if (process.env.AUTOPEN_TEST_HISTORY === 'ten-pages')
+    return require('./window-controls-window.cjs').pages({
+      win,
+      js,
+      click,
+      text,
+      fill,
+      expect,
+      waitFor,
+      shot,
+    })
   if (process.env.AUTOPEN_TEST_HISTORY === 'workspace')
     return require('./qol-workspace-window.cjs').exercise({
       win,
@@ -717,6 +740,7 @@ async function batchEdit({
   click,
   fill,
   shot,
+  clipboardText,
   expect,
   changed,
   button,
@@ -750,7 +774,16 @@ async function batchEdit({
   await click('#previewEdits')
   await text('READ-ONLY PREVIEW')
   await text('batch: Snap timeline ticks')
-  await editQoL.review({ js, click, fill, changed, expect, fits, shot })
+  await editQoL.review({
+    js,
+    click,
+    fill,
+    changed,
+    expect,
+    fits,
+    shot,
+    clipboardText,
+  })
   assert.equal(
     await js('document.querySelector(".edit-stats strong").innerText'),
     '4',
@@ -1049,7 +1082,7 @@ async function signAndEdit({
   await text('Commit message')
   await changed('#edit-operation', 'split')
   await text('Files in first commit')
-  await editQoL.split({ js, click, fill, changed, expect, fits })
+  await editQoL.split({ js, click, fill, changed, expect, fits, win, shot })
   await click('[data-path-index="0"]')
   await fill('#edit-groupMessage', 'Update the timeline')
   await click('#previewEdits')
@@ -1062,7 +1095,17 @@ async function signAndEdit({
     '2',
   )
   await shot('split-review')
+  await click('.review-files[open] [data-h=splitPatch]')
+  await expect(`document.querySelector('#splitPatch[open] footer').innerText.includes('First commit') &&
+    !document.querySelector('#splitPatch footer button') &&
+    document.querySelector('#splitPatch .patch-title bdi').textContent === 'timeline.test.ts'`)
+  assert.equal(await editQoL.press(js, '2'), false)
+  await click('#splitClose')
+  await expect(`!document.querySelector('#splitPatch') &&
+    document.activeElement.matches('.review-files [data-h=splitPatch]') &&
+    !!document.querySelector('[data-h=applyEdit]')`)
   await click(button('backEdit'))
+  await expect('document.querySelector("[data-path-index]").checked')
   await changed('#edit-operation', 'edit')
   await text('Commit message')
   await fill(

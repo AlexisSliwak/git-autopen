@@ -494,3 +494,112 @@ test('saved filters follow their graph view and never become part of the Git req
   ])
     assert.equal(restore({ ...legacy, refine: invalid }), null)
 })
+
+test('a ten-page load stages every row, including the final partial page, until success', async () => {
+  const data = { snapshot: id(10), rows: [{ id: id(0) }], more: true }
+  const original = structuredClone(data)
+  const pages = []
+  const read = async ({ offset, snapshot }) => {
+    assert.equal(snapshot, data.snapshot)
+    pages.push(offset)
+    return { rows: [{ id: id(offset) }], more: offset < 11, snapshot }
+  }
+  const ten = await graph.morePages(data, {}, read, undefined, 10)
+  assert.deepEqual(pages, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+  assert.equal(ten.more, true)
+  assert.equal(ten.rows.length, 11)
+  const last = await graph.morePages(ten, {}, read, undefined, 10)
+  assert.equal(last.rows.length, 12)
+  assert.equal(last.more, false)
+  assert.equal((await graph.morePages(data, {}, read)).rows.length, 2)
+  for (const cause of ['canceled', 'failed', 'snapshot']) {
+    await assert.rejects(
+      graph.morePages(
+        data,
+        {},
+        async (options) => {
+          const page = await read(options)
+          if (options.offset === 3) {
+            if (cause === 'snapshot') page.snapshot = id(11)
+            else throw Error(cause)
+          }
+          return page
+        },
+        undefined,
+        10,
+      ),
+      cause === 'snapshot' ? /History changed/ : new RegExp(cause),
+    )
+    assert.deepEqual(data, original)
+  }
+})
+
+test('large sessions save only restorable focus, selection and filtered scroll positions', () => {
+  const rows = Array.from({ length: 2640 }, (_, i) => ({ id: id(i) }))
+  const position = {
+    focus: id(2399),
+    anchor: id(2530),
+    returnFocus: id(2450),
+    selected: new Set([id(0), id(2399)]),
+    scroll: 2399 * 42,
+  }
+  const view = (changes, count = 2400) =>
+    graph.sessionView(
+      { count: rows.length, position: { ...position, ...changes } },
+      rows,
+      42,
+      () => count,
+    )
+  const result = view({})
+  assert.equal(result.count, 2400)
+  assert.deepEqual(result.position.selected, [id(0), id(2399)])
+  assert.equal(result.position.anchor, '')
+  assert.equal(result.position.returnFocus, undefined)
+  for (const changed of [
+    { focus: id(2400) },
+    { selected: new Set([id(2400)]) },
+    { scroll: 2400 * 42 },
+  ])
+    assert.equal(view(changed), null)
+  assert.equal(view({ scroll: 42 }, 1), null)
+  assert.equal(view({ scroll: 41 }, 1).count, 2400)
+  assert.equal(view({ focus: '', scroll: 0 }, 0).count, 2400)
+  assert.equal(
+    graph.sessionView({ position }, rows.slice(0, 2400), 42).count,
+    2400,
+  )
+})
+
+test('a branch added by the app does not hide unrelated external changes', () => {
+  const data = { branch: 'refs/heads/test', head: id(8), snapshot: id(4) }
+  const current = { ...data, snapshot: id(5), original: id(4) }
+  const dismissed = new Set()
+  assert.equal(graph.changed(data, current, dismissed), false)
+  for (const update of [
+    { branch: '' },
+    { branch: 'refs/heads/main' },
+    { head: id(9) },
+    { original: id(7) },
+    { original: '' },
+  ])
+    assert.equal(
+      graph.changed(data, { ...current, ...update }, dismissed),
+      true,
+    )
+  dismissed.add(graph.changeKey({ snapshot: id(7), original: id(7) }))
+  assert.equal(
+    graph.changed(data, { ...current, original: id(7) }, dismissed),
+    false,
+  )
+  assert.equal(
+    graph.changed(data, { ...current, original: id(9) }, dismissed),
+    true,
+  )
+  const missing = { ...current, original: '' }
+  dismissed.add(graph.changeKey(missing))
+  assert.equal(graph.changed(data, missing, dismissed), false)
+  assert.equal(
+    graph.changed(data, { ...missing, snapshot: id(6) }, dismissed),
+    true,
+  )
+})

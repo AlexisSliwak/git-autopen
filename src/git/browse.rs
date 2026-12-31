@@ -1,7 +1,7 @@
 //! Read-only, bounded history queries for the graph and inspector.
 use super::{BatchCatFile, Git, parse_oid_output, validate_oid};
 use crate::history::commit::display_fields;
-use crate::process::{bounded_output, check_status};
+use crate::process::{both, bounded_output, check_status};
 use std::collections::BTreeSet;
 use std::io::Read;
 
@@ -16,6 +16,17 @@ pub struct GraphQuery<'a> {
     pub query: &'a str,
     pub offset: usize,
     pub snapshot: &'a str,
+}
+
+struct GraphState {
+    tip: String,
+    branch: String,
+    shallow: String,
+    bare: String,
+    boundary_ids: String,
+    snapshot: String,
+    refs: Vec<u8>,
+    before_additions: Option<String>,
 }
 
 struct Reference {
@@ -49,7 +60,7 @@ impl Git {
         Ok(text)
     }
 
-    fn refs(&self) -> Result<(Vec<Reference>, Vec<u8>), String> {
+    fn ref_bytes(&self) -> Result<Vec<u8>, String> {
         let (bytes, clipped) = bounded_output(self.command().args([
             "for-each-ref", "--sort=refname", "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objecttype)%00%(*objectname)",
             "refs/heads/", "refs/remotes/", "refs/tags/", "refs/stash", "refs/git-autopen/backups/",
@@ -57,6 +68,10 @@ impl Git {
         if clipped {
             return Err("The reference list is too large to display safely.".into());
         }
+        Ok(bytes)
+    }
+
+    fn refs(&self, bytes: &[u8]) -> Result<Vec<Reference>, String> {
         let mut refs = Vec::new();
         for record in bytes
             .split(|byte| *byte == b'\n')
@@ -106,16 +121,11 @@ impl Git {
             };
             refs.push(Reference { name, oid, kind });
         }
-        Ok((refs, bytes))
+        Ok(refs)
     }
 
-    /// IDs and reference targets are separate from free-form commit text.
-    /// Bind later pages to the first page's exact refs, HEAD and query.
-    pub fn graph(
-        &self,
-        request: GraphQuery<'_>,
-        batch: &mut Option<BatchCatFile>,
-    ) -> Result<Vec<String>, String> {
+    // Hash Git's exact ref bytes before peeling nested tags or walking commits.
+    fn graph_state(&self, request: &GraphQuery<'_>, additions: &str) -> Result<GraphState, String> {
         if request.query.len() > 4096
             || request.query.contains(['\r', '\n', '\0'])
             || request.offset > i32::MAX as usize
@@ -123,16 +133,22 @@ impl Git {
         {
             return Err("Invalid history page. Refresh the graph.".into());
         }
-        let (refs, mut state) = self.refs()?;
-        let flags = self.capture(&[
-            "rev-parse",
-            "--is-shallow-repository",
-            "--is-bare-repository",
-            "--show-object-format",
-            "HEAD^{commit}",
-            "--symbolic-full-name",
-            "HEAD",
-        ])?;
+        let (refs, flags) = both(
+            || self.ref_bytes(),
+            || {
+                self.capture(&[
+                    "rev-parse",
+                    "--is-shallow-repository",
+                    "--is-bare-repository",
+                    "--show-object-format",
+                    "HEAD^{commit}",
+                    "--symbolic-full-name",
+                    "HEAD",
+                ])
+            },
+        )?;
+        let (mut state, flags) = (refs?, flags?);
+        let refs_len = state.len();
         let display = String::from_utf8_lossy(&flags.stdout);
         let flags_lines: Vec<_> = display.lines().collect();
         let (shallow, bare, format, tip, branch) = match flags_lines.as_slice() {
@@ -170,7 +186,7 @@ impl Git {
         } else {
             String::new()
         };
-        let boundaries: BTreeSet<_> = boundary_ids.lines().collect();
+
         for part in [
             &tip,
             &branch,
@@ -191,12 +207,107 @@ impl Git {
             "sha256" => true,
             _ => return Err("Unsupported repository format".into()),
         };
+        if !matches!(request.scope, "head" | "all") {
+            validate_oid(request.scope)?;
+            if request.scope.len() != if sha256 { 64 } else { 40 } {
+                return Err("Select a full commit ID.".into());
+            }
+        }
         let snapshot = Self::digest(&state, sha256);
+        let before_additions = if additions.is_empty() {
+            None
+        } else {
+            Some(Self::before_added_branches(
+                &state, refs_len, additions, sha256,
+            )?)
+        };
+        state.truncate(refs_len);
+        Ok(GraphState {
+            tip,
+            branch,
+            shallow: shallow.to_string(),
+            bare: bare.to_string(),
+            boundary_ids,
+            snapshot,
+            refs: state,
+            before_additions,
+        })
+    }
+
+    // The app can create and display a branch without reloading an open edit.
+    // Only ignore its exact ref and tip for this comparison. A missing or moved
+    // branch must still trigger the notice, even if all other refs match.
+    fn before_added_branches(
+        state: &[u8],
+        refs_len: usize,
+        additions: &str,
+        sha256: bool,
+    ) -> Result<String, String> {
+        if additions.len() > MAX_REFS {
+            return Err("Too many branches to compare.".into());
+        }
+        let mut added = BTreeSet::new();
+        for line in additions.split('\n') {
+            let (name, oid) = line.split_once('\t').ok_or("Invalid branch")?;
+            validate_oid(oid)?;
+            if !name.starts_with("refs/heads/")
+                || name == "refs/heads/"
+                || name.contains(['\t', '\r', '\0'])
+            {
+                return Err("Invalid branch".into());
+            }
+            added.insert(format!("{name}\0{oid}\0commit\0\0").into_bytes());
+        }
+        let (refs, context) = state.split_at(refs_len);
+        let mut original = Vec::with_capacity(state.len());
+        for line in refs.split_inclusive(|b| *b == b'\n') {
+            if !added.remove(line.trim_ascii_end()) {
+                original.extend_from_slice(line);
+            }
+        }
+        if !added.is_empty() {
+            return Ok(String::new());
+        }
+        original.extend_from_slice(context);
+        Ok(Self::digest(&original, sha256))
+    }
+
+    /// Recheck the loaded graph without requesting any commit bodies.
+    pub fn graph_snapshot(
+        &self,
+        request: GraphQuery<'_>,
+        additions: &str,
+    ) -> Result<Vec<String>, String> {
+        let state = self.graph_state(&request, additions)?;
+        let mut fields = vec![state.branch, state.tip, state.snapshot];
+        fields.extend(state.before_additions);
+        Ok(fields)
+    }
+
+    /// IDs and reference targets are separate from free-form commit text.
+    /// Bind later pages to the first page's exact refs, HEAD and query.
+    pub fn graph(
+        &self,
+        request: GraphQuery<'_>,
+        batch: &mut Option<BatchCatFile>,
+    ) -> Result<Vec<String>, String> {
+        let GraphState {
+            tip,
+            branch,
+            shallow,
+            bare,
+            boundary_ids,
+            snapshot,
+            refs,
+            ..
+        } = self.graph_state(&request, "")?;
         if !request.snapshot.is_empty() && request.snapshot != snapshot {
             return Err(
                 "Branches or the history filter changed. Refresh the graph to continue.".into(),
             );
         }
+        let refs = self.refs(&refs)?;
+        let boundaries: BTreeSet<_> = boundary_ids.lines().collect();
         let mut roots = BTreeSet::new();
         match request.scope {
             "head" | "all" => {
@@ -212,10 +323,6 @@ impl Git {
                 }
             }
             id => {
-                validate_oid(id)?;
-                if id.len() != if sha256 { 64 } else { 40 } {
-                    return Err("Select a full commit ID.".into());
-                }
                 roots.insert(id);
             }
         }
@@ -312,8 +419,8 @@ impl Git {
         let mut fields = vec![
             tip,
             branch,
-            shallow.to_string(),
-            bare.to_string(),
+            shallow,
+            bare,
             snapshot,
             if more { "1" } else { "0" }.into(),
             refs.len().to_string(),

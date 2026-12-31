@@ -150,6 +150,30 @@ impl BatchCatFile {
         Ok(&self.commit_headers)
     }
 
+    /// Read the headers first. Keep the whole commit only when `inspect` asks
+    /// for it and the advertised size is at most `max_body`. Otherwise drain it.
+    /// Either way the next queued commit can follow.
+    pub(crate) fn read_commit_headers_or_body<T>(
+        &mut self,
+        oid: &str,
+        max_body: usize,
+        inspect: impl FnOnce(&[u8]) -> Result<(T, bool), String>,
+    ) -> Result<(T, Option<Vec<u8>>), String> {
+        let size = self.read_size(oid, "commit")?;
+        let failed = |error| format!("could not read commit {oid}: {error}");
+        let rest =
+            read_headers(&mut self.stdout, size, &mut self.commit_headers).map_err(failed)?;
+        let (value, wanted) = inspect(&self.commit_headers)?;
+        let body = if wanted && size <= max_body {
+            Some(read_rest(&mut self.stdout, size, &self.commit_headers).map_err(failed)?)
+        } else {
+            drain(&mut self.stdout, rest).map_err(failed)?;
+            None
+        };
+        self.finish_content(oid)?;
+        Ok((value, body))
+    }
+
     /// A maliciously large message must not consume a graph page's entire
     /// memory budget. Drain the full record to preserve batch framing.
     pub(crate) fn read_prefix(
@@ -268,16 +292,26 @@ impl BatchCatFile {
     }
 }
 
-// Preserve the header terminator for the same metadata parser used by full
-// commits. Drain exactly the advertised body even after finding the terminator.
+const TRUNCATED: &str = "unexpected end of commit body";
+
 fn read_headers_and_drain(
     reader: &mut impl BufRead,
     size: usize,
     headers: &mut Vec<u8>,
 ) -> Result<(), String> {
+    let rest = read_headers(reader, size, headers)?;
+    drain(reader, rest)
+}
+
+// Preserve the header terminator for the same metadata parser used by full
+// commits. Return how much of the advertised body follows it.
+fn read_headers(
+    reader: &mut impl BufRead,
+    size: usize,
+    headers: &mut Vec<u8>,
+) -> Result<usize, String> {
     headers.clear();
     let mut remaining = size;
-    let mut complete = false;
     while remaining != 0 {
         let buffer = match reader.fill_buf() {
             Ok(buffer) => buffer,
@@ -286,29 +320,63 @@ fn read_headers_and_drain(
         };
         let count = remaining.min(buffer.len());
         if count == 0 {
-            return Err("unexpected end of commit body".to_owned());
+            return Err(TRUNCATED.to_owned());
         }
-        if !complete {
-            let chunk = &buffer[..count];
-            let end = if headers.last() == Some(&b'\n') && chunk[0] == b'\n' {
-                Some(1)
-            } else {
-                chunk
-                    .windows(2)
-                    .position(|pair| pair == b"\n\n")
-                    .map(|index| index + 2)
-            };
-            let retain = end.unwrap_or(count);
-            headers
-                .try_reserve(retain)
-                .map_err(|error| format!("could not allocate commit headers: {error}"))?;
-            headers.extend_from_slice(&chunk[..retain]);
-            complete = end.is_some();
+        let chunk = &buffer[..count];
+        let end = if headers.last() == Some(&b'\n') && chunk[0] == b'\n' {
+            Some(1)
+        } else {
+            chunk
+                .windows(2)
+                .position(|pair| pair == b"\n\n")
+                .map(|index| index + 2)
+        };
+        let retain = end.unwrap_or(count);
+        headers
+            .try_reserve(retain)
+            .map_err(|error| format!("could not allocate commit headers: {error}"))?;
+        headers.extend_from_slice(&chunk[..retain]);
+        reader.consume(retain);
+        remaining -= retain;
+        if end.is_some() {
+            break;
         }
+    }
+    Ok(remaining)
+}
+
+fn drain(reader: &mut impl BufRead, mut remaining: usize) -> Result<(), String> {
+    while remaining != 0 {
+        let available = match reader.fill_buf() {
+            Ok(buffer) => buffer.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if available == 0 {
+            return Err(TRUNCATED.to_owned());
+        }
+        let count = remaining.min(available);
         reader.consume(count);
         remaining -= count;
     }
     Ok(())
+}
+
+// Reserve the final capacity once, but initialize bytes only as they arrive.
+fn read_rest(reader: &mut impl BufRead, size: usize, headers: &[u8]) -> Result<Vec<u8>, String> {
+    let mut content = Vec::new();
+    content
+        .try_reserve_exact(size)
+        .map_err(|error| format!("could not allocate {size} bytes: {error}"))?;
+    content.extend_from_slice(headers);
+    reader
+        .take((size - headers.len()) as u64)
+        .read_to_end(&mut content)
+        .map_err(|error| error.to_string())?;
+    if content.len() != size {
+        return Err(TRUNCATED.to_owned());
+    }
+    Ok(content)
 }
 
 impl Drop for BatchCatFile {
@@ -584,6 +652,19 @@ mod tests {
                 let mut remaining = Vec::new();
                 reader.read_to_end(&mut remaining).unwrap();
                 assert_eq!(remaining, b"NEXT RESPONSE");
+
+                // Keeping the body yields the exact record and stops there.
+                let mut bytes = content.clone();
+                bytes.extend_from_slice(b"NEXT RESPONSE");
+                let mut reader = BufReader::with_capacity(capacity, std::io::Cursor::new(bytes));
+                let rest = read_headers(&mut reader, content.len(), &mut retained).unwrap();
+                assert_eq!(retained, content[..end]);
+                assert_eq!(rest, content.len() - end);
+                let body = read_rest(&mut reader, content.len(), &retained).unwrap();
+                assert_eq!(body, content);
+                remaining.clear();
+                reader.read_to_end(&mut remaining).unwrap();
+                assert_eq!(remaining, b"NEXT RESPONSE");
             }
         }
     }
@@ -595,6 +676,11 @@ mod tests {
             assert!(
                 read_headers_and_drain(&mut reader, content.len() + 1, &mut Vec::new()).is_err()
             );
+            let mut reader = BufReader::with_capacity(3, std::io::Cursor::new(content));
+            let mut headers = Vec::new();
+            let kept = read_headers(&mut reader, content.len() + 1, &mut headers)
+                .and_then(|_| read_rest(&mut reader, content.len() + 1, &headers));
+            assert_eq!(kept.unwrap_err(), TRUNCATED);
         }
         for mode in [
             "wrong-oid",
@@ -611,7 +697,55 @@ mod tests {
                 "accepted {mode}"
             );
             drop(batch);
+            for wanted in [false, true] {
+                let result =
+                    fixture(mode).read_commit_headers_or_body(&"a".repeat(40), usize::MAX, |_| {
+                        Ok(((), wanted))
+                    });
+                assert!(
+                    result.is_err(),
+                    "accepted {mode}, keeping the body: {wanted}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn one_read_returns_headers_and_only_a_wanted_body_within_the_limit() {
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        let headers = b"unknown preserved\n continuation\n\n";
+        let size = headers.len() + 2 * 1024 * 1024;
+        let mut batch = fixture("queued-headers");
+        batch
+            .queue_commits(&[&first, &second, &first, &second])
+            .unwrap();
+        for (oid, limit, wanted, kept) in [
+            (&first, size, true, true),
+            (&second, size - 1, true, false),
+            (&first, size, false, false),
+            (&second, usize::MAX, true, true),
+        ] {
+            let (seen, body) = batch
+                .read_commit_headers_or_body(oid, limit, |raw| Ok((raw.to_vec(), wanted)))
+                .unwrap();
+            assert_eq!(seen, headers);
+            assert_eq!(body.is_some(), kept, "limit {limit}, wanted {wanted}");
+            if let Some(body) = body {
+                assert_eq!(body.len(), size);
+                assert_eq!(&body[..headers.len()], headers);
+                assert!(body[headers.len()..].iter().all(|byte| *byte == 0xff));
+            }
+        }
+        // A rejected header fails the read. The reader is then discarded with
+        // an undrained body, which must not block.
+        let error = batch
+            .read_commit_headers_or_body(&first, size, |_| Err::<((), bool), _>("rejected".into()))
+            .unwrap_err();
+        assert_eq!(error, "rejected");
+        let start = std::time::Instant::now();
+        drop(batch);
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
     }
 
     #[test]
@@ -637,7 +771,9 @@ mod tests {
         }
         impl Read for InterruptedReader {
             fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                self.inner.read(buffer)
+                let count = self.fill_buf()?.read(buffer)?;
+                self.consume(count);
+                Ok(count)
             }
         }
         impl BufRead for InterruptedReader {
@@ -670,6 +806,21 @@ mod tests {
             } else {
                 assert!(result.unwrap_err().contains("injected read error"));
                 assert_eq!(reader.calls, 1);
+            }
+
+            // The same interruptions while keeping the body.
+            let mut reader = InterruptedReader {
+                inner: BufReader::with_capacity(4, std::io::Cursor::new(content.to_vec())),
+                calls: 0,
+                error_kind,
+            };
+            let result = read_headers(&mut reader, content.len(), &mut headers)
+                .and_then(|_| read_rest(&mut reader, content.len(), &headers));
+            if error_kind == std::io::ErrorKind::Interrupted {
+                assert_eq!(result.unwrap(), content);
+                assert!(reader.calls > 4);
+            } else {
+                assert!(result.unwrap_err().contains("injected read error"));
             }
         }
     }

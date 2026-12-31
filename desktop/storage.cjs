@@ -65,7 +65,7 @@ async function readFileJSON(file, limit) {
   }
 }
 
-// Only the channel's single-instance owner may sweep its private directory,
+// Only the app's single-instance owner may sweep its private directory,
 // before starting any writes. Shared settings and export folders can be live.
 async function cleanInterruptedWrites(directory) {
   if (!(await lstat(directory)).isDirectory())
@@ -84,7 +84,7 @@ async function cleanInterruptedWrites(directory) {
   if (failure) throw failure
 }
 
-// Windows can deny atomic replacement while another channel reads the file.
+// Windows can deny atomic replacement while another process reads the file.
 // Retry the rename briefly. Never unlink the user's original to make room.
 async function replaceFile(temp, file) {
   for (let wait = 10; ; wait *= 2) {

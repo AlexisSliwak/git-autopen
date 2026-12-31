@@ -273,11 +273,9 @@ fn submodule_untracked_files_are_ignored_but_tracked_changes_are_rejected() {
 
 #[test]
 fn signing_and_ref_transaction_failures_never_move_the_branch() {
-    let context = TestContext::configured("author");
+    let mut context = TestContext::configured("author");
     let old_tip = context.commit("matching commit", MATCHING, MATCHING);
-    let empty_home = context.root.join("empty-gnupg");
-    create_gpg_home(&empty_home);
-    let empty_home = path_for_gpg(&context.gpg_program, &empty_home);
+    let empty_home = context.extra_gpg_home("empty-gnupg");
 
     assert_refused(
         &context.apply().env("GNUPGHOME", empty_home).run(),
@@ -458,6 +456,63 @@ fn safety_checks_reject_unsafe_repository_states() {
 
     context.git_ok(["checkout", "--detach"]);
     assert_refused(&context.preview().run(), "detached HEAD");
+}
+
+#[test]
+fn replacement_refs_of_every_kind_block_a_rewrite() {
+    for format in ["files", "reftable"] {
+        let c = TestContext::new();
+        fs::remove_dir_all(&c.repository).unwrap();
+        c.git_at(&c.root, ["init", "-b", "main"])
+            .arg(format!("--ref-format={format}"))
+            .arg("repository")
+            .checked("create a repository with this ref format");
+        c.setup("author");
+        let first = c.commit("first", MATCHING, MATCHING);
+        let tip = c.commit("second", MATCHING, MATCHING);
+        let refused = |label: &str, base: Option<&str>| {
+            for mut command in [c.preview(), c.apply()] {
+                if let Some(base) = base {
+                    command.env("GIT_REPLACE_REF_BASE", base);
+                }
+                let result = command.run();
+                assert_eq!(result.status.code(), Some(2), "{format} {label}");
+                let error = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    error.contains("replace objects are active"),
+                    "{label}: {error}"
+                );
+            }
+            assert_eq!(c.rev_parse("refs/heads/main"), tip);
+            assert!(c.backup_refs().is_empty());
+        };
+        let name = format!("refs/replace/{tip}");
+        c.git_ok(["replace", &tip, &first]);
+        refused("ordinary", None);
+        c.git_ok(["pack-refs", "--all"]);
+        refused("packed", None);
+        c.git_ok(["replace", "-d", &tip]);
+        c.preview()
+            .checked("preview after removing the replacement");
+
+        let nested = format!("refs/replace/nested/{tip}");
+        for unusual in [&nested, "refs/replace/unrelated-name"] {
+            c.git_ok(["update-ref", unusual, &first]);
+            refused(unusual, None);
+            c.git_ok(["update-ref", "-d", unusual]);
+        }
+        // Ordinary ref listings leave out a dangling symbolic ref.
+        for target in ["refs/heads/main", "refs/heads/absent"] {
+            c.git_ok(["symbolic-ref", &name, target]);
+            refused(target, None);
+            c.git_ok(["symbolic-ref", "-d", &name]);
+        }
+        c.git_ok(["update-ref", &format!("refs/elsewhere/{tip}"), &first]);
+        c.preview().checked("other refs are not replacements");
+        refused("custom namespace", Some("refs/elsewhere/"));
+        c.apply().checked("sign without replacements");
+        c.assert_single_backup(&tip);
+    }
 }
 
 #[test]

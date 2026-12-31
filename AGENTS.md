@@ -26,10 +26,13 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
 - Preserve parent-first order, bounded selective walks and the persistent batch
   reader. Measure before adding work per commit. Keep raw commit operations in
   `src/history/commit.rs` and orchestration in `src/history.rs` and `src/history/edit.rs`.
+  Read each planned commit once and keep retained bodies within the batch budget.
 - Keep pure byte operations in `src/crypto.rs` separate from process and agent I/O.
-  Use `src/crypto/ed25519.rs` only for public verification. Finish and validate
-  the tree and commit pack in `src/git/write.rs` before publishing. Hold its
-  `.keep` file through the ref transaction and remove only our own marker.
+  Use the Ed25519, RSA, ECDSA and limb modules in `src/crypto/` only for public
+  verification. Their arithmetic is variable time and must never see a secret.
+  Leave unsupported keys, digests and encodings to GnuPG or OpenSSH. Finish and
+  validate the tree and commit pack in `src/git/write.rs` before publishing. Hold
+  its `.keep` file through the ref transaction and remove only our own marker.
 - Keep graph and snapshot queries bounded in `src/git/browse.rs` and
   `src/git/navigate.rs`. Treat history text as untrusted display data. Accept
   only validated IDs and literal paths. Never run a repository helper to render a diff.
@@ -46,8 +49,10 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
 - Keep folder selection, confirmation, process execution and the reviewed plan in
   the Electron main process. Expose narrow operations through the sandboxed
   preload. Confirm typed and dropped folder paths in a native prompt before
-  inspecting them. Keep the public workflow in the desktop app. The historical
-  command driver under `tests/support/driver/` exists for regression tests only.
+  inspecting them. Open native dialogs through `desktop/dialogs.cjs` so time
+  spent answering never counts as work. Keep the public workflow in the desktop
+  app. The historical command driver under `tests/support/driver/` exists for
+  regression tests only.
 - Revalidate the repository binding before reusing an `autopen-engine serve`
   reader. Keep desktop writes in fresh processes and retire read workers after writes.
 - Recent folder labels are display text only. Check the actual folder and
@@ -62,15 +67,24 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
 - Keep global preferences separate from repository profiles and recovery data.
   Resetting preferences must preserve both. Record only known action and outcome
   codes with timestamps in diagnostics. Never log IPC values or tool output.
-- Ask before automatic GitHub checks. Require separate consent for background
-  downloads. Apply both rules when importing preferences and honor withdrawal
-  in both channels. Bind downloads to the chosen channel, published asset and
-  native target. Check data compatibility and verify the digest before offering
-  a package and before opening it. Require user action for installation. Keep
-  repository and key data out of requests.
-- Background work must preserve focus, selection and input. Allow cancellation
-  only at safe boundaries. Keep user data on uninstall by default. Confirm
-  deletion separately and restrict it to records owned by that channel.
+  Leave out frequent events, such as zoom, that would push failures out of the log.
+- Ask before automatic GitHub checks. Require separate consent for automatic
+  installer downloads. Apply both rules on import and honor withdrawal
+  in both channels. Keep repository and key data out of requests. Bind
+  downloads to the selected channel, published asset and native target.
+- Stable and Nightly replace the same installation. Preserve shortcuts and
+  workspace data in both directions. Before restart, require explicit consent,
+  protect live edits and recheck compatibility, installation ownership and
+  both package digests. Keep a verified recovery package until the replacement
+  window starts. Never resume installation from a saved record.
+- Keep spell checking local. Clear the active language list when disabled on
+  Windows and Linux so missing dictionaries do not download. Let macOS manage
+  languages. Preserve the saved selection separately from the active list.
+- Background work must preserve focus, selection and input. A focus check may
+  update only the History notice. Keep it independent of writes, discard stale
+  replies and leave drafts and reviewed plans intact. Allow cancellation only
+  at safe boundaries. Keep user data on uninstall by default. Confirm
+  deletion separately and restrict it to records owned by that installation.
 
 ## History guarantees
 
@@ -78,8 +92,10 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   author/committer field. Verify OpenPGP signatures against the configured
   primary fingerprint, including valid signing subkeys. Verify SSH signatures
   against the pinned public key and case-sensitive fingerprint. Honor Git’s
-  `gpg.ssh.revocationFile` for all SSH commit verification. Keep private
-  key access in GnuPG or OpenSSH. See [signing](docs/signing.md).
+  `gpg.ssh.revocationFile` for all SSH commit verification. Its answer for the
+  pinned key can be reused within one operation, never across operations. Keep
+  private key access in GnuPG or OpenSSH. Stop a private `ssh-agent` with the
+  signing session that started it. See [signing](docs/signing.md).
 - Preview writes no objects or refs. Bind each desktop operation to the chosen
   worktree and Git directories. Apply must match the reviewed branch, tip, profile
   and counts, including replacements and re-signing. Disable lazy fetching
@@ -128,6 +144,21 @@ rewrites, recoverable failures, and predictable behavior on Windows and Unix.
   Run integration tests serially and consider both Windows and Unix behavior.
   Group scenarios under `tests/integration/`, retaining one `tests/integration.rs`
   harness so serial execution covers every scenario module.
+- Apply the same isolation to ad-hoc shell probes, benchmarks and fixture or
+  vector generation. Enable fail-fast (`set -euo pipefail` in bash;
+  `$ErrorActionPreference = 'Stop'` in PowerShell), never chain `gpg`, `git` or
+  `ssh-keygen` after setup with `;`, and verify `GNUPGHOME` is a non-empty
+  disposable directory (never `~/.gnupg` or `%APPDATA%\gnupg`) and the working
+  directory is outside the checkout before running them. On Windows/MSYS2, do
+  not pass `-m700` to `mkdir`; restrict permissions on Unix only. Never write
+  scratch files into the checkout. Before finishing, stop isolated daemons
+  (`gpgconf --kill all` under each isolated `GNUPGHOME` and any spawned
+  `ssh-agent`) and delete temporary scratch directories, containers, images and
+  volumes created for testing. On Windows, window tests in a Linux container also
+  leave large crash dumps in `%TEMP%\wsl-crashes`. Delete the ones from your run.
+- Keep `node_modules/` and `target/` native to the host OS. When running
+  cross-OS container checks, never run `npm ci` or builds against a writable
+  host-mounted checkout's `node_modules/` or `target/`.
 - For Rust changes, run the checks in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
   ```console

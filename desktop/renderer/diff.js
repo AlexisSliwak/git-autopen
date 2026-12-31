@@ -1,6 +1,8 @@
 'use strict'
 
 const diffViewer = (() => {
+  const { nextUnviewed } =
+    typeof module !== 'undefined' ? require('./review-list.js') : reviewList
   const batchSize = 800
   const maxLine = 8000
   const pageSize = 200
@@ -493,7 +495,7 @@ const diffViewer = (() => {
     )
   }
   function body(diff) {
-    const { files, index, parts, split, start, limit } = diff
+    const { files, index, parts, split, start } = diff
     const file = files[index]
     if (!file)
       return `<div class="no-commits">${glyph('diff')}<h3>${diff.clipped ? 'File list incomplete' : 'No file changes'}</h3><p>${diff.clipped ? 'No complete file entry fits in this preview.' : diff.ignore ? 'Try showing whitespace changes.' : 'The compared trees have identical content.'}</p></div>`
@@ -515,50 +517,7 @@ const diffViewer = (() => {
       return `<div class="no-commits">${glyph('filter')}<h3>No matching files</h3>${histButton('diff-clear', diff.fileKind ? 'Clear file filters' : 'Clear file filter', 'x', 'quiet')}</div>`
     }
     const part = parts[index]
-    const data = lines(
-      part || '',
-      start ? limit + 2 : limit + 1,
-      Math.max(0, start - 1),
-      diff.pages,
-    )
-    const previous = start ? data.shift() : undefined
-    const rows = data.slice(0, limit)
-    const grouped = pairs(rows, previous)
-    rows.forEach((row, i) => {
-      row.index = start + i
-    })
-    for (const [before, after] of grouped) {
-      if (before?.kind !== 'del' || after?.kind !== 'add') continue
-      const span = changedSpan(before.text, after.text)
-      if (span) {
-        before.span = [span.start, span.leftEnd]
-        after.span = [span.start, span.rightEnd]
-      }
-    }
-    const paths = { old: linePath(file, 'old'), new: linePath(file, 'new') }
-    let firstNumber = true
-    const gutter = (number, side) => {
-      if (!number || !paths[side]) return `<span>${number ?? ''}</span>`
-      const tab = firstNumber ? 0 : -1
-      firstNumber = false
-      return `<button data-h="diff-location" data-side="${side}" tabindex="${tab}" title="Copy ${side} path:line · Shift+click to open in Files" aria-label="Copy ${side} path and line ${number}. Shift+Enter to open in Files" aria-keyshortcuts="Shift+Enter">${number}</button>`
-    }
-    const line = (row, side) => {
-      if (!row) return '<div class="code-line blank"></div>'
-      const marker = row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ''
-      const clipped = row.text.length > maxLine ? ' data-clipped' : ''
-      return `<div class="code-line ${row.kind}" data-row="${row.index}">${side === 'right' ? '' : gutter(row.left, 'old')}${side === 'left' ? '' : gutter(row.right, 'new')}<em>${marker}</em><code${clipped}>${lineText(row)}</code></div>`
-    }
-    const content = split
-      ? grouped
-          .map((pair) =>
-            pair.length === 1
-              ? line(pair[0])
-              : `<div class="code-pair">${line(pair[0], 'left')}${line(pair[1], 'right')}</div>`,
-          )
-          .join('')
-      : rows.map((row) => line(row)).join('')
-    const more = data.length > rows.length
+    const { rows, more, content } = patchRows(part, diff, file)
     const clipped = diff.clipped && index >= parts.length - 1
     const partial =
       start > 0 ||
@@ -581,6 +540,16 @@ const diffViewer = (() => {
     const missing = clipped
       ? 'This file’s patch is outside the 2 MiB preview.'
       : 'This file has no displayed text patch.'
+    const allLabel = diff.clipped
+      ? 'Copy all changes (may be incomplete)'
+      : 'Copy all changes'
+    const copyAll = histButton(
+      'diff-copy-all',
+      'Copy all',
+      '',
+      'quiet',
+      `aria-label="${allLabel}" title="${allLabel}" ${!diff.patch ? 'disabled data-block' : ''}`,
+    )
     const copyLabel = clipped
       ? 'Copy available patch (may be incomplete)'
       : 'Copy file patch'
@@ -588,11 +557,62 @@ const diffViewer = (() => {
       files.length > 1
         ? `<label class="diff-check" title="Mark this file as viewed in this comparison (V)"><input type="checkbox" id="diffViewed" aria-keyshortcuts="V" ${diff.viewed.has(index) ? 'checked' : ''}> Viewed</label>`
         : ''
-    const keys = [files.length > 1 ? 'J K V' : '', hunks ? '[ ]' : '']
+    const keys = [files.length > 1 ? 'J K V N Shift+N' : '', hunks ? '[ ]' : '']
       .join(' ')
       .trim()
-    return `<div class="patch-title"><span title="${escape(fileName(file))}">${glyph('file')}<bdi>${escape(fileName(file))}</bdi></span>${file.added === null ? 'Binary' : totals([file])}${hunks}${viewed}${snapshotPicker(diff)}${histIcon('trace', 'File history', 'history') + histIcon('diff-copy', copyLabel, 'copy', !part ? 'disabled data-block' : '')}</div>
+    return `<div class="patch-title"><span title="${escape(fileName(file))}">${glyph('file')}<bdi>${escape(fileName(file))}</bdi></span>${file.added === null ? 'Binary' : totals([file])}${hunks}${viewed}${snapshotPicker(diff)}${histIcon('trace', 'File history', 'history') + histIcon('diff-copy', copyLabel, 'copy', !part ? 'disabled data-block' : '')}${copyAll}</div>
       <div class="patch ${split ? 'side-by-side' : ''}" tabindex="0" role="region" aria-label="File changes" ${keys ? `aria-keyshortcuts="${keys}"` : ''} ${partial ? 'data-partial' : ''}>${start ? histButton('diff-earlier', 'Show earlier lines', 'up', 'quiet') : ''}${content || `<p class="hint">${missing}</p>`}${more ? histButton('diff-more', 'Show more lines', 'down', 'quiet') : ''}</div>`
+  }
+  // Only Changes has interactive line numbers. Split previews render the
+  // same text, line numbers and clipping notices with a static gutter.
+  function patchRows(part, { start, limit, pages, split }, file) {
+    const data = lines(
+      part || '',
+      start ? limit + 2 : limit + 1,
+      Math.max(0, start - 1),
+      pages,
+    )
+    const previous = start ? data.shift() : undefined
+    const rows = data.slice(0, limit)
+    const grouped = pairs(rows, previous)
+    rows.forEach((row, i) => {
+      row.index = start + i
+    })
+    for (const [before, after] of grouped) {
+      if (before?.kind !== 'del' || after?.kind !== 'add') continue
+      const span = changedSpan(before.text, after.text)
+      if (span) {
+        before.span = [span.start, span.leftEnd]
+        after.span = [span.start, span.rightEnd]
+      }
+    }
+    const paths = file && {
+      old: linePath(file, 'old'),
+      new: linePath(file, 'new'),
+    }
+    let firstNumber = true
+    const gutter = (number, side) => {
+      if (!number || !paths?.[side]) return `<span>${number ?? ''}</span>`
+      const tab = firstNumber ? 0 : -1
+      firstNumber = false
+      return `<button data-h="diff-location" data-side="${side}" tabindex="${tab}" title="Copy ${side} path:line · Shift+click to open in Files" aria-label="Copy ${side} path and line ${number}. Shift+Enter to open in Files" aria-keyshortcuts="Shift+Enter">${number}</button>`
+    }
+    const line = (row, side) => {
+      if (!row) return '<div class="code-line blank"></div>'
+      const marker = row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : ''
+      const clipped = row.text.length > maxLine ? ' data-clipped' : ''
+      return `<div class="code-line ${row.kind}" data-row="${row.index}">${side === 'right' ? '' : gutter(row.left, 'old')}${side === 'left' ? '' : gutter(row.right, 'new')}<em>${marker}</em><code${clipped}>${lineText(row)}</code></div>`
+    }
+    const content = split
+      ? grouped
+          .map((pair) =>
+            pair.length === 1
+              ? line(pair[0])
+              : `<div class="code-pair">${line(pair[0], 'left')}${line(pair[1], 'right')}</div>`,
+          )
+          .join('')
+      : rows.map((row) => line(row)).join('')
+    return { content, rows, more: data.length > rows.length }
   }
   function divergence(d) {
     if (!d.relation) return ''
@@ -701,6 +721,7 @@ const diffViewer = (() => {
             ${histIcon('diff-file-prev', 'Previous matching file (K)', 'previous')}
             <span id="diffFilePosition" role="status"></span>
             ${histIcon('diff-file-next', 'Next matching file (J)', 'arrow')}
+            ${histIcon('diff-unviewed', 'Next unviewed file (N) · Previous with Shift+N', 'skip')}
           </div>
         </div>
         <nav class="patch-files" aria-label="Changed files"></nav>
@@ -718,16 +739,22 @@ const diffViewer = (() => {
     markMatches(d)
   }
   function markMatches(d, reveal = true, row) {
-    const term = d.search.trim().toLowerCase()
-    document.querySelectorAll('.patch .code-line').forEach((line) => {
+    markLines(
+      document.querySelector('.patch'),
+      d.search.trim().toLowerCase(),
+      d.scope,
+    )
+    moveMatch(d, 0, reveal, row)
+  }
+  function markLines(patch, term, scope) {
+    patch?.querySelectorAll('.code-line').forEach((line) => {
       const hit =
         !!term &&
-        (!d.scope ||
-          searchKinds[d.scope].some((kind) => line.classList.contains(kind))) &&
+        (!scope ||
+          searchKinds[scope].some((kind) => line.classList.contains(kind))) &&
         line.querySelector('code')?.textContent.toLowerCase().includes(term)
       line.classList.toggle('hit', !!hit)
     })
-    moveMatch(d, 0, reveal, row)
   }
   // A single wrapped line can be taller than the entire patch. Mark just its
   // first match, including a match that straddles an inline change accent.
@@ -824,12 +851,9 @@ const diffViewer = (() => {
       return choose(d, next.index, { row: next.row })
     }
     const { status, total, scope } = searchControls(d, lines.length)
-    const previous = document.querySelector('.patch .current-hit')
-    if (previous) {
-      previous.classList.remove('current-hit')
-      highlight(previous, '')
-    }
+    const patch = document.querySelector('.patch')
     if (!lines.length) {
+      showMatch(patch, null)
       status.textContent =
         (total
           ? `${total} matching line${total === 1 ? '' : 's'}`
@@ -845,19 +869,28 @@ const diffViewer = (() => {
     }
     d.match = (d.match + step + lines.length) % lines.length
     const current = lines[d.match]
-    current.classList.add('current-hit')
-    highlight(current, d.search.trim().toLowerCase())
     const file = d.hits?.get(d.index)
     const before = file
       ? file.offset + file.pages[d.start / batchSize].before
       : 0
     status.textContent = `${before + d.match + 1} of ${total}${scope}`
+    showMatch(patch, current, d.search.trim().toLowerCase(), reveal)
+  }
+  function showMatch(patch, current, term, reveal = true) {
+    const previous = patch?.querySelector('.current-hit')
+    if (previous) {
+      previous.classList.remove('current-hit')
+      highlight(previous, '')
+    }
+    if (!current) return
+    current.classList.add('current-hit')
+    highlight(current, term)
     if (reveal) {
       selectNumber(
         current.querySelector('[data-side="new"]') ||
           current.querySelector('[data-side="old"]'),
       )
-      const tall = current.offsetHeight > current.closest('.patch').clientHeight
+      const tall = current.offsetHeight > patch.clientHeight
       const target = tall ? current.querySelector('strong') || current : current
       target.scrollIntoView({ block: 'nearest' })
     }
@@ -935,6 +968,11 @@ const diffViewer = (() => {
     )
     for (const button of position.parentElement.querySelectorAll('button'))
       button.hidden = count < 2
+    const skip = position.parentElement.querySelector('[data-h=diff-unviewed]')
+    skip.disabled =
+      count < 2 ||
+      !d.visibleFiles.some((index) => index !== d.index && !d.viewed.has(index))
+    skip.toggleAttribute('data-block', skip.disabled)
     const old = nav.querySelector('[aria-pressed=true]')
     if (old) {
       old.tabIndex = -1
@@ -1198,11 +1236,15 @@ const diffViewer = (() => {
     const focus = d.optionsOpen ? document.querySelector('#diffKind') : toggle
     focus.focus({ preventScroll: !d.optionsOpen })
   }
-  function moveFile(d, step) {
+  function moveFile(d, step, skipViewed = false) {
     const files = d.visibleFiles
-    if (files.length < 2) return
     const position = files.indexOf(d.index)
-    choose(d, files[(position + step + files.length) % files.length])
+    if (position < 0) return
+    const next = skipViewed
+      ? nextUnviewed(files, d.viewed, position, step, (index) => index)
+      : (position + step + files.length) % files.length
+    if (next < 0) return toast('No other unviewed files in this list.')
+    if (next !== position) choose(d, files[next])
   }
   // Use one Tab stop for both gutters. Follow the active search result
   // without moving keyboard focus out of the search input.
@@ -1311,7 +1353,13 @@ const diffViewer = (() => {
       toggleFileOptions(d)
     else if (filter && key === 'Enter')
       document.querySelector('.patch')?.focus()
-    else if (reading && (key === 'j' || key === 'k'))
+    else if (
+      (source || target.id === 'diffViewed') &&
+      key.toLowerCase() === 'n' &&
+      d.files.length > 1
+    ) {
+      moveFile(d, event.shiftKey ? -1 : 1, true)
+    } else if (reading && (key === 'j' || key === 'k'))
       moveFile(d, key === 'j' ? 1 : -1)
     else if (reading && key === 'v' && d.files.length > 1) {
       if (!event.repeat) document.querySelector('#diffViewed')?.click()
@@ -1415,6 +1463,9 @@ const diffViewer = (() => {
         )
     } else if (action === 'diff-file-prev' || action === 'diff-file-next') {
       moveFile(d, action === 'diff-file-next' ? 1 : -1)
+    } else if (action === 'diff-unviewed') {
+      moveFile(d, 1, true)
+      document.querySelector('.patch')?.focus({ preventScroll: true })
     } else if (action === 'diff-hunk-prev' || action === 'diff-hunk-next') {
       moveHunk(d, action === 'diff-hunk-next' ? 1 : -1)
     } else if (action === 'diff-clear') {
@@ -1452,7 +1503,15 @@ const diffViewer = (() => {
       d.limit = 2 * batchSize
       replacePatch(d)
       document.querySelector('.patch').focus({ preventScroll: true })
-    } else if (action === 'diff-copy' && d.parts[d.index])
+    } else if (action === 'diff-copy-all' && d.patch)
+      return copyWorkspaceText(
+        d.patch,
+        'All changes',
+        d.clipped
+          ? 'Available changes copied. They may be incomplete.'
+          : undefined,
+      )
+    else if (action === 'diff-copy' && d.parts[d.index])
       return copyWorkspaceText(
         d.parts[d.index],
         'File patch',
@@ -1464,10 +1523,14 @@ const diffViewer = (() => {
   return {
     view,
     load,
+    batchSize,
+    patchRows,
     lines,
     hunkRows,
     findBeyond,
     searchFiles,
+    markLines,
+    showMatch,
     snapshotLocation,
     otherMatch,
     linePath,

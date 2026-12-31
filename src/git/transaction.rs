@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdout};
 
 use super::Git;
-use crate::process::{bounded_line, start_piped};
+use crate::process::{both, bounded_line, start_piped};
 
 // Replies are short ASCII acknowledgements, not arbitrary process output.
 const MAX_RESPONSE_BYTES: u64 = 128;
@@ -104,13 +104,17 @@ pub(super) fn update(
     )?;
     // The prepared HEAD update holds the symbolic ref and referent locks until
     // commit/abort. A checkout cannot slip between this check and publication.
-    let actual_branch = git.capture_text(&["symbolic-ref", "--quiet", "HEAD"])?;
+    let (actual_branch, repository) = both(
+        || git.capture_text(&["symbolic-ref", "--quiet", "HEAD"]),
+        || git.check_repository(),
+    )?;
+    let actual_branch = actual_branch?;
     if actual_branch != branch {
         return Err(format!(
             "HEAD changed during the rewrite (expected {branch}, found {actual_branch})"
         ));
     }
-    git.check_repository()?;
+    repository?;
     // Persist exactly what to inspect if either process stops after commit.
     // An unresolved attempt must never be overwritten by a later one. The
     // desktop removes the record only after receiving a complete result.

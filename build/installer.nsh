@@ -1,5 +1,18 @@
+; Recheck the registered per-user path after NSIS has parsed /D. A failed
+; install may have removed this key before the recovery package runs.
+!macro customInit
+  ${If} ${isUpdated}
+    ReadRegStr $0 HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+    ${If} $0 != ""
+    ${AndIf} $0 != $INSTDIR
+      SetErrorLevel 1
+      Quit
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 ; The stock installer can force-quit a running app, including during a Git
-; transaction. Wait for the user to finish and close this channel instead.
+; transaction. Wait for the user to finish and close the app instead.
 !macro customCheckAppRunning
   checkRunning:
     ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $0
@@ -55,11 +68,11 @@
   StrCpy $5 "$APPDATA\${PRODUCT_NAME}"
   IfFileExists "$5\*.*" 0 keepData
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
-    "Also delete local ${PRODUCT_NAME} data?$\r$\n$\r$\nThis removes recent folders, window and session state, diagnostics, download records, unsaved drafts and pending Git recovery records from:$\r$\n$5$\r$\n$\r$\nRepositories, keys, downloads, shared preferences and other installations stay in place." IDNO keepData
+    "Also delete local ${PRODUCT_NAME} data?$\r$\n$\r$\nThis removes recent folders, window and session state, diagnostics, download and update records, unsaved drafts and pending Git recovery records from:$\r$\n$5$\r$\n$\r$\nRepositories, keys, downloads, shared preferences and other installations stay in place." IDNO keepData
   MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 \
     "Permanently delete these records and drafts? You cannot undo this. Choose No to keep them for a later installation." IDNO keepData
 
-  ; Never follow a junction out of the channel's data directory.
+  ; Never follow a junction out of the app's data directory.
   System::Call 'kernel32::GetFileAttributesW(w r5) i .r2'
   IntOp $2 $2 & 0x400
   StrCmp $2 0 0 dataError
@@ -72,6 +85,7 @@
     StrCmp $1 "session.json" removeRecord
     StrCmp $1 "diagnostics.json" removeRecord
     StrCmp $1 "verified-download.json" removeRecord
+    StrCmp $1 "update-pending.json" removeRecord
     ; Require an exact draft-<64 hex>.json or pending-<64 hex> name.
     StrCpy $2 $1 64 6
     StrCmpS $1 "draft-$2.json" checkId

@@ -150,6 +150,104 @@ fn comparisons_distinguish_unrelated_ancestry_from_multiple_criss_cross_merge_ba
     assert_refused(&engine(&c, &["relation", &tree, &root]), "not a commit");
 }
 
+fn snapshot(c: &TestContext) -> Vec<String> {
+    fields(engine(c, &["graph-snapshot", "head", "topo", "", ""]))
+}
+
+#[test]
+fn graph_snapshot_tracks_unborn_detached_and_moved_refs_without_a_walk_or_writes() {
+    let c = TestContext::new();
+    let empty = snapshot(&c);
+    assert_eq!(&empty[..2], ["refs/heads/main", ""]);
+    assert_eq!(empty[2], graph(&c, "head")[4]);
+    let first = c.commit("first", MATCHING, MATCHING);
+    let initial = snapshot(&c);
+    assert_eq!(initial[1], first);
+    assert_ne!(initial[2], empty[2]);
+    let tip = c.commit("second", MATCHING, MATCHING);
+    let moved = snapshot(&c);
+    assert_ne!(moved[2], initial[2]);
+    assert_eq!(moved[1], tip);
+    c.git_ok(["branch", "side"]);
+    let added = snapshot(&c);
+    assert_ne!(added[2], moved[2]);
+    let known_branch = || {
+        fields(engine(
+            &c,
+            &[
+                "graph-snapshot",
+                "head",
+                "topo",
+                "",
+                "",
+                &format!("refs/heads/side\t{tip}"),
+            ],
+        ))
+    };
+    assert_eq!(known_branch()[3], moved[2]);
+    c.git_ok(["branch", "-f", "side", &first]);
+    assert_eq!(known_branch()[3], "");
+    c.git_ok(["branch", "-f", "side", &tip]);
+    for name in ["refs/tags/v1", "refs/heads/", "refs/heads/bad\rname"] {
+        assert_refused(
+            &engine(
+                &c,
+                &[
+                    "graph-snapshot",
+                    "head",
+                    "topo",
+                    "",
+                    "",
+                    &format!("{name}\t{tip}"),
+                ],
+            ),
+            "Invalid branch",
+        );
+    }
+    c.git_ok(["tag", "other-change"]);
+    assert_ne!(known_branch()[3], moved[2]);
+    c.git_ok(["tag", "-d", "other-change"]);
+    c.git_ok(["branch", "-D", "side"]);
+    assert_eq!(known_branch()[3], "");
+    c.git_ok(["branch", "side"]);
+    c.git_ok(["switch", "side"]);
+    let switched = snapshot(&c);
+    assert_eq!(&switched[..2], ["refs/heads/side", &tip]);
+    assert_ne!(switched[2], added[2]);
+    c.git_ok(["tag", "v1", &first]);
+    let tagged = snapshot(&c);
+    assert_ne!(tagged[2], switched[2]);
+    c.git_ok(["switch", "--detach"]);
+    let objects = c.all_objects();
+    let refs = c.git_ok(["show-ref", "--head"]).stdout;
+    let detached = snapshot(&c);
+    assert_eq!(&detached[..2], ["", &tip]);
+    assert_ne!(detached[2], tagged[2]);
+    assert_eq!(detached[2], graph(&c, "head")[4]);
+
+    let trace = c.root.join("snapshot.trace");
+    let mut read = request(&c, &["graph-snapshot", "all", "date", "grep", "first"]);
+    let filtered = fields(read.env("GIT_TRACE", &trace).run());
+    let graph = fields(engine(
+        &c,
+        &["graph", "all", "date", "grep", "first", "0", ""],
+    ));
+    assert_eq!(filtered, ["", &tip, &graph[4]]);
+    assert_ne!(filtered[2], detached[2]);
+    let commands = fs::read_to_string(trace).unwrap();
+    assert!(commands.contains("for-each-ref"));
+    for walk in ["rev-list", "cat-file", "git log"] {
+        assert!(!commands.contains(walk), "{commands}");
+    }
+    let wrong = desktop(&c, &c.repository)
+        .args(["graph-snapshot", "wrong", "head", "topo", "", ""])
+        .run();
+    assert_refused(&wrong, "repository folder changed");
+    assert!(wrong.stdout.is_empty());
+    assert_eq!(objects, c.all_objects());
+    assert_eq!(refs, c.git_ok(["show-ref", "--head"]).stdout);
+}
+
 #[test]
 fn graph_keeps_real_parent_ids_at_shallow_boundaries_and_peels_nested_tags() {
     let c = TestContext::new();
@@ -196,6 +294,27 @@ fn graph_keeps_real_parent_ids_at_shallow_boundaries_and_peels_nested_tags() {
             .run(),
     );
     assert!(rows(&from_linked)[0][11].contains("shallow"));
+    let linked_snapshot = || {
+        fields(
+            desktop(&c, &linked)
+                .args(["graph-snapshot", id, "head", "topo", "", ""])
+                .run(),
+        )
+    };
+    assert_eq!(linked_snapshot(), ["", &last, &from_linked[4]]);
+    assert_refused(
+        &desktop(&c, &linked)
+            .args([
+                "graph-snapshot",
+                &open(&c, &c.repository)[0],
+                "head",
+                "topo",
+                "",
+                "",
+            ])
+            .run(),
+        "repository folder changed",
+    );
     let tip = c.commit("newest", MATCHING, MATCHING);
     let filtered = fields(engine(
         &c,
@@ -204,11 +323,15 @@ fn graph_keeps_real_parent_ids_at_shallow_boundaries_and_peels_nested_tags() {
     assert_eq!(rows(&filtered)[0][0], tip);
     assert!(!rows(&filtered)[0][11].contains("shallow"));
     let page = graph(&c, "head");
+    let previous = linked_snapshot();
+    assert_eq!(snapshot(&c)[2], page[4]);
     fs::write(c.repository.join(".git/shallow"), format!("{root}\n")).unwrap();
     assert_refused(
         &engine(&c, &["graph", "head", "topo", "", "", "1", &page[4]]),
         "Refresh the graph",
     );
+    assert_ne!(previous[2], linked_snapshot()[2]);
+    assert_ne!(page[4], snapshot(&c)[2]);
     assert_eq!(rows(&graph(&c, "head")).len(), 3);
 }
 
@@ -525,6 +648,7 @@ fn serve_reuses_the_bound_reader_recovers_from_errors_and_releases_the_folder() 
         vec!["compare-details", &base, &tip],
         vec!["tracked-files"],
         vec!["graph", "head", "topo", "", "", "0", ""],
+        vec!["graph-snapshot", "head", "topo", "", ""],
         vec!["blob", &blob],
         vec!["tree", &tree],
         vec!["diff", &base, &tip, "exact", "3"],

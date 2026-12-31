@@ -197,6 +197,18 @@ async function metadata(fetch, url, signal) {
   }
 }
 
+async function installedRelease(fetch, version, device, signal) {
+  if (!versionNumbers(version)) throw new ReleaseError(invalid)
+  const release = await metadata(fetch, api + '/tags/v' + version, signal)
+  const channel = version.includes('-nightly.') ? 'nightly' : 'stable'
+  const asset = selectRelease([release], channel, device)
+  if (!asset.compatible || asset.version !== version)
+    throw new ReleaseError(
+      'The running build has no compatible recovery package. Keep this version and try again later.',
+    )
+  return asset
+}
+
 async function findRelease(fetch, channel, device, signal, installed) {
   if (channel === 'stable') {
     const release = await metadata(fetch, api + '/latest', signal)
@@ -285,6 +297,7 @@ module.exports = {
   ReleaseError,
   repo,
   linuxPackageType,
+  installedRelease,
   findRelease,
   downloadRelease,
   verifyDownload,

@@ -2,22 +2,27 @@ const {
   app,
   BrowserWindow,
   ipcMain,
-  dialog,
   Menu,
   clipboard,
   screen,
+  shell,
 } = require('electron')
 const path = require('node:path')
 const { stat } = require('node:fs/promises')
 const { pathToFileURL } = require('node:url')
 const { Workspace, nativeEngine, folderPath } = require('./workspace.cjs')
 const { Controls, confirm } = require('./controls.cjs')
-const { windowBounds, layout } = require('./session.cjs')
+const installation = require('./installation.cjs')
+const { ReleaseError } = require('./releases.cjs')
+const { dictionaries } = require('./spellcheck.cjs')
+const { dialog, onDialog } = require('./dialogs.cjs')
+const { windowBounds, layout, zoomLevels } = require('./session.cjs')
+const { textMenu, windowProgress } = require('./window.cjs')
 const history = require('./history.cjs')
 
 const documentPath = path.join(__dirname, 'renderer', 'index.html')
 const documentUrl = pathToFileURL(documentPath).href
-let win, workspace, chosenProgram, chosenPublic, controls
+let win, workspace, chosenProgram, chosenPublic, controls, progress
 let busy = false
 let closing = false
 let quitting = false
@@ -35,6 +40,7 @@ const executable = path.join(
 )
 // Only operations that cannot change a repository may be stopped mid-read.
 const cancelable = new Set([
+  'install',
   'checkRepository',
   'trackedFiles',
   'preview',
@@ -59,6 +65,12 @@ let read,
 const engine = nativeEngine(executable, () => read?.controller.signal, {
   persistent: true,
 })
+// The focus probe never owns the foreground reader or a write's lifetime.
+let probe,
+  lastProbe = -Infinity
+const probeEngine = nativeEngine(executable, () => probe?.signal, {
+  persistent: true,
+})
 
 function trusted(event) {
   return (
@@ -75,6 +87,15 @@ function handle(channel, action) {
     if (busy || closing)
       return { error: 'Wait for the current operation to finish.' }
     busy = true
+    probe?.abort()
+    if (
+      ['apply', 'applyEdits', 'reverse', 'save', 'branch', 'recover'].includes(
+        channel,
+      )
+    )
+      probeEngine.close()
+    const finish = progress.start(channel)
+    let canceled = false
     try {
       if (
         controls.drafts.offer &&
@@ -89,6 +110,7 @@ function handle(channel, action) {
       }
       const value = await action(...args)
       read?.controller.signal.throwIfAborted()
+      canceled = value === null
       if (channel !== 'check' && channel !== 'download')
         controls.log.record(channel, value === null ? 'canceled' : 'complete')
       return { value }
@@ -100,12 +122,15 @@ function handle(channel, action) {
         return {
           error: preview
             ? 'Canceled. Git history is unchanged. Try again when you’re ready.'
-            : 'Read canceled.',
+            : channel === 'install'
+              ? 'Update canceled. The verified download is still available in Settings.'
+              : 'Read canceled.',
         }
       }
       controls.log.record(channel, 'failed')
       return { error: error.message }
     } finally {
+      finish(canceled || read?.controller.signal.aborted)
       busy = false
       if (read) {
         read = null
@@ -134,6 +159,7 @@ async function switchRepository(dir, draft, options) {
       ? workspace.close()
       : await workspace.open(nativePath(dir), options)
   if (dir === null) await engine.close()
+  probeEngine.close()
   forgetWindow()
   controls.session.history = null
   controls.session.warning = ''
@@ -218,10 +244,69 @@ function selectionPath(data) {
       : ''
 }
 
+function installationPaths() {
+  return {
+    packaged: app.isPackaged,
+    executable: process.execPath,
+    resources: process.resourcesPath,
+    data: app.getPath('userData'),
+  }
+}
+
+async function installUpdate(file, asset) {
+  let frozen = false
+  try {
+    await installation.applyUpdate({
+      runtime: installationPaths(),
+      file,
+      asset,
+      updater: controls.updater,
+      signal: read.controller.signal,
+      progress(percent) {
+        if (active() && !rendererLost)
+          win.webContents.send('autopen:installProgress', percent)
+      },
+      async checkpoint() {
+        // Capture fields again after the download, even if the autosave
+        // timer hasn't fired. Never discard a draft as part of updating.
+        frozen = !!workspace.repo
+        const state = await stateForClose()
+        if (state?.draft)
+          throw new ReleaseError(
+            'Finish your edits before restarting. The download is still available in Settings.',
+          )
+        if (state) controls.session.rememberHistory(state.history)
+        if (!(await controls.saveSession()))
+          throw new ReleaseError(controls.session.warning)
+        try {
+          await controls.checkInstall()
+        } catch (error) {
+          throw new ReleaseError(error.message)
+        }
+        if (!active() || rendererLost)
+          throw new ReleaseError(
+            'Reopen your workspace and check for recovered work before updating.',
+          )
+      },
+      restart() {
+        closing = true
+        setImmediate(() => {
+          if (active()) win.destroy()
+          app.quit()
+        })
+      },
+    })
+  } finally {
+    if (frozen && !closing && active() && !rendererLost)
+      win.webContents.send('autopen:closeState', null)
+  }
+}
+
 function register() {
-  controls.register(handle)
+  controls.register(handle, installUpdate)
   ipcMain.on('autopen:cancelRead', (event, id) => {
-    if (trusted(event) && read && read.id === id) read.controller.abort()
+    if (!closing && trusted(event) && read && read.id === id)
+      read.controller.abort()
   })
   ipcMain.on('autopen:endEditReview', (event) => {
     if (trusted(event)) workspace.endEditReview()
@@ -250,6 +335,8 @@ function register() {
     ...workspace.state(),
     ...controls.view(),
     historyView: workspace.session() ? controls.session.history : null,
+    zoomLevels,
+    dictionaries: process.platform === 'darwin' ? [] : dictionaries,
     version: app.getVersion(),
   }))
   handle('pick', async (draft) => {
@@ -288,6 +375,9 @@ function register() {
   })
   handle('closeRepository', (draft) => switchRepository(null, draft))
   handle('checkRepository', () => workspace.checkRepository())
+  handle('showInFolder', async () => {
+    shell.showItemInFolder(await workspace.checkedDirectory())
+  })
   handle('trackedFiles', () => history.trackedFiles(workspace))
   handle('reloadProfile', () => workspace.reloadProfile())
   handle('forgetRecent', async (dir) => {
@@ -319,7 +409,7 @@ function register() {
       !(await confirm(
         win,
         'Clear recent repositories',
-        'Clear the recent list for this channel?',
+        'Clear recent folders for this installation?',
         'This clears recent folders, labels and pins. The current folder will stay open. It will not reopen next time unless you choose it again. Repository files and recovery records stay in place.',
         'Clear recent list',
       ))
@@ -420,6 +510,29 @@ function register() {
     return workspace.save(data, path)
   })
   handle('graph', (options) => history.graph(workspace, options))
+  ipcMain.handle('autopen:graphSnapshot', async (event, options) => {
+    if (
+      !trusted(event) ||
+      busy ||
+      closing ||
+      rendererLost ||
+      probe ||
+      !workspace.repo ||
+      workspace.pending ||
+      performance.now() - lastProbe < 2000
+    )
+      return { value: null }
+    lastProbe = performance.now()
+    probe = new AbortController()
+    try {
+      const value = await history.graphSnapshot(workspace, options, probeEngine)
+      return { value: probe.signal.aborted ? null : value }
+    } catch {
+      return { value: null }
+    } finally {
+      probe = null
+    }
+  })
   handle('compareDetails', (left, right) =>
     history.compareDetails(workspace, left, right),
   )
@@ -665,7 +778,7 @@ async function recoverWindow() {
   }
 }
 
-function createWindow() {
+function createWindow(startup = {}) {
   closing = false
   const geometry = windowBounds(
     controls.session.bounds,
@@ -688,8 +801,32 @@ function createWindow() {
     },
   })
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  progress = windowProgress(win)
+  win.on('focus', progress.focus)
+  onDialog((open) => {
+    if (progress.pause(open)) win.webContents.send('autopen:dialog', open)
+  })
+  win.webContents.on('did-finish-load', () => {
+    win.webContents.setZoomFactor(controls.session.layout.zoom / 100)
+  })
+  win.webContents.on('context-menu', (_event, params) => {
+    const items = textMenu(params)
+    if (!items.length) return
+    const { menuSourceType: sourceType, x, y } = params
+    // The menu opens at the pointer by default. A key can be pressed with the
+    // pointer anywhere, so use the position of the text cursor instead.
+    const position = sourceType === 'keyboard' ? { x, y } : {}
+    Menu.buildFromTemplate(items).popup({
+      window: win,
+      sourceType,
+      ...position,
+    })
+  })
   win.webContents.on('will-navigate', (event) => event.preventDefault())
   win.webContents.on('render-process-gone', () => {
+    probe?.abort()
+    probeEngine.close()
+    progress.reset()
     if (closing) return
     rendererLost = true
     read?.controller.abort()
@@ -716,9 +853,17 @@ function createWindow() {
     rememberWindow()
   }
   ipcMain.on('autopen:inspectorLayout', rememberInspector)
+  const rememberZoom = (event, zoom) => {
+    if (!trusted(event) || closing || !zoomLevels.includes(zoom)) return
+    controls.session.layout = { ...controls.session.layout, zoom }
+    win.webContents.setZoomFactor(zoom / 100)
+    rememberWindow()
+  }
+  ipcMain.on('autopen:zoom', rememberZoom)
   win.on('close', async (event) => {
     event.preventDefault()
     if (busy || closing) return
+    probe?.abort()
     // Keep accepting autosaves while the user can still cancel the close.
     busy = true
     try {
@@ -737,6 +882,7 @@ function createWindow() {
         return
       }
       closing = true
+      progress.reset()
       clearTimeout(saveTimer)
       if (state) controls.session.rememberHistory(state.history)
       await controls.prepareClose(choice)
@@ -755,15 +901,56 @@ function createWindow() {
     }
   })
   win.on('closed', () => {
+    progress.reset()
     engine.close()
+    probeEngine.close()
     ipcMain.removeListener('autopen:inspectorLayout', rememberInspector)
+    ipcMain.removeListener('autopen:zoom', rememberZoom)
     clearTimeout(saveTimer)
     win = null
     forgetWindow()
   })
-  win.once('ready-to-show', () => {
+  // A replacement stays hidden and cannot receive user edits while the
+  // supervisor is still deciding whether it needs to restore the old app.
+  let initialized = !startup.accept,
+    painted = false
+  async function show() {
+    if (!initialized || !painted) return
+    if (startup.accept && !(await startup.accept().catch(() => false))) {
+      app.exit(1)
+      return
+    }
     if (controls.session.maximized) win.maximize()
     win.show()
+    if (startup.accept && !startup.restored) {
+      controls.log.record('install', 'complete')
+      win.webContents.send('autopen:installed', startup.version)
+    }
+    if (startup.restored) {
+      controls.log.record('install', 'failed')
+      await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: 'Update interrupted',
+        message: 'Git Autopen ' + startup.version + ' is running again.',
+        detail:
+          'The update could not finish. Your settings and saved work were kept. Check system permissions and disk space, then try again in Settings → Updates.',
+        buttons: ['Continue'],
+      })
+    }
+  }
+  if (startup.accept) {
+    const started = (event) => {
+      if (!trusted(event)) return
+      ipcMain.off('autopen:started', started)
+      initialized = true
+      show()
+    }
+    ipcMain.on('autopen:started', started)
+    win.once('closed', () => ipcMain.off('autopen:started', started))
+  }
+  win.once('ready-to-show', () => {
+    painted = true
+    show()
   })
   win.loadFile(documentPath)
 }
@@ -771,7 +958,7 @@ function createWindow() {
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
   app.on('second-instance', () => {
-    if (active()) {
+    if (active() && (win.isVisible() || win.isMinimized())) {
       if (win.isMinimized()) win.restore()
       win.focus()
     }
@@ -779,6 +966,23 @@ else {
   app
     .whenReady()
     .then(async () => {
+      const startup = await installation.startup(
+        app.getPath('userData'),
+        app.getVersion(),
+      )
+      if (startup.quit) return app.quit()
+      if (startup.accept) {
+        try {
+          await installation.checkInstallation(
+            installationPaths(),
+            startup.kind,
+            app.getVersion(),
+            AbortSignal.timeout(15000),
+          )
+        } catch {
+          return app.exit(1)
+        }
+      }
       workspace = new Workspace(
         engine,
         path.join(app.getPath('userData'), 'recent-repositories.json'),
@@ -790,6 +994,10 @@ else {
         () => dirty || editingHistory,
       )
       await controls.load()
+      if (startup.warning)
+        controls.session.warning = [controls.session.warning, startup.warning]
+          .filter(Boolean)
+          .join(' ')
       register()
       Menu.setApplicationMenu(
         process.platform === 'darwin'
@@ -800,7 +1008,7 @@ else {
             ])
           : null,
       )
-      createWindow()
+      createWindow(startup)
       app.on('activate', () => {
         if (!active()) createWindow()
       })
@@ -821,6 +1029,7 @@ else {
   })
   app.on('will-quit', () => {
     engine.stop()
+    probeEngine.stop()
     controls?.stop()
   })
 }

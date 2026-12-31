@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::path::Path;
 
 use crate::crypto::{Sha256, hex};
-use crate::git::{BatchCatFile, Git};
+use crate::git::{BatchCatFile, Git, SignatureVerifier, SignedCommits};
+use crate::process::both;
 use crate::profile::Profile;
 
 pub(crate) mod commit;
@@ -162,9 +163,11 @@ pub fn run_checked(
     reviewed: Option<Review<'_>>,
     reader: &mut Option<BatchCatFile>,
 ) -> Result<HistoryResult, String> {
-    let (branch, original_tip) = git.prepare_history_rewrite()?;
+    let (branch, original_tip, pack) = git.prepare_history_rewrite_with_pack()?;
     let batch = git.reader(reader)?;
-    let mut plan = build_plan(git, profile, branch, original_tip, apply, batch)?;
+    // Apply reuses the public keys and policy that the plan was built with.
+    let mut verifier = git.signature_verifier(profile);
+    let mut plan = build_plan(git, profile, &verifier, branch, original_tip, apply, batch)?;
     if let Some(reviewed) = &reviewed {
         if plan.summary.review_fields(profile)?.join("\n") != reviewed.token {
             return Err(
@@ -178,42 +181,45 @@ pub fn run_checked(
     }
 
     let signature_header = signature_header_for_oid(&plan.summary.original_tip)?;
-    let mut verifier = git.signature_verifier(profile);
     let mut signer = profile.signing_session(plan.summary.commits_to_sign)?;
     let mut rewritten_oids: Vec<String> = Vec::with_capacity(plan.entries.len());
-    let mut writer = git.commit_writer(plan.summary.original_tip.len(), plan.entries.len())?;
-    for chunk in plan.entries.chunks(BatchCatFile::MAX_REQUESTS) {
-        let requests: Vec<_> = chunk.iter().map(|entry| entry.oid.as_ref()).collect();
-        batch.queue_commits(&requests)?;
-        for entry in chunk {
-            let raw = batch.read_commit(&entry.oid)?;
-            let new_parents = plan.parent_indices[entry.parents.clone()]
-                .iter()
-                .map(|parent| parent.map(|index| rewritten_oids[index.get() - 1].as_str()));
-            let unsigned = rewrite_commit(raw, new_parents)
-                .map_err(|error| format!("could not rewrite commit {}: {error}", entry.oid))?;
-            let rewritten = if entry.identity_matches {
-                let signature = signer
-                    .sign(&unsigned)
-                    .map_err(|error| format!("could not sign commit {}: {error}", entry.oid))?;
-                embed_signature(unsigned, &signature, signature_header).map_err(|error| {
-                    format!(
-                        "could not embed signature for commit {}: {error}",
-                        entry.oid
-                    )
-                })?
-            } else {
-                unsigned
-            };
-            let new_oid = writer.write_commit(&rewritten).map_err(|error| {
-                format!("could not store rewritten commit {}: {error}", entry.oid)
-            })?;
-            if entry.identity_matches {
-                verifier.check_new(&new_oid, &rewritten)?;
+    let mut writer =
+        git.commit_writer(plan.summary.original_tip.len(), plan.entries.len(), pack)?;
+    verifier.check_while(plan.summary.commits_to_sign, |check_new| {
+        for chunk in plan.entries.chunks(BatchCatFile::MAX_REQUESTS) {
+            let requests: Vec<_> = chunk.iter().map(|entry| entry.oid.as_ref()).collect();
+            batch.queue_commits(&requests)?;
+            for entry in chunk {
+                let raw = batch.read_commit(&entry.oid)?;
+                let new_parents = plan.parent_indices[entry.parents.clone()]
+                    .iter()
+                    .map(|parent| parent.map(|index| rewritten_oids[index.get() - 1].as_str()));
+                let unsigned = rewrite_commit(raw, new_parents)
+                    .map_err(|error| format!("could not rewrite commit {}: {error}", entry.oid))?;
+                let rewritten = if entry.identity_matches {
+                    let signature = signer
+                        .sign(&unsigned)
+                        .map_err(|error| format!("could not sign commit {}: {error}", entry.oid))?;
+                    embed_signature(unsigned, &signature, signature_header).map_err(|error| {
+                        format!(
+                            "could not embed signature for commit {}: {error}",
+                            entry.oid
+                        )
+                    })?
+                } else {
+                    unsigned
+                };
+                let new_oid = writer.write_commit(&rewritten).map_err(|error| {
+                    format!("could not store rewritten commit {}: {error}", entry.oid)
+                })?;
+                if entry.identity_matches {
+                    check_new(&new_oid, rewritten)?;
+                }
+                rewritten_oids.push(new_oid);
             }
-            rewritten_oids.push(new_oid);
         }
-    }
+        Ok(())
+    })?;
     drop(signer);
     *reader = None;
     let _pack = writer.finish()?;
@@ -233,12 +239,18 @@ pub fn run_checked(
     if plan.check_collapse && git.reachable_count(&new_tip)? != plan.summary.reachable_commits {
         return Err("Signing would collapse distinct commits. No refs were changed.".into());
     }
-    recheck_tip(git, &plan.summary.branch, &plan.summary.original_tip)?;
+    let (branch, original_tip) = (&plan.summary.branch, &plan.summary.original_tip);
     if reviewed.is_some() {
-        let current_profile = git.load_profile()?.ready()?;
-        if &current_profile != profile {
+        let (safe, current_profile) = both(
+            || recheck_tip(git, branch, original_tip),
+            || git.load_profile()?.ready(),
+        )?;
+        safe?;
+        if &current_profile? != profile {
             return Err("The signing profile changed during signing. Preview again.".to_owned());
         }
+    } else {
+        recheck_tip(git, branch, original_tip)?;
     }
     let backup = git.update_branch_with_backup(
         &plan.summary.branch,
@@ -320,12 +332,12 @@ fn recheck_tip(git: &Git, branch: &str, tip: &str) -> Result<(), String> {
 fn build_plan(
     git: &Git,
     profile: &Profile,
+    verifier: &SignatureVerifier<'_>,
     branch: String,
     original_tip: String,
     apply: bool,
     batch: &mut BatchCatFile,
 ) -> Result<RewritePlan, String> {
-    let verifier = git.signature_verifier(profile);
     let mut positions = HashMap::new();
     let mut entries = Vec::new();
     let mut parent_indices = Vec::new();
@@ -352,23 +364,27 @@ fn build_plan(
         summary.reachable_commits += oids.len();
         let requests: Vec<_> = oids.iter().map(String::as_str).collect();
         batch.queue_commits(&requests)?;
-        // Retain only bounded metadata, never a chunk of commit bodies. Verify
-        // existing signatures together before propagating changes parent-first.
+        // Retain bounded metadata, and only the bodies whose signatures need
+        // checking. Verify those together, before propagating changes
+        // parent-first.
         let mut inspected = Vec::with_capacity(oids.len());
-        for oid in oids {
-            let raw = batch.read_commit_headers(&oid)?;
-            let metadata = parse_metadata(raw, profile)
-                .map_err(|error| format!("could not inspect commit {oid}: {error}"))?;
-            inspected.push((oid, metadata));
+        let mut signed = verifier.signed_commits();
+        for oid in &requests {
+            let (metadata, body) =
+                batch.read_commit_headers_or_body(oid, SignedCommits::MAX_BODY, |raw| {
+                    let metadata = parse_metadata(raw, profile)
+                        .map_err(|error| format!("could not inspect commit {oid}: {error}"))?;
+                    let wanted = metadata.identity_matches && metadata.has_signature;
+                    Ok((metadata, wanted))
+                })?;
+            if metadata.identity_matches && metadata.has_signature {
+                signed.push(oid, body)?;
+            }
+            inspected.push(metadata);
         }
-        let signed: Vec<_> = inspected
-            .iter()
-            .filter(|(_, metadata)| metadata.identity_matches && metadata.has_signature)
-            .map(|(oid, _)| oid.as_str())
-            .collect();
-        let verified = verifier.verify_oids(&signed, batch)?;
-        let mut verified = verified.into_iter();
-        for (oid, metadata) in inspected {
+        let mut verified = signed.finish(batch)?.into_iter();
+        drop(requests);
+        for (oid, metadata) in oids.into_iter().zip(inspected) {
             let identity_matches = metadata.identity_matches;
             if identity_matches {
                 summary.matching_commits += 1;

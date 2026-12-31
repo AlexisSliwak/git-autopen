@@ -10,6 +10,7 @@ const events = new Set([
   'recent',
   'closeRepository',
   'checkRepository',
+  'showInFolder',
   'trackedFiles',
   'reloadProfile',
   'clearRecent',

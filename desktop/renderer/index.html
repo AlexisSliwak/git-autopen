@@ -19,12 +19,17 @@
     <link rel="stylesheet" href="finder.css" />
     <link rel="stylesheet" href="signing.css" />
     <link rel="stylesheet" href="signing-review.css" />
+    <script src="spelling.js" defer></script>
     <script src="settings.js" defer></script>
+    <script src="window.js" defer></script>
     <script src="signing.js" defer></script>
+    <script src="review-list.js" defer></script>
     <script src="signing-review.js" defer></script>
     <script src="graph.js" defer></script>
     <script src="diff.js" defer></script>
     <script src="commit-comparison.js" defer></script>
+    <script src="split-patch.js" defer></script>
+    <script src="editor-controls.js" defer></script>
     <script src="editor.js" defer></script>
     <script src="finder.js" defer></script>
     <script src="commit-menu.js" defer></script>
@@ -92,11 +97,12 @@
       </div>
       <div class="busy-line" role="status" hidden>
         <i class="icon i-loader-circle" aria-hidden="true"></i><span></span>
+        <span id="elapsed" aria-hidden="true"></span>
         <button
           type="button"
           class="button mini"
           id="cancelRead"
-          title="Cancel read (Esc)"
+          title="Cancel operation (Esc)"
           aria-keyshortcuts="Escape"
           hidden
         >
@@ -194,6 +200,33 @@
           </button>
           <button type="submit" class="button primary">Continue</button>
         </div>
+      </form>
+    </dialog>
+    <dialog
+      id="spellingPicker"
+      aria-labelledby="spellingTitle"
+      aria-describedby="dictionaryNote"
+    >
+      <h2 id="spellingTitle">Spelling languages</h2>
+      <p id="dictionaryNote"></p>
+      <input
+        type="search"
+        id="languageQuery"
+        spellcheck="false"
+        autocomplete="off"
+        maxlength="80"
+        aria-label="Filter languages"
+        placeholder="Filter languages"
+        aria-controls="dictionaryList"
+        autofocus
+      />
+      <div id="dictionaryList" role="group" aria-label="Dictionaries"></div>
+      <form method="dialog" class="actions">
+        <span id="languageCount" role="status"></span>
+        <button class="button" type="submit">Cancel</button>
+        <button class="button primary" id="saveLanguages" type="button">
+          Save languages
+        </button>
       </form>
     </dialog>
     <dialog id="releaseNotes" aria-labelledby="notesTitle" closedby="any">

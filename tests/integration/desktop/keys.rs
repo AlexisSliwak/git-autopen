@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 #[cfg(unix)]
@@ -379,32 +381,270 @@ fn discovery_marks_public_only_keys_and_rejects_a_changed_pair_before_moving_ref
 }
 
 #[cfg(unix)]
+struct DisposableAgent(std::process::Child);
+
+#[cfg(unix)]
+impl DisposableAgent {
+    fn start(c: &TestContext, socket: &Path) -> Self {
+        let agent = c
+            .base_command("ssh-agent", &c.root)
+            .args(["-D", "-a"])
+            .arg(socket)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Self(agent)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DisposableAgent {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Wrap the OpenSSH tools, so a test can count calls and make them fail.
+#[cfg(unix)]
+struct Tools<'a> {
+    c: &'a TestContext,
+    path: OsString,
+    temporary: PathBuf,
+}
+
+#[cfg(unix)]
+impl<'a> Tools<'a> {
+    fn install(c: &'a TestContext) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = c.root.join("bin");
+        let temporary = c.root.join("t");
+        for dir in [&bin, &temporary] {
+            fs::create_dir(dir).unwrap();
+        }
+        for name in ["ssh-keygen", "ssh-add", "ssh-agent"] {
+            let real = find_on_path(name.as_ref()).unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+printf '%s %s %s\n' {name} "$$" "$*" >> "$HOME/tools.log"
+case " $FAIL_TOOLS " in *" {name} "*) exit 1 ;; esac
+exec '{}' "$@"
+"#,
+                real.display()
+            );
+            fs::write(bin.join(name), script).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let old = std::env::var_os("PATH").unwrap();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old))).unwrap();
+        Self { c, path, temporary }
+    }
+
+    /// Commit, review and apply. Return the result and the calls it made.
+    fn apply(&self, commits: usize, env: &[(&str, &OsStr)]) -> (Output, Vec<String>) {
+        let c = self.c;
+        let _ = fs::remove_file(c.root.join("publication"));
+        for i in 0..commits {
+            c.commit(&format!("commit {i}"), MATCHING, MATCHING);
+        }
+        let token = signing_token(&fields(engine(c, &["preview"])));
+        let log = c.root.join("tools.log");
+        let _ = fs::remove_file(&log);
+        let mut command = request(c, &["apply", &token]);
+        command
+            .env("PATH", &self.path)
+            .env("TMPDIR", &self.temporary);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let result = command.run();
+        let calls: Vec<_> = fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // No agent, socket or directory outlives the operation.
+        assert_eq!(fs::read_dir(&self.temporary).unwrap().count(), 0);
+        for call in calls.iter().filter(|call| call.starts_with("ssh-agent ")) {
+            let pid = call.split(' ').nth(1).unwrap();
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!alive.success(), "{call} is still running");
+        }
+        (result, calls)
+    }
+
+    fn assert_verified(&self) {
+        let ids = self.c.commits_oldest_first();
+        let mut args = vec!["verify"];
+        args.extend(ids.iter().map(String::as_str));
+        let result = fields(engine(self.c, &args));
+        assert!(result.chunks_exact(2).all(|row| row[0] == "verified"));
+    }
+}
+
+#[cfg(unix)]
+fn count(calls: &[String], tool: &str, text: &str) -> usize {
+    calls
+        .iter()
+        .filter(|call| call.starts_with(&format!("{tool} ")) && call.contains(text))
+        .count()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_pair_signs_a_batch_through_one_private_agent() {
+    use std::os::unix::fs::PermissionsExt;
+    for kind in ["ed25519", "rsa", "ecdsa"] {
+        let c = TestContext::new();
+        let dir = c.root.join(".ssh");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("key with spaces");
+        c.base_command("ssh-keygen", &c.root)
+            .args(["-q", "-t", kind, "-N", "", "-f"])
+            .arg(&file)
+            .checked("generate a disposable key");
+        fields(choose(
+            &c,
+            "configure",
+            &ssh_fields(&c, "ssh-file")[1],
+            "ssh-file",
+        ));
+        let tools = Tools::install(&c);
+        let private = file.to_str().unwrap();
+
+        let (result, calls) = tools.apply(4, &[]);
+        assert_success(&result, "sign a batch with a private agent");
+        assert_eq!(count(&calls, "ssh-agent", "-D -a "), 1, "{calls:?}");
+        assert_eq!(count(&calls, "ssh-add", private), 1, "{calls:?}");
+        assert_eq!(count(&calls, "ssh-keygen", "-Y sign"), 0, "{calls:?}");
+        tools.assert_verified();
+        if kind != "ed25519" {
+            continue;
+        }
+
+        // One commit is not worth an agent.
+        let (result, calls) = tools.apply(1, &[]);
+        assert_success(&result, "sign one commit");
+        assert_eq!(count(&calls, "ssh-agent", ""), 0, "{calls:?}");
+        assert_eq!(count(&calls, "ssh-keygen", "-Y sign"), 1, "{calls:?}");
+
+        // Any failure to prepare the agent leaves signing to ssh-keygen.
+        for failing in ["ssh-agent", "ssh-add"] {
+            let (result, calls) = tools.apply(3, &[("FAIL_TOOLS", failing.as_ref())]);
+            assert_success(&result, "sign without a private agent");
+            assert_eq!(count(&calls, "ssh-agent", ""), 1, "{calls:?}");
+            assert_eq!(count(&calls, "ssh-keygen", "-Y sign"), 3, "{calls:?}");
+        }
+        tools.assert_verified();
+
+        // A key that the user's own agent already holds needs neither.
+        let socket = c.root.join("agent.sock");
+        let _agent = DisposableAgent::start(&c, &socket);
+        let add = |key: &Path| {
+            c.base_command("ssh-add", &c.root)
+                .env("SSH_AUTH_SOCK", &socket)
+                .arg(key)
+                .checked("add a temporary identity");
+        };
+        add(&generate_ssh(&c, "unrelated"));
+        let environment = [("SSH_AUTH_SOCK", socket.as_os_str())];
+        let (result, calls) = tools.apply(2, &environment);
+        assert_success(&result, "sign when the agent holds another key");
+        assert_eq!(count(&calls, "ssh-agent", ""), 1, "{calls:?}");
+        add(&file);
+        for commits in [1, 3] {
+            let (result, calls) = tools.apply(commits, &environment);
+            assert_success(&result, "sign with the user's agent");
+            assert_eq!(count(&calls, "ssh-agent", ""), 0, "{calls:?}");
+            assert_eq!(count(&calls, "ssh-add", ""), 0, "{calls:?}");
+            assert_eq!(count(&calls, "ssh-keygen", "-Y sign"), 0, "{calls:?}");
+        }
+        tools.assert_verified();
+
+        // An agent that accepts connections but never answers is passed over.
+        let stalled = c.root.join("stalled.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&stalled).unwrap();
+        let (result, calls) = tools.apply(2, &[("SSH_AUTH_SOCK", stalled.as_os_str())]);
+        assert_success(&result, "sign beside a stalled agent");
+        assert_eq!(count(&calls, "ssh-agent", ""), 1, "{calls:?}");
+        tools.assert_verified();
+
+        // A passphrase is asked for once per batch, by OpenSSH.
+        c.base_command("ssh-keygen", &c.root)
+            .args(["-q", "-p", "-P", "", "-N", "disposable passphrase", "-f"])
+            .arg(&file)
+            .checked("protect the disposable key");
+        let askpass = c.root.join("askpass");
+        let prompts = c.root.join("prompts");
+        for (answer, works) in [("echo 'disposable passphrase'", true), ("exit 1", false)] {
+            fs::write(
+                &askpass,
+                format!("#!/bin/sh\necho asked >> \"$HOME/prompts\"\n{answer}\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_file(&prompts);
+            let (result, calls) = tools.apply(
+                3,
+                &[
+                    ("SSH_ASKPASS", askpass.as_os_str()),
+                    ("SSH_ASKPASS_REQUIRE", "force".as_ref()),
+                ],
+            );
+            let asked = fs::read_to_string(&prompts).unwrap().lines().count();
+            if works {
+                assert_success(&result, "unlock once");
+                assert_eq!(asked, 1);
+                assert_eq!(count(&calls, "ssh-keygen", "-Y sign"), 0, "{calls:?}");
+                tools.assert_verified();
+            } else {
+                // The usual client reports why, after its own prompt.
+                assert_refused(&result, "OpenSSH could not sign");
+                assert_eq!(count(&calls, "ssh-keygen", "-Y sign"), 1, "{calls:?}");
+                assert!(!c.root.join("publication").exists());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_agent_never_signs_with_a_key_other_than_the_selected_one() {
+    let c = TestContext::new();
+    let file = generate_ssh(&c, "selected");
+    fields(choose(
+        &c,
+        "configure",
+        &ssh_fields(&c, "ssh-file")[1],
+        "ssh-file",
+    ));
+    let tools = Tools::install(&c);
+    let other = generate_ssh(&c, "other");
+    // Keep the pinned public half, but swap the private file beside it.
+    fs::copy(&other, &file).unwrap();
+    let (result, _) = tools.apply(3, &[]);
+    assert!(!result.status.success());
+    c.assert_unpublished(&c.rev_parse("HEAD"));
+}
+
+#[cfg(unix)]
 #[test]
 fn agent_signing_does_not_need_a_key_file_and_is_deduplicated() {
     let c = TestContext::new();
     let file = generate_ssh(&c, "id_ed25519");
     let socket = c.root.join("agent.sock");
-    let mut agent = c
-        .base_command("ssh-agent", &c.root)
-        .args(["-D", "-a"])
-        .arg(&socket)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    struct Stop<'a>(&'a mut std::process::Child);
-    impl Drop for Stop<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let _guard = Stop(&mut agent);
-    for _ in 0..100 {
-        if socket.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let _guard = DisposableAgent::start(&c, &socket);
     c.base_command("ssh-add", &c.root)
         .env("SSH_AUTH_SOCK", &socket)
         .arg(&file)
@@ -621,7 +861,8 @@ fn ssh_revocation_file_is_honored_even_with_a_pinned_public_key() {
     let key = generate_ssh(&c, "team");
     let fingerprint = &ssh_fields(&c, "ssh-file")[1];
     fields(choose(&c, "configure", fingerprint, "ssh-file"));
-    let old = c.commit("test revocation", MATCHING, MATCHING);
+    c.commit("test revocation", MATCHING, MATCHING);
+    let old = c.commit("for more than one commit", MATCHING, MATCHING);
     let preview = fields(engine(&c, &["preview"]));
     fields(engine(&c, &["apply", &signing_token(&preview)]));
     let tip = c.rev_parse("HEAD");
@@ -642,9 +883,11 @@ fn ssh_revocation_file_is_honored_even_with_a_pinned_public_key() {
     assert_eq!(fields(engine(&c, &["verify", &tip]))[0], "verified");
     fs::write(&revoked, &public).unwrap();
     assert!(!c.git(["verify-commit", &tip]).run().status.success());
-    assert_eq!(fields(engine(&c, &["verify", &tip]))[0], "unverified");
+    let parent = c.rev_parse("HEAD^");
+    let both = fields(engine(&c, &["verify", &tip, &parent]));
+    assert_eq!((&*both[0], &*both[2]), ("unverified", "unverified"));
     let preview = fields(engine(&c, &["preview"]));
-    assert_eq!(&preview[5..7], ["0", "1"]);
+    assert_eq!(&preview[5..7], ["0", "2"]);
     assert_refused(
         &engine(&c, &["apply", &signing_token(&preview)]),
         "did not verify",
@@ -661,5 +904,17 @@ fn ssh_revocation_file_is_honored_even_with_a_pinned_public_key() {
         .arg(&revoked)
         .arg(key.with_extension("pub"))
         .checked("generate a key revocation list");
+    assert_eq!(fields(engine(&c, &["verify", &tip]))[0], "unverified");
+    fs::remove_file(&revoked).unwrap();
+    c.base_command("ssh-keygen", &c.repository)
+        .args(["-k", "-f"])
+        .arg(&revoked)
+        .arg(other.with_extension("pub"))
+        .checked("generate a list for another key");
+    let both = fields(engine(&c, &["verify", &tip, &parent]));
+    assert_eq!((&*both[0], &*both[2]), ("verified", "verified"));
+    // A malformed list rejects the key, as it does for Git.
+    fs::write(&revoked, "not a key\n").unwrap();
+    assert!(!c.git(["verify-commit", &tip]).run().status.success());
     assert_eq!(fields(engine(&c, &["verify", &tip]))[0], "unverified");
 }

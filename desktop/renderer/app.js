@@ -33,6 +33,7 @@ const model = {
   recoveryDraft: null,
   keys: null,
   busy: '',
+  activity: 0,
   error: '',
   version: '',
   preferences: null,
@@ -46,7 +47,10 @@ const model = {
   logWarning: '',
   sessionWarning: '',
 }
-let recovery, toastTimer
+let recovery
+const notices = windowTools.notices(document.querySelector('#toast'))
+const toast = notices.show
+const workClock = windowTools.elapsed(document.querySelector('#elapsed'))
 
 const escape = (value) =>
   String(value ?? '').replace(
@@ -110,6 +114,7 @@ function readSettings(state) {
     logWarning,
     diagnostics,
   })
+  readSpelling(state.spelling)
   if (!model.repo?.profile && !model.draft?.dirty && model.draft)
     model.draft.match = preferences.effective.match
 }
@@ -190,14 +195,14 @@ function branchOutcome(status, name) {
         ' already points to the requested commit. No retry is needed.'
     : 'Created ' + name + '. Your checkout is unchanged.'
 }
-function toast(message) {
-  const el = document.querySelector('#toast')
-  el.textContent = message
-  el.hidden = false
-  clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => {
-    el.hidden = true
-  }, 3500)
+function zoom(change) {
+  if (!model.zoomLevels) return
+  const level = windowTools.zoomLevel(model.zoomLevels, model.zoom, change)
+  model.zoom = level
+  api.zoom(level)
+  const select = content.querySelector('#windowZoom')
+  if (select) select.value = String(level)
+  announce('Zoom ' + level + '%')
 }
 async function refreshAfterWrite(outcome, refresh) {
   toast(outcome)
@@ -662,7 +667,12 @@ function sidebar() {
   const channel = labelChannel(model.update?.running)
   document.querySelector('#runningChannel').textContent = channel
   version.textContent = model.version ? 'v' + model.version : ''
-  document.title = 'Git Autopen · ' + channel + ' ' + version.textContent
+  document.title = windowTools.title(
+    repositoryLabel(),
+    model.repo?.branch,
+    channel,
+    version.textContent,
+  )
   updateNotice()
 }
 function openControl(inDialog = false) {
@@ -725,7 +735,7 @@ function workspaceView() {
       : '<p class="pad hint">Choose the historical name, email and key to use for signing. You can explore and edit unsigned commits without a key.</p>'
   return `<section class="hero overview">
     <div class="eyebrow">${icon('git-branch')}<bdi>${escape(repo.branch || 'Detached HEAD')}</bdi>${repo.branch ? `<button class="icon-button" data-action="copyBranch" aria-label="Copy branch name" title="Copy branch name">${icon('copy')}</button>` : ''}</div>
-    <h1 tabindex="-1"><bdi>${escape(repositoryLabel())}</bdi></h1><div class="repo-path"><p class="mono"><bdi>${escape(repo.dir)}</bdi></p><button class="icon-button" data-action="copyPath" aria-label="Copy repository path" title="Copy repository path">${icon('copy')}</button></div>
+    <h1 tabindex="-1"><bdi>${escape(repositoryLabel())}</bdi></h1><div class="repo-path"><p class="mono"><bdi>${escape(repo.dir)}</bdi></p><button class="icon-button" data-action="copyPath" aria-label="Copy repository path" title="Copy repository path">${icon('copy')}</button><button class="icon-button" data-action="showInFolder" aria-label="Show in folder" title="Show in folder">${icon('folder-open')}</button></div>
     <div class="hero-actions">${button('history', 'Explore history', 'git-branch', plan ? '' : 'primary')}${p ? button('preview', plan ? 'Refresh preview' : 'Preview history', 'scan-line') : button('profile', repo.profileError ? 'Repair signing profile' : 'Set up signing profile', 'key-round')}${button('checkRepository', 'Check repository', 'list-checks', 'quiet')}${button('trackedFiles', 'Tracked changes', null, 'quiet')}</div>
     ${repositoryStatus()}</section>
     ${hasDraft() || historyWorkspace.hasEditor() ? draftTools() : ''}
@@ -1103,8 +1113,7 @@ async function run(
   // Capture before an operation can switch folders and clear workspace state.
   if (model.page === 'guide') rememberGuide()
   model.repositoryCheck = null
-  clearTimeout(toastTimer)
-  document.querySelector('#toast').hidden = true
+  notices.hide()
   const previousPage = model.page
   const previousLayout = currentLayout()
   const previousFolder = model.repo?.dir
@@ -1123,6 +1132,8 @@ async function run(
   model.recording = null
   model.signing = signing
   model.busy = label
+  model.activity++
+  workClock.start()
   readStarted = null
   model.error = ''
   render()
@@ -1144,6 +1155,7 @@ async function run(
       content.scrollTop = 0
     }
   } finally {
+    workClock.stop()
     model.busy = ''
     model.signing = false
     render()
@@ -1308,6 +1320,7 @@ const actions = {
     return copyWorkspaceText(summary.join('\n'), 'Signing summary')
   },
   copyPath: () => copyWorkspaceText(model.repo?.dir, 'Repository path'),
+  showInFolder: () => run('Locating the repository…', () => api.showInFolder()),
   copyHistoryView,
   copyBranch: () => copyWorkspaceText(model.repo?.branch, 'Branch name'),
   copyError: () => copyWorkspaceText(model.error, 'Error message'),
@@ -1359,11 +1372,8 @@ const actions = {
   closeNotes: () => document.querySelector('#releaseNotes').close(),
   later: () => updateCommand('later'),
   install: () =>
-    run('Verifying the installer…', async () => {
-      if (await api.install(false))
-        toast(
-          'Installer opened. Follow the system prompts, then open the installed app.',
-        )
+    run('Preparing the update…', async () => {
+      if (await api.install(false)) toast('Restarting Git Autopen…')
     }),
   reveal: () => run('Verifying the download…', () => api.install(true)),
   dismissUpdate: () => {
@@ -1702,6 +1712,7 @@ document.addEventListener('input', (event) => {
   }
 })
 document.addEventListener('change', (event) => {
+  if (event.target.id === 'windowZoom') return zoom(Number(event.target.value))
   if (event.target.matches('.pin-order')) return movePin(event.target)
   if (event.target.matches('#currentBackups,#latestBackup,#distinctBackups'))
     return backupList.filterChanged(event.target)
@@ -1732,6 +1743,7 @@ document.addEventListener('change', (event) => {
   }
 })
 document.addEventListener('submit', (event) => {
+  if (event.target.method === 'dialog') return
   event.preventDefault()
   if (event.target.id === 'locationForm') return openFolder(locationPath.value)
   if (model.page === 'history') historyWorkspace.submit(event.target)
@@ -1771,9 +1783,24 @@ document.addEventListener('submit', (event) => {
   }
 })
 const mac = /Mac/.test(navigator.platform)
+window.addEventListener('focus', historyWorkspace.observe)
 const cancelRead = document.querySelector('#cancelRead')
 let readTimer,
   readStarted = null
+// Answering a native dialog is not work. Restart the clock when it closes.
+api.onDialog((open) => {
+  workClock.stop()
+  if (!open && model.busy) workClock.start()
+})
+api.onInstalled((version) => toast('Updated to Git Autopen v' + version + '.'))
+api.onInstallProgress((percent) => {
+  if (!model.busy) return
+  model.busy =
+    percent === 100
+      ? 'Verifying both packages…'
+      : 'Saving a recovery copy · ' + percent + '%'
+  document.querySelector('.busy-line span').textContent = model.busy
+})
 api.onReading((id) => {
   clearTimeout(readTimer)
   cancelRead.hidden = true
@@ -1804,6 +1831,7 @@ api.onReading((id) => {
       if (!cancelRead.disabled) cancelRead.hidden = false
     }, remaining)
 })
+api.onSpelling(spellingChanged)
 api.onUpdate((update) => {
   const previous = model.update
   model.update = update
@@ -1847,6 +1875,42 @@ document.addEventListener('focusout', (event) => {
 document.addEventListener(
   'keydown',
   (event) => {
+    if (event.defaultPrevented || event.isComposing) return
+    const change = windowTools.zoomKey(event, mac)
+    if (change && model.zoomLevels) {
+      const combination = shortcutCombination(event)
+      if (
+        (combination && (shortcutOwner(combination) || model.recording)) ||
+        (event.target.id === 'findShortcut' &&
+          event.target.ariaPressed === 'true')
+      )
+        return
+      event.preventDefault()
+      event.stopPropagation()
+      return zoom(change)
+    }
+    if (
+      event.key === 'F5' &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey
+    ) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (model.busy || event.repeat || model.recording) return
+      const dialog =
+        event.target.closest?.('dialog[open]') ||
+        document.querySelector('dialog[open]')
+      const selector = windowTools.refreshSelector(model.page, dialog)
+      const control = selector && (dialog || content).querySelector(selector)
+      if (
+        control?.offsetWidth &&
+        control.getAttribute('aria-disabled') !== 'true'
+      )
+        control.click()
+      return
+    }
     if (
       event.key === 'Escape' &&
       !event.repeat &&
@@ -1932,6 +1996,8 @@ run('Loading workspace…', async () => {
   const state = await api.state()
   adopt(state)
   model.version = state.version
+  model.zoomLevels = state.zoomLevels
+  model.dictionaries = state.dictionaries
   model.historyView = state.historyView
   Object.assign(model, state.layout)
   if (model.page === 'history') await historyWorkspace.open()
@@ -1941,4 +2007,6 @@ run('Loading workspace…', async () => {
   }
   if (model.page === 'backups' && model.repo)
     model.backups = await api.backups()
+}).then(() => {
+  if (model.version) api.started()
 })

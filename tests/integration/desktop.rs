@@ -512,6 +512,35 @@ fn electron_switches_between_matching_folder_names_without_reordering_recent_his
 
 #[cfg(feature = "desktop-smoke")]
 #[test]
+fn electron_loads_ten_pages_without_publishing_partial_results() {
+    let c = TestContext::new();
+    signing_chain(&c, 2641, 0);
+    let tip = c.rev_parse("HEAD");
+    window(&c)
+        .env("AUTOPEN_TEST_HISTORY", "ten-pages")
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("exercise atomic ten-page history loading");
+    c.assert_unpublished(&tip);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
+fn electron_window_controls_preserve_the_loaded_history() {
+    let c = TestContext::configured("author");
+    c.commit("Prepare the release notes", OTHER, OTHER);
+    c.commit("Update the examples", MATCHING, MATCHING);
+    let tip = c.commit("Review documentation", MATCHING, MATCHING);
+    let objects = c.all_objects();
+    window(&c)
+        .env("AUTOPEN_TEST_HISTORY", "window")
+        .env_remove("AUTOPEN_TEST_SCREENSHOT")
+        .checked("exercise desktop window controls");
+    assert_eq!(c.all_objects(), objects);
+    c.assert_unpublished(&tip);
+}
+
+#[cfg(feature = "desktop-smoke")]
+#[test]
 fn electron_workspace_protects_drafts_and_review_state() {
     let c = TestContext::configured("author");
     for i in 0..27 {

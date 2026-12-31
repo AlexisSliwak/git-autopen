@@ -85,6 +85,7 @@ pub(super) struct TestContext {
     pub(super) repository: PathBuf,
     pub(super) global_config: PathBuf,
     pub(super) gpg_home: OsString,
+    extra_gpg_homes: Vec<OsString>,
     pub(super) gpg_program: PathBuf,
     pub(super) fingerprint: String,
 }
@@ -95,32 +96,44 @@ impl TestContext {
     }
 
     pub(super) fn new_with_object_format(object_format: Option<&str>) -> Self {
+        let gpg_program = find_gpg();
         let root = unique_temp_directory();
         fs::create_dir_all(&root).expect("create isolated test root");
         let repository = root.join("repository");
         let global_config = root.join("global.gitconfig");
         let native_gpg_home = root.join("gnupg");
-        create_gpg_home(&native_gpg_home);
-        fs::write(&global_config, []).expect("create isolated global Git config");
-
-        let gpg_program = find_gpg();
         let gpg_home = path_for_gpg(&gpg_program, &native_gpg_home);
-        let fingerprint = generate_test_key(&gpg_program, &gpg_home);
+        assert_isolated_gpg_home(&gpg_home);
 
-        let context = Self {
+        // Construct TestContext before generating keys or initializing Git so
+        // Drop still stops GnuPG daemons and removes the temp root on panic.
+        let mut context = Self {
             root,
             repository,
             global_config,
             gpg_home,
+            extra_gpg_homes: Vec::new(),
             gpg_program,
-            fingerprint,
+            fingerprint: String::new(),
         };
+        create_gpg_home(&native_gpg_home);
+        fs::write(&context.global_config, []).expect("create isolated global Git config");
+        context.fingerprint = generate_test_key(&context.gpg_program, &context.gpg_home);
         let mut init = context.git_at(&context.root, ["init", "-b", "main"]);
         if let Some(object_format) = object_format {
             init.arg(format!("--object-format={object_format}"));
         }
         init.arg("repository").checked("initialize repository");
         context
+    }
+
+    pub(super) fn extra_gpg_home(&mut self, name: &str) -> OsString {
+        let native = self.root.join(name);
+        create_gpg_home(&native);
+        let home = path_for_gpg(&self.gpg_program, &native);
+        assert_isolated_gpg_home(&home);
+        self.extra_gpg_homes.push(home.clone());
+        home
     }
 
     pub(super) fn configured(match_field: &str) -> Self {
@@ -220,6 +233,7 @@ impl TestContext {
     }
 
     pub(super) fn base_command(&self, program: impl AsRef<OsStr>, directory: &Path) -> Command {
+        assert_isolated_gpg_home(&self.gpg_home);
         let mut command = Command::new(program);
         command
             .current_dir(directory)
@@ -454,23 +468,73 @@ impl TestContext {
 
 impl Drop for TestContext {
     fn drop(&mut self) {
-        if let Some(gpgconf) = self
-            .gpg_program
-            .parent()
-            .map(|parent| parent.join(executable_name("gpgconf")))
-            .filter(|candidate| candidate.is_file())
-        {
-            let _ = Command::new(gpgconf)
-                .env("GNUPGHOME", &self.gpg_home)
-                .args(["--kill", "all"])
-                .output();
+        kill_gpg_daemons(&self.gpg_program, &self.gpg_home);
+        for extra in &self.extra_gpg_homes {
+            kill_gpg_daemons(&self.gpg_program, extra);
         }
-        for _ in 0..20 {
-            match fs::remove_dir_all(&self.root) {
-                Ok(()) => return,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(_) => thread::sleep(Duration::from_millis(50)),
+        remove_temp_dir(&self.root);
+    }
+}
+
+fn kill_gpg_daemons(gpg_program: &Path, gpg_home: &OsStr) {
+    assert_isolated_gpg_home(gpg_home);
+    if let Some(gpgconf) = gpg_program
+        .parent()
+        .map(|parent| parent.join(executable_name("gpgconf")))
+        .filter(|candidate| candidate.is_file())
+    {
+        let _ = Command::new(gpgconf)
+            .env("GNUPGHOME", gpg_home)
+            .args(["--kill", "all"])
+            .output();
+    }
+}
+
+fn remove_temp_dir(root: &Path) {
+    for _ in 0..20 {
+        match fs::remove_dir_all(root) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                #[cfg(windows)]
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    clear_readonly_tree(root);
+                }
+                #[cfg(not(windows))]
+                let _ = error;
+                thread::sleep(Duration::from_millis(50));
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_readonly_tree(root: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never traverse symlinks or directory junctions outside the fixture.
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if meta.is_file() && meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)] // Windows read-only attribute only.
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&path, perms);
         }
     }
 }
@@ -509,6 +573,7 @@ pub(super) fn generate_test_key(gpg_program: &Path, gpg_home: &OsStr) -> String 
 }
 
 pub(super) fn generate_key(gpg_program: &Path, gpg_home: &OsStr, identity: &str) -> String {
+    assert_isolated_gpg_home(gpg_home);
     Command::new(gpg_program)
         .env("GNUPGHOME", gpg_home)
         .args([
@@ -631,4 +696,134 @@ pub(super) fn unique_temp_directory() -> PathBuf {
         "gaht-{:x}-{timestamp:x}-{id:x}",
         std::process::id()
     ))
+}
+
+fn normalize_gpg_path(text: &str) -> String {
+    let trimmed = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\?\"))
+        .unwrap_or(text);
+    let mut normalized = trimmed.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if normalized.len() >= 2
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+        && normalized.as_bytes()[1] == b':'
+    {
+        let drive = normalized.as_bytes()[0].to_ascii_lowercase() as char;
+        let rest = normalized[2..].trim_start_matches('/');
+        normalized = format!("/{drive}/{rest}");
+    }
+    normalized.to_ascii_lowercase()
+}
+
+fn is_isolated_gpg_home(gpg_home: &OsStr) -> bool {
+    let bytes = gpg_home.as_encoded_bytes();
+    let absolute = if bytes.starts_with(b"/") {
+        bytes.len() > 1
+    } else if cfg!(windows) {
+        if bytes.starts_with(br"\\") {
+            bytes.len() > 2
+        } else {
+            bytes.len() > 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/')
+        }
+    } else {
+        false
+    };
+    if !absolute {
+        return false;
+    }
+    let normalized = normalize_gpg_path(&gpg_home.to_string_lossy());
+    if normalized == "/"
+        || normalized == "/.gnupg"
+        || normalized.ends_with("/.gnupg")
+        || normalized.contains("/.gnupg/")
+    {
+        return false;
+    }
+    for (var, suffix) in [
+        ("HOME", "/.gnupg"),
+        ("USERPROFILE", "/.gnupg"),
+        ("APPDATA", "/gnupg"),
+    ] {
+        if let Some(base) = std::env::var_os(var) {
+            let personal = format!("{}{suffix}", normalize_gpg_path(&base.to_string_lossy()));
+            if normalized == personal || normalized.starts_with(&format!("{personal}/")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[track_caller]
+fn assert_isolated_gpg_home(gpg_home: &OsStr) {
+    assert!(
+        is_isolated_gpg_home(gpg_home),
+        "refusing to run GnuPG without an isolated GNUPGHOME: {gpg_home:?}"
+    );
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_gpg_home_guard_rejects_empty_relative_and_personal_paths() {
+        for rejected in [
+            "",
+            ".",
+            "gnupg",
+            "~/.gnupg",
+            "/",
+            "///",
+            "/home/user/.gnupg",
+            "/home/user/.gnupg/sub",
+            "/c/Users/user/.gnupg",
+            "/c/Users/user/.gnupg/",
+        ] {
+            assert!(
+                !is_isolated_gpg_home(OsStr::new(rejected)),
+                "must reject {rejected:?}"
+            );
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let personal = PathBuf::from(appdata).join("gnupg");
+            assert!(
+                !is_isolated_gpg_home(personal.as_os_str()),
+                "must reject personal APPDATA/gnupg"
+            );
+        }
+        assert!(is_isolated_gpg_home(OsStr::new("/tmp/gaht-1/gnupg")));
+        #[cfg(windows)]
+        {
+            assert!(!is_isolated_gpg_home(OsStr::new(r"C:\Users\user\.gnupg")));
+            assert!(!is_isolated_gpg_home(OsStr::new(r"C:\")));
+            assert!(is_isolated_gpg_home(OsStr::new(
+                r"C:\Users\user\AppData\Local\Temp\gaht-1\gnupg"
+            )));
+            assert!(is_isolated_gpg_home(OsStr::new(
+                r"\\?\C:\Users\user\AppData\Local\Temp\gaht-1\gnupg"
+            )));
+        }
+    }
+
+    #[test]
+    fn temp_dir_cleanup_removes_nested_readonly_files() {
+        let root = unique_temp_directory();
+        let nested = root.join("objects");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("pack.idx");
+        fs::write(&file, b"readonly").unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+
+        remove_temp_dir(&root);
+        assert!(!root.exists(), "temp root should be fully removed");
+    }
 }

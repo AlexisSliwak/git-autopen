@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { atMaxZoom } = require('./window-controls-window.cjs')
 
 // Enter and leave on timeline.ts in the original expanded, unified comparison.
 module.exports = async function checkDiff({
@@ -51,6 +52,34 @@ module.exports = async function checkDiff({
     document.querySelector('[data-h=diff-options]').ariaExpanded === 'true'`)
   await changed('#diffSort', 'least')
   assert.equal(await name(), 'timeline.ts')
+  assert.equal(await key('#diffFilter', 'n'), false)
+  assert.equal(await key('#diffFind', 'N', { shiftKey: true }), false)
+  assert.equal(await key('.patch', 'n', { ctrlKey: true }), false)
+  assert.ok(await key('.patch', 'n'))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.ok(await key(selected, 'N', { shiftKey: true }))
+  assert.equal(await name(), 'timeline.ts')
+  assert.ok(await js(`document.activeElement.matches('${selected}')`))
+  await click(button('diff-unviewed'))
+  assert.equal(await name(), 'timeline.test.ts')
+  assert.ok(await js('document.activeElement.matches(".patch")'))
+  await click('#diffViewed')
+  assert.ok(await key('#diffViewed', 'n'))
+  assert.equal(await name(), 'timeline.ts')
+  assert.ok(
+    await js(
+      'document.activeElement.id === "diffViewed" && document.querySelector("[data-h=diff-unviewed]").disabled',
+    ),
+  )
+  assert.ok(await key('.patch', 'N', { shiftKey: true }))
+  await expect(`document.querySelector('#toast').textContent.includes('No other unviewed files') &&
+    document.activeElement.matches('.patch')`)
+  assert.equal(await name(), 'timeline.ts')
+  assert.equal(await viewedCount(), '(1)')
+  assert.ok(await key('.patch', 'k'))
+  await click('#diffViewed')
+  assert.ok(await key('.patch', 'j'))
+  assert.equal(await name(), 'timeline.ts')
   await expect(`document.querySelector('#diffFilePosition').textContent === '1 / 2' &&
     document.querySelector('.patch-files button:first-child').title === 'timeline.ts'`)
   assert.ok(await key('#diffSort', 'Escape'))
@@ -66,6 +95,9 @@ module.exports = async function checkDiff({
   assert.equal(clipboardText(), 'timeline.ts\ntimeline.test.ts')
   await changed('#diffKind', 'added')
   assert.equal(await name(), 'timeline.test.ts')
+  assert.ok(
+    await js('document.querySelector("[data-h=diff-unviewed]").disabled'),
+  )
   await expect(`document.querySelector('#diffSnapshot').options.length === 2 &&
     document.querySelector('#diffSnapshot').options[1].value === 'new'`)
   await click('#diffViewed')
@@ -79,6 +111,18 @@ module.exports = async function checkDiff({
     `document.querySelector('#toast').textContent === 'Copied 1 matching path.'`,
   )
   assert.equal(clipboardText(), 'timeline.ts')
+  await click(button('diff-copy-all'))
+  await expect(
+    'document.querySelector("#toast").textContent === "All changes copied."',
+  )
+  assert.match(
+    clipboardText(),
+    /^diff --git a\/timeline\.test\.ts b\/timeline\.test\.ts/m,
+  )
+  assert.match(clipboardText(), /^diff --git a\/timeline\.ts b\/timeline\.ts/m)
+  assert.match(clipboardText(), /qol-final-marker/)
+  assert.equal(await name(), 'timeline.ts')
+  await shot('copy-all-changes')
   await context('10')
   await expect(`document.querySelector('#diffKind').value === 'text' &&
     document.querySelector('#diffSort').value === 'least' &&
@@ -129,6 +173,9 @@ module.exports = async function checkDiff({
     document.activeElement.matches('[data-h=diff-show-viewed]')`)
   await click(button('diff-show-viewed'))
   assert.equal(await viewedCount(), '(2)')
+  assert.ok(
+    await js('document.querySelector("[data-h=diff-unviewed]").disabled'),
+  )
   assert.ok(await js('document.activeElement.id === "diffHideViewed"'))
   await click('#diffViewed')
   assert.equal(await viewedCount(), '(1)')
@@ -282,6 +329,7 @@ module.exports = async function checkDiff({
   assert.equal(await js('document.querySelector("#diffHunk").innerText'), '1')
   await fill('#diffFilter', '')
   const original = win.getSize()
+  await atMaxZoom({ win, js, expect }, 'Comparison')
   try {
     win.setSize(820, 640)
     await expect('innerWidth < 850')
@@ -660,6 +708,7 @@ module.exports = async function checkDiff({
     await click(button('compareDetails'))
     await expect(`!!document.querySelector('#tipComparison .tip-warning') &&
       !document.querySelector('#untrusted')`)
+    await atMaxZoom({ win, js, expect }, 'Commit comparison')
     assert.deepEqual(
       await js(`[...document.querySelectorAll('#tipComparison tbody tr:first-child mark')].map(mark => {
         const cell = mark.parentElement.getBoundingClientRect()

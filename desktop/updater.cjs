@@ -341,7 +341,7 @@ class Updater {
       if (this.task === task) this.task = null
     }
   }
-  async open(confirm, openPath, showFile, revealOnly = false) {
+  async open(confirm, install, showFile, revealOnly = false) {
     const { asset, file } = this
     if (!file || !asset?.compatible || this.task)
       throw new Error(
@@ -373,10 +373,11 @@ class Updater {
       }
     } else {
       try {
-        if (await openPath(file)) throw new Error()
-      } catch {
+        await install(file, asset)
+      } catch (error) {
+        if (error instanceof ReleaseError) throw error
         throw new Error(
-          'The system could not open the installer. Show the file in Downloads and check your operating system’s installation instructions.',
+          'Could not prepare the update. Check disk space, your connection and access to the app data folder, then try again.',
         )
       }
     }

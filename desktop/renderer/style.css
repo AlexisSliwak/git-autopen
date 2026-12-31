@@ -1698,7 +1698,9 @@ dialog .actions {
   display: none;
 }
 #toast {
-  pointer-events: none;
+  overflow-wrap: anywhere;
+  max-height: 45vh;
+  overflow: auto;
   position: fixed;
   bottom: 68px;
   right: 22px;
@@ -1724,6 +1726,34 @@ dialog .actions {
 }
 .busy-line i {
   animation: spin 1s linear infinite;
+}
+#elapsed {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+@media (forced-colors: active) {
+  :is(
+    [aria-pressed='true'],
+    [aria-selected='true'],
+    [aria-checked='true'],
+    [aria-checked='mixed'],
+    [aria-current]:not([aria-current='false'])
+  ) {
+    outline: 2px solid Highlight;
+    outline-offset: -3px;
+    /* The inner line marks selection. The outer line is the focus ring. */
+    &:focus-visible {
+      outline: 7px double Highlight;
+    }
+  }
+  /* A tint stays transparent here and hides the forced dark text. */
+  mark {
+    background: Mark !important;
+  }
+  .busy-line,
+  #toast {
+    border: 2px solid CanvasText;
+  }
 }
 #cancelRead {
   margin-left: auto;
@@ -1817,6 +1847,35 @@ dialog .actions {
   }
 }
 @media (max-width: 720px) {
+  .topbar {
+    height: 48px;
+    gap: 4px;
+    padding-inline: 8px;
+  }
+  .topbar .button {
+    padding-inline: 6px;
+    flex: none;
+  }
+  .topbar [data-action='findActions'] span {
+    display: none;
+  }
+  .repo-switch {
+    gap: 5px;
+    padding-inline: 4px;
+  }
+  #rail .brand {
+    height: 48px;
+  }
+  #rail nav {
+    padding-block: 5px;
+    gap: 3px;
+  }
+  #rail nav button {
+    padding-block: 9px;
+  }
+  dialog {
+    padding: 16px;
+  }
   .welcome {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -8,7 +8,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::crypto::{base64_decode, base64_encode, sha256};
+use crate::crypto::{
+    Curve, PreparedEcdsaKey, PreparedEd25519Key, PreparedRsaKey, RsaHash, base64_decode,
+    base64_encode, sha256, sha384, sha512,
+};
 use crate::git::Git;
 use crate::process::{
     PublicFile, background_command, capture_with_input, check_status, probe_output,
@@ -546,9 +549,96 @@ pub(crate) fn verify_external(
     capture_with_input(&mut command, data, "OpenSSH verification")
 }
 
+#[derive(Debug)]
+enum SshKeyMaterial {
+    /// `None` is a noncanonical or small-order point. No signature can match.
+    Ed25519(Option<PreparedEd25519Key>),
+    Rsa(PreparedRsaKey),
+    Ecdsa(PreparedEcdsaKey),
+}
+
+impl SshKeyMaterial {
+    // Return None for hardware keys, unfamiliar algorithms and key sizes that
+    // only OpenSSH should judge.
+    fn parse(mut blob: &[u8]) -> Option<Self> {
+        let kind = wire_string(&mut blob)?;
+        match kind {
+            b"ssh-ed25519" => {
+                let point = wire_string(&mut blob)?.try_into().ok()?;
+                Some(Self::Ed25519(PreparedEd25519Key::new(point)))
+            }
+            b"ssh-rsa" => {
+                let exponent = wire_string(&mut blob)?;
+                let modulus = wire_string(&mut blob)?;
+                PreparedRsaKey::new(modulus, exponent).map(Self::Rsa)
+            }
+            _ => {
+                let curve = match kind {
+                    b"ecdsa-sha2-nistp256" => Curve::P256,
+                    b"ecdsa-sha2-nistp384" => Curve::P384,
+                    b"ecdsa-sha2-nistp521" => Curve::P521,
+                    _ => return None,
+                };
+                let _name = wire_string(&mut blob)?;
+                PreparedEcdsaKey::new(curve, wire_string(&mut blob)?).map(Self::Ecdsa)
+            }
+        }
+    }
+
+    fn verify(&self, message: &[u8], kind: &[u8], signature: &[u8]) -> Option<bool> {
+        match self {
+            Self::Ed25519(key) => Some(
+                kind == b"ssh-ed25519"
+                    && signature.try_into().is_ok_and(|signature| {
+                        key.as_ref()
+                            .is_some_and(|key| key.verify(message, signature))
+                    }),
+            ),
+            // Leave SHA-1 signatures and other names to OpenSSH's own policy.
+            Self::Rsa(key) => match kind {
+                b"rsa-sha2-256" => {
+                    Some(key.verify_pkcs1v15(RsaHash::Sha256, &sha256(message), signature))
+                }
+                b"rsa-sha2-512" => {
+                    Some(key.verify_pkcs1v15(RsaHash::Sha512, &sha512(message), signature))
+                }
+                _ => None,
+            },
+            Self::Ecdsa(key) => {
+                let (expected, digest) = match key.curve() {
+                    Curve::P256 => (&b"ecdsa-sha2-nistp256"[..], sha256(message).to_vec()),
+                    Curve::P384 => (&b"ecdsa-sha2-nistp384"[..], sha384(message).to_vec()),
+                    Curve::P521 => (&b"ecdsa-sha2-nistp521"[..], sha512(message).to_vec()),
+                };
+                let mut rest = signature;
+                let (Some(r), Some(s), true) = (
+                    wire_string(&mut rest),
+                    wire_string(&mut rest),
+                    rest.is_empty() && kind == expected,
+                ) else {
+                    return Some(false);
+                };
+                for value in [r, s] {
+                    match value {
+                        // Zero and negative values are never valid.
+                        [] => return Some(false),
+                        [first, ..] if *first >= 128 => return Some(false),
+                        // OpenSSH tolerates extra zero bytes. Let it decide.
+                        [0] => return None,
+                        [0, next, ..] if *next < 128 => return None,
+                        _ => {}
+                    }
+                }
+                let positive = |value| <[u8]>::strip_prefix(value, &[0]).unwrap_or(value);
+                Some(key.verify(&digest, positive(r), positive(s)))
+            }
+        }
+    }
+}
+
 pub(crate) struct VerificationKey {
     blob: Vec<u8>,
-    ed25519: Option<[u8; 32]>,
+    material: Option<SshKeyMaterial>,
 }
 
 impl VerificationKey {
@@ -557,41 +647,28 @@ impl VerificationKey {
         if blob_fingerprint(&blob) != expected {
             return Err("The SSH public key does not match the saved fingerprint.".into());
         }
-        let mut fields = blob.as_slice();
-        let ed25519 = if wire_string(&mut fields) == Some(b"ssh-ed25519") {
-            Some(
-                wire_string(&mut fields)
-                    .and_then(|k| k.try_into().ok())
-                    .ok_or("Invalid SSH Ed25519 key")?,
-            )
-        } else {
-            None
-        };
-        Ok(Self { blob, ed25519 })
+        let material = SshKeyMaterial::parse(&blob);
+        Ok(Self { blob, material })
     }
 
-    // Reject foreign envelopes locally even when OpenSSH must enforce a
-    // revocation list or handle a different algorithm.
-    pub fn verify(&self, armor: &[u8], payload: &[u8], check_revocations: bool) -> Option<bool> {
+    /// Check the envelope and signature without consulting a revocation list.
+    /// Reject foreign envelopes here even when only OpenSSH can handle the
+    /// algorithm. `None` leaves the whole decision to OpenSSH.
+    pub fn verify_crypto(&self, armor: &[u8], payload: &[u8]) -> Option<bool> {
         let Some(bytes) = decode_signature(armor) else {
             return Some(false);
         };
         let Some((fields, hash, mut signature)) = self.envelope(&bytes) else {
             return Some(false);
         };
-        let key = self.ed25519.as_ref()?;
-        if wire_string(&mut signature) != Some(b"ssh-ed25519") {
-            return Some(false);
-        }
-        let Some(sig) = wire_string(&mut signature).and_then(|sig| sig.try_into().ok()) else {
+        let material = self.material.as_ref()?;
+        let (Some(kind), Some(value), true) = (
+            wire_string(&mut signature),
+            wire_string(&mut signature),
+            signature.is_empty(),
+        ) else {
             return Some(false);
         };
-        if !signature.is_empty() {
-            return Some(false);
-        }
-        if check_revocations {
-            return None;
-        }
         let mut message = b"SSHSIG".to_vec();
         message.extend_from_slice(fields);
         if hash == b"sha256" {
@@ -599,9 +676,9 @@ impl VerificationKey {
             message.extend(sha256(payload));
         } else {
             message.extend(64u32.to_be_bytes());
-            message.extend(crate::crypto::sha512(payload));
+            message.extend(sha512(payload));
         }
-        Some(crate::crypto::ed25519_verify(key, &message, sig))
+        material.verify(&message, kind, value)
     }
 
     fn envelope<'a>(&self, bytes: &'a [u8]) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
@@ -650,19 +727,73 @@ pub(crate) enum SshSigningSession<'a> {
     File(&'a Path, &'a str),
 }
 
+/// Return the private counterpart's path without opening it. The selected
+/// public file must still hold the pinned key.
+fn companion(path: &Path, public: &str) -> Result<PathBuf, String> {
+    if read_public(path).is_none_or(|pair| pair.0 != public) {
+        return Err("The selected SSH public key changed or disappeared. Check the .pub file and select it again.".into());
+    }
+    let companion = path.with_extension("");
+    if !companion
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err("Only the public key is available. Load its private key into an SSH agent or restore the key pair.".into());
+    }
+    Ok(companion)
+}
+
 impl<'a> SshSigningSession<'a> {
-    pub fn new(key: &'a SshKey) -> Result<Self, String> {
+    pub fn new(key: &'a SshKey, expected_commits: usize) -> Result<Self, String> {
+        let blob = public_blob(&key.public)?;
         if let Some(path) = &key.file {
-            return Ok(Self::File(path, &key.public));
+            // Report an unusable pair from sign(), next to the affected commit.
+            let agent = companion(path, &key.public).ok().and_then(|private| {
+                Self::loaded_agent(&blob, key.algorithm())
+                    .or_else(|| Self::private_agent(&private, blob, key, expected_commits))
+            });
+            return Ok(agent.map_or(Self::File(path, &key.public), Self::Agent));
         }
         require_agent_enabled()?;
-        let blob = public_blob(&key.public)?;
         if let Some(agent) = agent::Agent::connect(blob, key.algorithm()) {
             return Ok(Self::Agent(agent));
         }
         Ok(Self::Fallback(PublicFile::create(
             format!("{}\n", key.public).as_bytes(),
         )?))
+    }
+
+    // An unlocked copy in the user's agent avoids a process per commit.
+    fn loaded_agent(blob: &[u8], algorithm: &str) -> Option<agent::Agent> {
+        require_agent_enabled().ok()?;
+        agent::Agent::connect_if_loaded(blob, algorithm)
+    }
+
+    // Unlock a key pair once for a batch. Hardware keys gain nothing, because
+    // they ask for a touch either way.
+    #[cfg(unix)]
+    fn private_agent(
+        private: &Path,
+        blob: Vec<u8>,
+        key: &SshKey,
+        expected_commits: usize,
+    ) -> Option<agent::Agent> {
+        let software = matches!(key.algorithm(), "ssh-ed25519" | "ssh-rsa")
+            || key.algorithm().starts_with("ecdsa-");
+        if expected_commits < 2 || !software {
+            return None;
+        }
+        agent::Agent::private(&agent_client().ok()?, private, blob, key.algorithm())
+    }
+
+    #[cfg(not(unix))]
+    fn private_agent(
+        _private: &Path,
+        _blob: Vec<u8>,
+        _key: &SshKey,
+        _expected_commits: usize,
+    ) -> Option<agent::Agent> {
+        None
     }
 
     pub fn sign(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -672,17 +803,7 @@ impl<'a> SshSigningSession<'a> {
         let mut command = background_command(keygen()?);
         command.args(["-Y", "sign", "-n", "git", "-f"]);
         if let Self::File(path, public) = self {
-            if read_public(path).is_none_or(|pair| pair.0 != *public) {
-                return Err("The selected SSH public key changed or disappeared. Check the .pub file and select it again.".into());
-            }
-            let companion = path.with_extension("");
-            if !companion
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_file())
-            {
-                return Err("Only the public key is available. Load its private key into an SSH agent or restore the key pair.".into());
-            }
-            command.arg(companion);
+            command.arg(companion(path, public)?);
         } else if let Self::Fallback(temporary) = self {
             command.arg(&temporary.0);
             agent_env(&mut command);
@@ -732,9 +853,8 @@ mod tests {
                 format!("-----BEGIN SSH SIGNATURE-----\n{v}\n-----END SSH SIGNATURE-----\n")
                     .into_bytes()
             };
-            assert_eq!(key.verify(&armor(body), b"message", false), Some(true));
-            assert_eq!(key.verify(&armor(body), b"changed", false), Some(false));
-            assert_eq!(key.verify(&armor(body), b"message", true), None);
+            assert_eq!(key.verify_crypto(&armor(body), b"message"), Some(true));
+            assert_eq!(key.verify_crypto(&armor(body), b"changed"), Some(false));
             let bytes = decode_signature(&armor(body)).unwrap();
             for i in 0..bytes.len() {
                 assert!(key.envelope(&bytes[..i]).is_none());
@@ -748,7 +868,7 @@ mod tests {
                     bad[i] ^= 1;
                 }
                 assert_eq!(
-                    key.verify(&armor(&base64_encode(&bad, true)), b"message", false),
+                    key.verify_crypto(&armor(&base64_encode(&bad, true)), b"message"),
                     Some(false)
                 );
             }
@@ -758,9 +878,188 @@ mod tests {
             b"-----BEGIN PGP SIGNATURE-----\n",
             b"-----BEGIN SSH SIGNATURE-----\n!!!!\n-----END SSH SIGNATURE-----\n",
         ] {
-            assert_eq!(key.verify(armor, b"message", false), Some(false));
-            assert_eq!(key.verify(armor, b"message", true), Some(false));
+            assert_eq!(key.verify_crypto(armor, b"message"), Some(false));
         }
+    }
+
+    fn verification_key(public: &str) -> VerificationKey {
+        let key = SshKey::new(public.into(), None).unwrap();
+        VerificationKey::new(&key, &fingerprint(public).unwrap()).unwrap()
+    }
+
+    fn signature_armor(blob: &[u8]) -> Vec<u8> {
+        let mut armor = b"-----BEGIN SSH SIGNATURE-----\n".to_vec();
+        for line in base64_encode(blob, true).as_bytes().chunks(70) {
+            armor.extend_from_slice(line);
+            armor.push(b'\n');
+        }
+        armor.extend_from_slice(b"-----END SSH SIGNATURE-----\n");
+        armor
+    }
+
+    fn wire(fields: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for field in fields {
+            out.extend((field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out
+    }
+
+    #[test]
+    fn verifies_openssh_rsa_and_ecdsa_vectors_and_rejects_changed_frames() {
+        let mut keys: Vec<(VerificationKey, Vec<Vec<u8>>)> = Vec::new();
+        for line in include_str!("ssh/vectors.txt").lines() {
+            match line.split_once(' ') {
+                None | Some(("#", _)) => {}
+                Some(("key", public)) => keys.push((verification_key(public), Vec::new())),
+                Some((_, blob)) => {
+                    let blob = base64_decode(blob).unwrap();
+                    keys.last_mut().unwrap().1.push(blob);
+                }
+            }
+        }
+        assert_eq!(keys.len(), 4);
+        for (index, (key, signatures)) in keys.iter().enumerate() {
+            assert_eq!(signatures.len(), 2);
+            for blob in signatures {
+                let check = |blob: &[u8], payload: &[u8]| {
+                    key.verify_crypto(&signature_armor(blob), payload)
+                };
+                assert_eq!(check(blob, b"message"), Some(true));
+                assert_eq!(check(blob, b"changed"), Some(false));
+                for (other, (key, _)) in keys.iter().enumerate() {
+                    if other != index {
+                        let armor = signature_armor(blob);
+                        assert_eq!(key.verify_crypto(&armor, b"message"), Some(false));
+                    }
+                }
+                for end in 0..blob.len() {
+                    assert_eq!(check(&blob[..end], b"message"), Some(false));
+                }
+                for index in (0..blob.len()).step_by(5) {
+                    let mut bad = blob.clone();
+                    bad[index] ^= 1;
+                    // An unfamiliar algorithm name or integer encoding goes to
+                    // OpenSSH. Nothing altered can verify here.
+                    assert_ne!(check(&bad, b"message"), Some(true), "byte {index}");
+                }
+                assert_eq!(check(&[&blob[..], &[0]].concat(), b"message"), Some(false));
+            }
+        }
+    }
+
+    // Rebuild a vector's envelope around different signature fields.
+    fn reframed(key: &VerificationKey, fields: &[&[u8]]) -> Vec<u8> {
+        let mut blob = b"SSHSIG\0\0\0\x01".to_vec();
+        blob.extend(wire(&[&key.blob, b"git", b"", b"sha512", &wire(fields)]));
+        signature_armor(&blob)
+    }
+
+    #[test]
+    fn signature_algorithms_and_integers_follow_the_key() {
+        let vectors: Vec<_> = include_str!("ssh/vectors.txt")
+            .split("\nkey ")
+            .skip(1)
+            .map(|text| {
+                let mut lines = text.lines();
+                let key = verification_key(lines.next().unwrap());
+                let blob = lines.find_map(|line| line.strip_prefix("sha512 ")).unwrap();
+                let blob = base64_decode(blob).unwrap();
+                let (_, _, mut signature) = key.envelope(&blob).unwrap();
+                let kind = wire_string(&mut signature).unwrap().to_vec();
+                let value = wire_string(&mut signature).unwrap().to_vec();
+                (key, kind, value)
+            })
+            .collect();
+
+        let (rsa, kind, value) = &vectors[0];
+        assert_eq!(kind, b"rsa-sha2-512");
+        let check = |fields: &[&[u8]]| rsa.verify_crypto(&reframed(rsa, fields), b"message");
+        assert_eq!(check(&[b"rsa-sha2-512", value]), Some(true));
+        assert_eq!(check(&[b"rsa-sha2-256", value]), Some(false));
+        // SHA-1 signatures and certificates are up to OpenSSH's own policy.
+        for name in [
+            &b"ssh-rsa"[..],
+            b"ssh-rsa-cert-v01@openssh.com",
+            b"ssh-ed25519",
+            b"",
+        ] {
+            assert_eq!(check(&[name, value]), None);
+        }
+        let long = [&[0], &value[..]].concat();
+        assert_eq!(check(&[b"rsa-sha2-512", &long]), Some(false));
+        assert_eq!(check(&[b"rsa-sha2-512", &value[1..]]), Some(false));
+        assert_eq!(check(&[b"rsa-sha2-512", b""]), Some(false));
+        assert_eq!(check(&[b"rsa-sha2-512"]), Some(false));
+        assert_eq!(check(&[b"rsa-sha2-512", value, b""]), Some(false));
+
+        for (key, kind, value) in &vectors[1..] {
+            let check = |fields: &[&[u8]]| key.verify_crypto(&reframed(key, fields), b"message");
+            let mut rest = &value[..];
+            let r = wire_string(&mut rest).unwrap();
+            let s = wire_string(&mut rest).unwrap();
+            assert_eq!(check(&[kind, &wire(&[r, s])]), Some(true));
+            assert_eq!(check(&[b"rsa-sha2-512", &wire(&[r, s])]), Some(false));
+            let mut truncated = kind.clone();
+            truncated.pop();
+            assert_eq!(check(&[&truncated, &wire(&[r, s])]), Some(false));
+            let padded = [&[0], r].concat();
+            for (value, expected) in [
+                (wire(&[s, r]), Some(false)),
+                (wire(&[r]), Some(false)),
+                (wire(&[r, s, b""]), Some(false)),
+                (wire(&[b"", s]), Some(false)),
+                (wire(&[r, b""]), Some(false)),
+                (wire(&[&[0x80], s]), Some(false)),
+                (wire(&[&[1], s]), Some(false)),
+                (wire(&[&[0x7f; 100], s]), Some(false)),
+                // OpenSSH accepts surplus zero bytes, so it has to decide.
+                (wire(&[&[0], s]), None),
+                (wire(&[&[0, 1], s]), None),
+                (wire(&[&padded, s]), None),
+            ] {
+                assert_eq!(check(&[kind, &value]), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_public_keys_leave_matching_signatures_to_openssh() {
+        let text = |kind: &str, fields: &[&[u8]]| {
+            let mut all = vec![kind.as_bytes()];
+            all.extend_from_slice(fields);
+            format!("{kind} {}", base64_encode(&wire(&all), true))
+        };
+        let mut short = vec![0x7f; 96];
+        short[95] = 1;
+        for public in [
+            text("sk-ssh-ed25519@openssh.com", &[&[1; 32], b"ssh:"]),
+            text(
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                &[b"nistp256", &[4; 65], b"ssh:"],
+            ),
+            text("ssh-mldsa-44", &[&[1; 32]]),
+            // Too short, and a point that is not on the curve.
+            text("ssh-rsa", &[&[1, 0, 1], &short]),
+            text("ecdsa-sha2-nistp256", &[b"nistp256", &[4; 65]]),
+        ] {
+            let key = verification_key(&public);
+            assert!(key.material.is_none(), "{public}");
+            let armor = reframed(&key, &[b"anything", b"value"]);
+            assert_eq!(key.verify_crypto(&armor, b"message"), None);
+            // An envelope for another key is never worth a process.
+            let other = verification_key(&text("ssh-ed25519", &[&[1; 32]]));
+            let armor = reframed(&other, &[b"ssh-ed25519", &[0; 64]]);
+            assert_eq!(key.verify_crypto(&armor, b"message"), Some(false));
+        }
+        // A small-order Ed25519 point stays a definite rejection.
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        let key = verification_key(&text("ssh-ed25519", &[&identity]));
+        let signature = [&identity[..], &[0; 32]].concat();
+        let armor = reframed(&key, &[b"ssh-ed25519", &signature]);
+        assert_eq!(key.verify_crypto(&armor, b"message"), Some(false));
     }
 
     #[test]

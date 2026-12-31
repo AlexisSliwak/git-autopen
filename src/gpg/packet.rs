@@ -1,6 +1,9 @@
 //! Public OpenPGP packet bytes only. The agent returns the signature MPIs.
-use super::key::PublicKey;
-use crate::crypto::{Sha1, Sha256, Sha512, base64_decode, base64_encode, crc24, ed25519_verify};
+use super::key::{PublicKey, PublicKeyMaterial};
+use crate::crypto::{
+    Curve, PreparedEcdsaKey, PreparedEd25519Key, PreparedRsaKey, RsaHash, Sha1, Sha256, Sha384,
+    Sha512, base64_decode, base64_encode, crc24,
+};
 
 pub(super) struct Template {
     pub algorithm: u8,
@@ -31,7 +34,7 @@ impl Template {
             4,
             0,
             algorithm @ (1 | 19 | 22),
-            hash @ (8 | 10),
+            hash @ 8..=10,
             0,
             29,
             22,
@@ -78,18 +81,20 @@ fn signature_digest(algorithm: u8, payload: &[u8], header: &[u8]) -> Vec<u8> {
     // RFC 4880 §5.2.4. Hash the payload without copying it into the header.
     let mut trailer = [4, 0xff, 0, 0, 0, 0];
     trailer[2..].copy_from_slice(&(header.len() as u32).to_be_bytes());
-    if algorithm == 8 {
-        let mut hash = Sha256::new();
-        hash.update(payload);
-        hash.update(header);
-        hash.update(&trailer);
-        hash.finalize().to_vec()
-    } else {
-        let mut hash = Sha512::new();
-        hash.update(payload);
-        hash.update(header);
-        hash.update(&trailer);
-        hash.finalize().to_vec()
+    macro_rules! digest {
+        ($hash:ident) => {{
+            let mut hash = $hash::new();
+            hash.update(payload);
+            hash.update(header);
+            hash.update(&trailer);
+            hash.finalize().to_vec()
+        }};
+    }
+    // Callers accept only the SHA-2 identifiers 8, 9 and 10.
+    match algorithm {
+        8 => digest!(Sha256),
+        9 => digest!(Sha384),
+        _ => digest!(Sha512),
     }
 }
 
@@ -245,13 +250,47 @@ pub(super) fn attach_public_keys(keys: &mut [PublicKey], mut data: &[u8]) -> Opt
         if u64::from(created) != key.created {
             return None;
         }
-        // Legacy EdDSA, Ed25519 OID, 263-bit MPI including the 0x40 prefix.
-        let point = body
-            .get(5..)?
-            .strip_prefix(&[22, 9, 0x2b, 6, 1, 4, 1, 0xda, 0x47, 0x0f, 1, 1, 7, 0x40])?;
-        key.ed25519 = Some(point.try_into().ok()?);
+        // An unfamiliar algorithm, curve or size leaves only this key to GnuPG.
+        key.material = public_material(body.get(5..)?);
     }
     saw_primary.then_some(())
+}
+
+fn public_material(body: &[u8]) -> Option<PublicKeyMaterial> {
+    let (&algorithm, mut rest) = body.split_first()?;
+    if algorithm == 1 {
+        let modulus = mpi_bytes(&mut rest, MAX_MPI_BITS)?;
+        let exponent = mpi_bytes(&mut rest, MAX_MPI_BITS)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        return PreparedRsaKey::new(modulus, exponent).map(PublicKeyMaterial::Rsa);
+    }
+    let size = usize::from(take(&mut rest, 1)?[0]);
+    let curve = take(&mut rest, size)?;
+    // The nonzero format prefix fixes the MPI width, so leading zero bytes of
+    // a coordinate are never stripped.
+    let point = mpi_bytes(&mut rest, MAX_MPI_BITS)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    match (algorithm, curve) {
+        // Legacy EdDSA with the Ed25519 OID and a 0x40 prefix.
+        (22, [0x2b, 6, 1, 4, 1, 0xda, 0x47, 0x0f, 1]) => {
+            let point = point.strip_prefix(&[0x40])?.try_into().ok()?;
+            Some(PublicKeyMaterial::Ed25519(PreparedEd25519Key::new(point)))
+        }
+        (19, _) => {
+            let curve = match curve {
+                [0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7] => Curve::P256,
+                [0x2b, 0x81, 4, 0, 0x22] => Curve::P384,
+                [0x2b, 0x81, 4, 0, 0x23] => Curve::P521,
+                _ => return None,
+            };
+            PreparedEcdsaKey::new(curve, point).map(PublicKeyMaterial::Ecdsa)
+        }
+        _ => None,
+    }
 }
 
 const BEGIN: &str = "-----BEGIN PGP SIGNATURE-----";
@@ -344,17 +383,42 @@ impl<'a> SignatureInfo<'a> {
     }
 }
 
-fn read_mpi(input: &mut &[u8], out: &mut [u8]) -> Option<()> {
+const MAX_MPI_BITS: usize = 8192;
+
+// Read the significant bytes of a positive MPI with an exact bit length.
+fn mpi_bytes<'a>(input: &mut &'a [u8], max_bits: usize) -> Option<&'a [u8]> {
     let bits = short(input)?;
-    if !(1..=256).contains(&bits) {
+    if !(1..=max_bits).contains(&bits) {
         return None;
     }
     let bytes = take(input, bits.div_ceil(8))?;
-    if bytes.len() * 8 - bytes[0].leading_zeros() as usize != bits {
-        return None;
-    }
+    (bytes.len() * 8 - bytes[0].leading_zeros() as usize == bits).then_some(bytes)
+}
+
+fn read_mpi(input: &mut &[u8], out: &mut [u8; 32]) -> Option<()> {
+    let bytes = mpi_bytes(input, 256)?;
     out[32 - bytes.len()..].copy_from_slice(bytes);
     Some(())
+}
+
+fn verify_ed25519(key: Option<&PreparedEd25519Key>, digest: &[u8], mut values: &[u8]) -> bool {
+    let (mut r, mut s) = ([0; 32], [0; 32]);
+    if read_mpi(&mut values, &mut r).is_none()
+        || read_mpi(&mut values, &mut s).is_none()
+        || !values.is_empty()
+    {
+        return false;
+    }
+    let mut signature = [0; 64];
+    signature[..32].copy_from_slice(&r);
+    signature[32..].copy_from_slice(&s);
+    key.is_some_and(|key| key.verify(digest, &signature))
+}
+
+// GnuPG refuses digests shorter than the curve order. SHA-512 is the longest
+// digest it can offer P-521.
+fn ecdsa_accepts(curve: Curve, digest: &[u8]) -> bool {
+    digest.len() >= curve.coordinate_bytes().min(64)
 }
 
 // None delegates unfamiliar packets, policy and clock decisions to Git/GnuPG.
@@ -369,7 +433,7 @@ pub(super) fn verify<'a>(
     };
     let mut packets = bytes.as_slice();
     let (tag, body) = packet(&mut packets)?;
-    let [4, 0, 22, hash @ (8 | 10), tail @ ..] = body else {
+    let [4, 0, algorithm @ (1 | 19 | 22), hash @ 8..=10, tail @ ..] = body else {
         return None;
     };
     let mut rest = tail;
@@ -415,19 +479,37 @@ pub(super) fn verify<'a>(
     {
         return None;
     }
-    let public = key.ed25519.as_ref()?;
+    // Unsupported combinations and unusual RSA or ECDSA framing stay with
+    // GnuPG, which has always decided them.
+    let material = key.material.as_ref()?;
     let digest = signature_digest(*hash, payload, header);
-    if take(&mut rest, 2)? != &digest[..2] {
-        return Some(false);
+    let prefix_matches = take(&mut rest, 2)? == &digest[..2];
+    match (algorithm, material) {
+        (22, PublicKeyMaterial::Ed25519(key)) if *hash != 9 => {
+            Some(prefix_matches && verify_ed25519(key.as_ref(), &digest, rest))
+        }
+        (1, PublicKeyMaterial::Rsa(key)) => {
+            let s = mpi_bytes(&mut rest, MAX_MPI_BITS)?;
+            if !rest.is_empty() {
+                return None;
+            }
+            let hash = match hash {
+                8 => RsaHash::Sha256,
+                9 => RsaHash::Sha384,
+                _ => RsaHash::Sha512,
+            };
+            Some(prefix_matches && key.verify_pkcs1v15(hash, &digest, s))
+        }
+        (19, PublicKeyMaterial::Ecdsa(key)) => {
+            let r = mpi_bytes(&mut rest, MAX_MPI_BITS)?;
+            let s = mpi_bytes(&mut rest, MAX_MPI_BITS)?;
+            if !rest.is_empty() || !ecdsa_accepts(key.curve(), &digest) {
+                return None;
+            }
+            Some(prefix_matches && key.verify(&digest, r, s))
+        }
+        _ => None,
     }
-    let mut signature = [0; 64];
-    if read_mpi(&mut rest, &mut signature[..32]).is_none()
-        || read_mpi(&mut rest, &mut signature[32..]).is_none()
-        || !rest.is_empty()
-    {
-        return Some(false);
-    }
-    Some(ed25519_verify(public, &digest, &signature))
 }
 
 #[cfg(test)]
@@ -539,6 +621,216 @@ mod tests {
         let mut signature = raw;
         *signature.last_mut().unwrap() ^= 1;
         assert_eq!(check(&armor(&signature)), Some(false));
+    }
+
+    struct Vector {
+        name: &'static str,
+        keys: Vec<PublicKey>,
+        export: Vec<u8>,
+        // Digest and signing algorithm IDs with the binary packet.
+        signatures: Vec<(u8, u8, Vec<u8>)>,
+    }
+
+    fn vectors() -> Vec<Vector> {
+        let mut vectors: Vec<Vector> = Vec::new();
+        let mut name = "";
+        let mut listing = String::new();
+        for line in include_str!("vectors.txt").lines() {
+            let Some((kind, value)) = line.split_once(' ') else {
+                continue;
+            };
+            match kind {
+                "#" => name = value,
+                "list" => {
+                    listing.push_str(value);
+                    listing.push('\n');
+                }
+                "export" => {
+                    let primary = listing.lines().nth(1).unwrap();
+                    let primary = primary.rsplit(':').nth(1).unwrap();
+                    vectors.push(Vector {
+                        name,
+                        keys: super::super::key::public_keys(listing.as_bytes(), primary).unwrap(),
+                        export: base64_decode(value).unwrap(),
+                        signatures: Vec::new(),
+                    });
+                    listing.clear();
+                }
+                _ => {
+                    let (algorithm, packet) = value.split_once(' ').unwrap();
+                    vectors.last_mut().unwrap().signatures.push((
+                        kind.parse().unwrap(),
+                        algorithm.parse().unwrap(),
+                        base64_decode(packet).unwrap(),
+                    ));
+                }
+            }
+        }
+        for vector in &mut vectors {
+            attach_public_keys(&mut vector.keys, &vector.export).unwrap();
+        }
+        vectors
+    }
+
+    fn check(vector: &Vector, packet: &[u8], payload: &[u8]) -> Option<bool> {
+        verify(
+            || Some(&vector.keys),
+            &armor(packet),
+            payload,
+            TIME + 200_000,
+        )
+    }
+
+    #[test]
+    fn verifies_gnupg_rsa_and_ecdsa_signatures_with_every_supported_digest() {
+        let vectors = vectors();
+        assert_eq!(vectors.len(), 5);
+        for (index, vector) in vectors[..4].iter().enumerate() {
+            let name = vector.name;
+            for (hash, algorithm, packet) in &vector.signatures {
+                // SHA-224 stays with GnuPG.
+                let known = *hash != 11;
+                let body = if packet[0] == 0x88 { 2 } else { 3 };
+                assert_eq!(packet[body + 2..body + 4], [*algorithm, *hash]);
+                assert_eq!(
+                    check(vector, packet, b"message"),
+                    known.then_some(true),
+                    "{name} {hash}"
+                );
+                assert_eq!(
+                    check(vector, packet, b"changed"),
+                    known.then_some(false),
+                    "{name} {hash}"
+                );
+                for (other, vector) in vectors.iter().enumerate() {
+                    if other != index {
+                        let expected = known.then_some(false);
+                        assert_eq!(check(vector, packet, b"message"), expected);
+                    }
+                }
+                // No changed bit that the signature covers may verify. The
+                // unhashed issuer hint is outside the signature.
+                let end = decode_info(packet);
+                let unhashed = end - 12..end;
+                for bit in (0..packet.len() * 8).step_by(13) {
+                    if unhashed.contains(&(bit / 8)) {
+                        continue;
+                    }
+                    let mut bad = packet.clone();
+                    bad[bit / 8] ^= 1 << (bit % 8);
+                    assert_ne!(check(vector, &bad, b"message"), Some(true), "{name} {bit}");
+                }
+            }
+        }
+        assert_eq!(
+            vectors
+                .iter()
+                .map(|vector| vector.signatures.len())
+                .collect::<Vec<_>>(),
+            [4, 3, 2, 1, 3]
+        );
+    }
+
+    #[test]
+    fn an_unsupported_signing_subkey_does_not_affect_its_siblings() {
+        let vectors = vectors();
+        let mixed = &vectors[4];
+        let usable: Vec<_> = mixed
+            .keys
+            .iter()
+            .map(|key| (key.valid, key.signing, key.material.is_some()))
+            .collect();
+        assert_eq!(
+            usable,
+            [
+                (true, false, false), // Certification only, but valid.
+                (true, true, false),  // secp256k1
+                (true, true, false),  // brainpoolP256r1
+                (true, true, true),   // RSA
+                (true, false, false), // Curve25519 encryption
+            ]
+        );
+        for (_, algorithm, packet) in &mixed.signatures {
+            let known = *algorithm == 1;
+            for (payload, valid) in [(b"message", true), (b"changed", false)] {
+                assert_eq!(
+                    check(mixed, packet, payload),
+                    known.then_some(valid),
+                    "{algorithm}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_strict_rsa_and_ecdsa_framing_is_decided_here() {
+        for vector in &vectors()[..4] {
+            for (hash, algorithm, packet) in &vector.signatures {
+                if *hash == 11 {
+                    continue;
+                }
+                let info = decode_info(packet);
+                let (head, values) = packet.split_at(info);
+                let reframe = |values: &[u8]| {
+                    let body = [&head[head.len() - info_len(packet)..], values].concat();
+                    let mut out = vec![0x89];
+                    out.extend((body.len() as u16).to_be_bytes());
+                    out.extend(body);
+                    out
+                };
+                assert_eq!(check(vector, &reframe(values), b"message"), Some(true));
+                let mut prefix = values.to_vec();
+                prefix[0] ^= 1;
+                assert_eq!(check(vector, &reframe(&prefix), b"message"), Some(false));
+                // Trailing data, missing values and wrong bit counts.
+                let mut width = values.to_vec();
+                width[3] ^= 0x80;
+                for bad in [
+                    [values, &[0]].concat(),
+                    values[..values.len() - 1].to_vec(),
+                    values[..2].to_vec(),
+                    values[..1].to_vec(),
+                    width,
+                    [&values[..2], &[0, 0]].concat(),
+                ] {
+                    assert_eq!(check(vector, &reframe(&bad), b"message"), None);
+                }
+                if *algorithm == 19 {
+                    // Zero has no MPI with a nonzero bit count, so use one.
+                    let one = [&values[..2], &[0, 1, 1, 0, 1, 1]].concat();
+                    assert_eq!(check(vector, &reframe(&one), b"message"), Some(false));
+                }
+            }
+        }
+    }
+
+    // Length of the packet body before the two digest bytes.
+    fn info_len(packet: &[u8]) -> usize {
+        let body = if packet[0] == 0x88 {
+            &packet[2..]
+        } else {
+            &packet[3..]
+        };
+        let hashed = 6 + usize::from(u16::from_be_bytes([body[4], body[5]]));
+        hashed + 2 + usize::from(u16::from_be_bytes([body[hashed], body[hashed + 1]]))
+    }
+
+    fn decode_info(packet: &[u8]) -> usize {
+        info_len(packet) + if packet[0] == 0x88 { 2 } else { 3 }
+    }
+
+    #[test]
+    fn a_digest_too_short_for_the_curve_is_left_to_gnupg() {
+        for (curve, accepted) in [
+            (Curve::P256, [true, true, true]),
+            (Curve::P384, [false, true, true]),
+            (Curve::P521, [false, false, true]),
+        ] {
+            assert_eq!(
+                [32, 48, 64].map(|n| ecdsa_accepts(curve, &vec![0; n])),
+                accepted
+            );
+        }
     }
 
     #[test]

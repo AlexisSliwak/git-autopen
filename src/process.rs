@@ -67,6 +67,22 @@ pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// Run two independent read-only queries at once. Both finish before this
+/// returns, so callers can report their errors in a fixed order.
+pub fn both<A: Send, B>(
+    first: impl FnOnce() -> A + Send,
+    second: impl FnOnce() -> B,
+) -> Result<(A, B), String> {
+    std::thread::scope(|scope| {
+        let first = std::thread::Builder::new()
+            .spawn_scoped(scope, first)
+            .map_err(|error| format!("could not start a parallel query: {error}"))?;
+        let second = second();
+        let first = first.join().map_err(|_| "a parallel query panicked")?;
+        Ok((first, second))
+    })
+}
+
 // Each Git protocol owns its shutdown policy. Keep stdin on the child so callers
 // can send EOF independently of draining the buffered response stream.
 pub fn start_piped(

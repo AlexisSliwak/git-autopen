@@ -24,6 +24,13 @@ const {
 } = require('../../desktop/profile-transfer.cjs')
 
 const project = 'a'.repeat(64)
+
+function legacyDefaults() {
+  const global = structuredClone(defaults)
+  delete global.spellCheck
+  delete global.spellLanguages
+  return global
+}
 async function storage(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'autopen-settings-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
@@ -67,7 +74,7 @@ test('fresh installs ask once, default to Stable, and persist both update choice
 test('upgrading keeps the older build’s preferences and a reset in either version isolated', async (t) => {
   const directory = path.dirname(await storage(t))
   const file = path.join(directory, 'preferences.json')
-  const global = { ...defaults, channel: 'nightly', density: 'compact' }
+  const global = { ...legacyDefaults(), channel: 'nightly', density: 'compact' }
   delete global.autoDownload
   const legacy = {
     format: 'git-autopen-preferences-v1',
@@ -101,7 +108,7 @@ test('upgrading keeps the older build’s preferences and a reset in either vers
 test('an ambiguous older check setting stays off until an explicit choice in the new build', async (t) => {
   const directory = path.dirname(await storage(t))
   const file = path.join(directory, 'preferences.json')
-  const global = { ...defaults, autoCheck: true }
+  const global = { ...legacyDefaults(), autoCheck: true }
   delete global.autoDownload
   await writeJSON(file, {
     format: 'git-autopen-preferences-v1',
@@ -121,7 +128,12 @@ test('an ambiguous older check setting stays off until an explicit choice in the
 test('legacy default-on checks need consent, while a prior opt-out is remembered', async (t) => {
   const file = await storage(t)
   for (const autoCheck of [true, false]) {
-    const global = { ...defaults, autoCheck, notify: false, channel: 'nightly' }
+    const global = {
+      ...legacyDefaults(),
+      autoCheck,
+      notify: false,
+      channel: 'nightly',
+    }
     assert.throws(
       () =>
         decodePreferences({
@@ -456,7 +468,7 @@ test('invalid imports, oversized files and interrupted writes do not replace exi
 
 test('a newer preferences format cannot be replaced by a reset or import', async (t) => {
   const file = await storage(t)
-  const newer = { format: 'git-autopen-preferences-v3', projects: { extra: 1 } }
+  const newer = { format: 'git-autopen-preferences-v4', projects: { extra: 1 } }
   await writeJSON(file, newer)
   const store = await reopen(file)
   assert.match(store.warning, /newer version/)
@@ -467,7 +479,7 @@ test('a newer preferences format cannot be replaced by a reset or import', async
   assert.deepEqual(await readJSON(file), newer)
 })
 
-test('startup cleanup only removes the channel’s exact temporary files', async (t) => {
+test('startup cleanup only removes this installation’s exact temporary files', async (t) => {
   const dir = path.dirname(await storage(t))
   const temp = () => '.autopen-' + randomUUID() + '.tmp'
   const stale = temp()
@@ -643,6 +655,7 @@ test('session stores the last safe view, sidebar state and normal bounds, exclud
     collapsed: true,
     inspectorWidth: 455,
     diffSplit: true,
+    zoom: 125,
     review: 'forged approval',
   })
   await session.save(win, repository)
@@ -652,6 +665,9 @@ test('session stores the last safe view, sidebar state and normal bounds, exclud
   assert.equal(next.maximized, true)
   assert.equal(next.layout.collapsed, true)
   assert.equal(next.layout.inspectorWidth, 455)
+  assert.equal(next.layout.zoom, 125)
+  for (const bad of [undefined, null, '125', 0, 95, 151, 1.5])
+    assert.equal(layout({ ...next.layout, zoom: bad }).zoom, 100)
   assert.equal(next.layout.diffSplit, true)
   assert.equal(layout({ ...next.layout, diffSplit: 'false' }).diffSplit, false)
   for (const bad of [0, -1, 1e8, '455', 450.1])

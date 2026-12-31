@@ -1,7 +1,7 @@
 {
   "name": "git-autopen-desktop",
   "productName": "Git Autopen",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "packageManager": "npm@11.16.0",
   "allowScripts": {
@@ -56,6 +56,10 @@
         {
           "from": "build/engine/autopen-engine",
           "to": "engine/autopen-engine"
+        },
+        {
+          "from": "build/engine/autopen-update",
+          "to": "engine/autopen-update"
         }
       ]
     },
@@ -80,12 +84,17 @@
         {
           "from": "build/engine/autopen-engine.exe",
           "to": "engine/autopen-engine.exe"
+        },
+        {
+          "from": "build/engine/autopen-update.exe",
+          "to": "engine/autopen-update.exe"
         }
       ]
     },
     "nsis": {
       "include": "build/installer.nsh",
-      "deleteAppDataOnUninstall": false
+      "deleteAppDataOnUninstall": false,
+      "guid": "8097e62e-3b80-5581-8f9d-2edecca9b002"
     },
     "mac": {
       "target": "pkg",
@@ -95,8 +104,18 @@
         {
           "from": "build/engine/autopen-engine",
           "to": "engine/autopen-engine"
+        },
+        {
+          "from": "build/engine/autopen-update",
+          "to": "engine/autopen-update"
         }
       ]
+    },
+    "pkg": {
+      "isRelocatable": false,
+      "isVersionChecked": false,
+      "hasStrictIdentifier": true,
+      "overwriteAction": "upgrade"
     },
     "electronFuses": {
       "runAsNode": false,

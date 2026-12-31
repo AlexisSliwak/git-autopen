@@ -40,6 +40,36 @@ const commitGraph = (() => {
       },
     }
   }
+  // A session can restore ten pages. A filtered scroll offset counts visible
+  // rows, while focus and selection always refer to the original graph.
+  function sessionView(view, rows, rowHeight, visible) {
+    const position = { ...view.position, selected: [...view.position.selected] }
+    const count = Math.min(rows.length, 2400)
+    if (rows.length > count) {
+      const first = rows.slice(0, count)
+      const present = new Set(first.map((row) => row.id))
+      if (
+        (position.focus && !present.has(position.focus)) ||
+        position.selected.some((id) => !present.has(id)) ||
+        (position.scroll > 0 && position.scroll >= visible(first) * rowHeight)
+      )
+        return null
+      if (!present.has(position.anchor)) position.anchor = ''
+      if (!present.has(position.returnFocus)) delete position.returnFocus
+    }
+    return { ...view, count, position }
+  }
+  // A local branch addition must not revive a dismissed notice. If the
+  // added ref has itself moved or disappeared, only the full snapshot applies.
+  const changeKey = (current) => current.original || current.snapshot
+  function changed(data, current, dismissed) {
+    if (dismissed.has(changeKey(current))) return false
+    return (
+      data.branch !== current.branch ||
+      data.head !== current.head ||
+      data.snapshot !== current.original
+    )
+  }
   // A source is read by object ID, even when several names share a tip.
   // Keep the chosen name only for display and only while it still matches.
   function sources({ branch, refs }, scope, name) {
@@ -136,6 +166,14 @@ const commitGraph = (() => {
       )
     return { scope: id, data }
   }
+  // Almost every commit has at most two different parents. Build a set only
+  // when a repeated parent is possible.
+  function distinctParents(parents) {
+    return parents.length < 2 ||
+      (parents.length === 2 && parents[0] !== parents[1])
+      ? parents
+      : new Set(parents)
+  }
   function layout(
     rows,
     {
@@ -148,19 +186,33 @@ const commitGraph = (() => {
   ) {
     const lanes = [],
       waiting = new Map()
-    const visible = new Set(rows.map((row) => row.id))
+    // Most parents are on the very next row. Only index every ID, and only
+    // look one up, when a parent is somewhere else.
+    let ids
+    const visible = (id, index) => {
+      if (rows[index + 1]?.id === id) return true
+      ids ??= new Set(rows.map((row) => row.id))
+      return ids.has(id)
+    }
     let colors = 0,
-      width = 1
+      width = 1,
+      free = 0
     const nextColor = () => colors++ % 8
+    // Every lane before `free` is taken, so each search resumes from there.
     const vacant = () => {
-      const i = lanes.indexOf(null)
-      return i < 0 ? lanes.length : i
+      while (free < lanes.length && lanes[free]) free++
+      return free
+    }
+    const release = (i) => {
+      lanes[i] = null
+      if (i < free) free = i
     }
     const entries = rows.map((row, index) => {
       // First-parent tracks can converge. Join them at the ancestor itself
       // so a side branch cannot steal the main line several rows early.
       const sources = waiting.get(row.id) || []
       const incoming = !!sources.length
+      if (incoming) waiting.delete(row.id)
       const column = incoming
         ? sources.reduce((a, b) => Math.min(a, b))
         : vacant()
@@ -169,9 +221,8 @@ const commitGraph = (() => {
         column: i,
         color: lanes[i].color,
       }))
-      waiting.delete(row.id)
-      for (const i of sources) lanes[i] = null
-      lanes[column] = null
+      sources.forEach(release)
+      release(column)
       const through = []
       for (
         let i = laneStart;
@@ -181,29 +232,30 @@ const commitGraph = (() => {
         if (lanes[i]) through.push({ column: i, color: lanes[i].color })
       }
       const links = []
-      const distinct = new Set(row.parents)
       let parentIndex = 0,
         hidden = 0
-      for (const id of distinct) {
+      for (const id of distinctParents(row.parents)) {
         const primary = parentIndex++ === 0
         if (
           row.flags?.includes('shallow') ||
           (!primary && first) ||
-          (!visible.has(id) && (!more || filtered))
+          ((!more || filtered) && !visible(id, index))
         ) {
           hidden++
           continue
         }
-        let target = primary ? undefined : waiting.get(id)?.[0]
+        const waiters = waiting.get(id)
+        let target = primary ? undefined : waiters?.[0]
         if (target === undefined) {
           target = primary ? column : vacant()
           lanes[target] = { id, color: primary ? color : nextColor() }
-          if (!waiting.has(id)) waiting.set(id, [])
-          waiting.get(id).push(target)
+          if (waiters) waiters.push(target)
+          else waiting.set(id, [target])
         }
         links.push({ id, column: target, color: lanes[target].color })
       }
       while (lanes.at(-1) === null) lanes.pop()
+      free = Math.min(free, lanes.length)
       width = Math.max(width, column + 1, lanes.length)
       return {
         row,
@@ -526,6 +578,9 @@ const commitGraph = (() => {
     validZone,
     gitDate,
     bookmark,
+    sessionView,
+    changeKey,
+    changed,
     restorePages,
     morePages,
     locateCommit,

@@ -329,6 +329,7 @@ const reads = new Set([
   'detail',
   'compare-details',
   'graph',
+  'graph-snapshot',
   'diff',
   'tree',
   'blob',
@@ -382,6 +383,7 @@ function nativeEngine(
         windowsHide: true,
         maxBuffer,
         ...(action === 'discover-keys' ? { timeout: 20000 } : {}),
+        ...(action === 'graph-snapshot' ? { timeout: 10000 } : {}),
       }
       if (persistent && reads.has(action)) {
         if (stopped || generation !== current)
@@ -731,12 +733,16 @@ class Workspace {
     this.reversal = null
     return this.state()
   }
-  async request(action, ...args) {
+  async checkedDirectory(expireReview = false) {
     const dir = this.directory()
     if ((await folderId(dir)) !== this.folderId) {
-      this.review = null
+      if (expireReview) this.review = null
       throw new Error('The repository folder changed. Open it again.')
     }
+    return dir
+  }
+  async request(action, ...args) {
+    const dir = await this.checkedDirectory(true)
     return this.engine(dir, action, this.binding, ...args)
   }
   async inspect() {

@@ -6,6 +6,7 @@ pub mod process;
 pub mod profile;
 pub mod signing;
 pub mod ssh;
+pub mod update;
 
 use git::Git;
 use profile::{MatchField, Profile};

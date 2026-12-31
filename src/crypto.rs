@@ -298,6 +298,28 @@ hasher!(
     compress512
 );
 
+// FIPS 180-4 §5.3.4. SHA-384 truncates SHA-512 with a different initial state.
+hasher!(
+    Sha384,
+    sha384,
+    u64,
+    [
+        0xcbbb9d5dc1059ed8,
+        0x629a292a367cd507,
+        0x9159015a3070dd17,
+        0x152fecd8f70e5939,
+        0x67332667ffc00b31,
+        0x8eb44a8768581511,
+        0xdb0c2e0d64f98fa7,
+        0x47b5481dbefa4fa4
+    ],
+    8,
+    128,
+    u128,
+    48,
+    compress512
+);
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::with_capacity(bytes.len() * 2);
@@ -426,9 +448,18 @@ pub(crate) fn zlib_stored<E>(
 }
 
 // Verification is independent of the external signers and Git's policy checks.
+// These modules accept public keys, digests and signatures only.
+mod ecdsa;
 mod ed25519;
+mod limbs;
+mod rsa;
+pub(crate) use ecdsa::{Curve, PreparedEcdsaKey};
+pub(crate) use ed25519::PreparedEd25519Key;
+pub(crate) use rsa::{PreparedRsaKey, RsaHash};
+
+#[cfg(test)]
 pub(crate) fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
-    ed25519::verify(public_key, message, signature)
+    PreparedEd25519Key::new(public_key).is_some_and(|key| key.verify(message, signature))
 }
 
 #[cfg(test)]
@@ -449,6 +480,14 @@ mod tests {
             assert_eq!(hex(&sha256(input)),h256);
             assert_eq!(hex(&sha512(input)),h512);
         }
+        for (input, expected) in [
+            (b"".as_slice(), "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"),
+            (b"abc", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+            (b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"),
+            (&million, "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985"),
+        ] {
+            assert_eq!(hex(&sha384(input)), expected);
+        }
         for length in [0, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 257] {
             let input = &million[..length];
             for split in 0..=length {
@@ -463,6 +502,7 @@ mod tests {
                 }
                 split_hash!(Sha1, sha1);
                 split_hash!(Sha256, sha256);
+                split_hash!(Sha384, sha384);
                 split_hash!(Sha512, sha512);
             }
         }
@@ -550,6 +590,91 @@ mod tests {
         });
         assert_eq!(result, Err("closed"));
         assert_eq!(emitted, 3);
+    }
+
+    fn field(value: &str) -> Vec<u8> {
+        if value == "-" {
+            return Vec::new();
+        }
+        crate::profile::decode_hex(value, "test vector").unwrap()
+    }
+
+    fn digest(hash: &str, message: &[u8]) -> Vec<u8> {
+        match hash {
+            "SHA-256" => sha256(message).to_vec(),
+            "SHA-384" => sha384(message).to_vec(),
+            _ => sha512(message).to_vec(),
+        }
+    }
+
+    type Check = Box<dyn Fn(&[u8], &[u8]) -> bool>;
+
+    fn checker(fields: &[&str]) -> Check {
+        let (hash, public) = (fields[1].to_owned(), field(fields[2]));
+        let curve = match fields[0] {
+            "P-256" => Curve::P256,
+            "P-384" => Curve::P384,
+            "P-521" => Curve::P521,
+            "RSA" => {
+                let key = PreparedRsaKey::new(&public, &field(fields[3])).unwrap();
+                let algorithm = match fields[1] {
+                    "SHA-256" => RsaHash::Sha256,
+                    "SHA-384" => RsaHash::Sha384,
+                    _ => RsaHash::Sha512,
+                };
+                return Box::new(move |message, signature| {
+                    key.verify_pkcs1v15(algorithm, &digest(&hash, message), signature)
+                });
+            }
+            _ => {
+                let key = PreparedEd25519Key::new(&public.try_into().unwrap()).unwrap();
+                return Box::new(move |message, signature| {
+                    signature
+                        .try_into()
+                        .is_ok_and(|signature| key.verify(message, signature))
+                });
+            }
+        };
+        let key = PreparedEcdsaKey::new(curve, &public).unwrap();
+        Box::new(move |message, signature| {
+            let (r, s) = signature.split_at(signature.len() / 2);
+            key.verify(&digest(&hash, message), r, s)
+        })
+    }
+
+    #[test]
+    fn published_and_crafted_signature_vectors() {
+        let mut check = None;
+        let (mut valid, mut invalid) = (0, 0);
+        for line in include_str!("crypto/vectors.txt").lines() {
+            let fields: Vec<_> = line.split(' ').collect();
+            match fields[0] {
+                "" | "#" => {}
+                "key" => check = Some(checker(&fields[1..])),
+                expected => {
+                    let check = check.as_ref().unwrap();
+                    let (message, mut signature) = (field(fields[1]), field(fields[2]));
+                    let accepted = check(&message, &signature);
+                    assert_eq!(accepted, expected == "valid", "{line}");
+                    if !accepted {
+                        invalid += 1;
+                        continue;
+                    }
+                    valid += 1;
+                    assert!(!check(b"another message", &signature), "{line}");
+                    let last = signature.len() - 1;
+                    for index in [0, last / 2, last / 2 + 1, last] {
+                        signature[index] ^= 1;
+                        assert!(!check(&message, &signature), "byte {index}: {line}");
+                        signature[index] ^= 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            valid >= 40 && invalid >= 80,
+            "{valid} valid, {invalid} invalid"
+        );
     }
 
     #[test]

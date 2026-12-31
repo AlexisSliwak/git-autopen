@@ -162,6 +162,22 @@ async function workspace(t, graph = {}) {
   return { instance, root, calls }
 }
 
+test('show in folder resolves only the same open directory, including after a rename', async (t) => {
+  const { root, instance, calls } = await workspace(t)
+  await assert.rejects(instance.checkedDirectory(), /Open a repository/)
+  const dir = path.join(root, 'project')
+  await instance.open(dir)
+  assert.equal(await instance.checkedDirectory(), dir)
+  await fs.rename(dir, path.join(root, 'moved'))
+  await assert.rejects(instance.checkedDirectory(), /unavailable/)
+  await fs.mkdir(dir)
+  await assert.rejects(instance.checkedDirectory(), /changed/)
+  assert.deepEqual(
+    calls.map(({ action }) => action),
+    ['inspect'],
+  )
+})
+
 const editHeader = [
   'd'.repeat(40),
   'refs/heads/main',

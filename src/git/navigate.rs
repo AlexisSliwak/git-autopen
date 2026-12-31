@@ -1,7 +1,7 @@
 //! Local object navigation. Keep ref names, reflog messages and file names
 //! out of revision arguments. Only exact object IDs reach the object readers.
 use super::{BatchCatFile, Git, parse_oid_output, validate_oid};
-use crate::process::{bounded_output, check_status};
+use crate::process::{both, bounded_output, check_status};
 
 const MAX_LIST: usize = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 256 * 1024;
@@ -105,13 +105,12 @@ impl Git {
     ) -> Result<Vec<String>, String> {
         batch.expect(left, "commit")?;
         batch.expect(right, "commit")?;
-        let counts = self.capture(&[
-            "rev-list",
-            "--left-right",
-            "--count",
-            &format!("{left}...{right}"),
-            "--",
-        ])?;
+        let range = format!("{left}...{right}");
+        let (counts, common) = both(
+            || self.capture(&["rev-list", "--left-right", "--count", &range, "--"]),
+            || self.capture(&["merge-base", "--all", left, right]),
+        )?;
+        let counts = counts?;
         check_status(&counts, "Could not compare the two histories")?;
         let mut result: Vec<String> = std::str::from_utf8(&counts.stdout)
             .map_err(|_| "Invalid commit counts")?
@@ -121,7 +120,7 @@ impl Git {
         if result.len() != 2 || result.iter().any(|n| n.parse::<u64>().is_err()) {
             return Err("Git returned incomplete commit counts.".into());
         }
-        let common = self.capture(&["merge-base", "--all", left, right])?;
+        let common = common?;
         if common.status.code() != Some(1) {
             check_status(&common, "Could not find common ancestors")?;
             for id in std::str::from_utf8(&common.stdout)

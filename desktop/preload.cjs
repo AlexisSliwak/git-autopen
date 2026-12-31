@@ -12,6 +12,7 @@ for (const name of [
   'recent',
   'closeRepository',
   'checkRepository',
+  'showInFolder',
   'trackedFiles',
   'reloadProfile',
   'clearRecent',
@@ -26,6 +27,7 @@ for (const name of [
   'testSign',
   'copyPublicKey',
   'graph',
+  'graphSnapshot',
   'resolve',
   'reflog',
   'stashes',
@@ -51,6 +53,7 @@ for (const name of [
   'copy',
   'layout',
   'settings',
+  'retryDictionaries',
   'preferences',
   'reset',
   'resetShortcuts',
@@ -83,8 +86,23 @@ methods.openFolder = (input, draft) =>
     typeof input === 'string' ? input : webUtils.getPathForFile(input),
     draft,
   )
+methods.onSpelling = (receive) => {
+  ipcRenderer.on('autopen:spelling', (_event, state) => receive(state))
+}
 methods.onUpdate = (receive) => {
   ipcRenderer.on('autopen:update', (_event, update) => receive(update))
+}
+methods.onDialog = (receive) => {
+  ipcRenderer.on('autopen:dialog', (_event, open) => receive(open))
+}
+methods.started = () => ipcRenderer.send('autopen:started')
+methods.onInstalled = (receive) => {
+  ipcRenderer.once('autopen:installed', (_event, version) => receive(version))
+}
+methods.onInstallProgress = (receive) => {
+  ipcRenderer.on('autopen:installProgress', (_event, percent) =>
+    receive(percent),
+  )
 }
 methods.onReading = (receive) => {
   ipcRenderer.on('autopen:reading', (_event, id) => receive(id))
@@ -96,6 +114,7 @@ methods.onCloseState = (snapshot, resume) => {
   })
 }
 methods.cancelRead = (id) => ipcRenderer.send('autopen:cancelRead', id)
+methods.zoom = (level) => ipcRenderer.send('autopen:zoom', level)
 methods.endEditReview = () => ipcRenderer.send('autopen:endEditReview')
 methods.inspectorLayout = (width, split) =>
   ipcRenderer.send('autopen:inspectorLayout', width, split)

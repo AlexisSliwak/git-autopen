@@ -68,6 +68,7 @@ function workspaceDestinations() {
       label: section === 'shortcuts' ? 'Keyboard shortcuts' : name,
       hint: {
         general: 'Preferences and project overrides',
+        editor: 'Spell checking and languages',
         updates: 'Versions and release channels',
         shortcuts: 'Key bindings',
         support: 'Diagnostics, report a bug or suggest an improvement',
@@ -89,6 +90,14 @@ function contextActions() {
   const add = (label, graphic, hint, open, kind = 'Workspace', keywords = '') =>
     items.push({ label, graphic, hint, open, kind, keywords })
 
+  add('Zoom in', 'plus', shortcutLabel('+'), () => zoom('in'))
+  add('Zoom out', 'minus', shortcutLabel('−'), () => zoom('out'))
+  add(
+    'Reset zoom',
+    'refresh-cw',
+    shortcutOwner('0') ? '100%' : shortcutLabel('0'),
+    () => zoom('reset'),
+  )
   add(
     'Open by path',
     'folder-open',
@@ -115,6 +124,7 @@ function contextActions() {
         'History',
       )
     const controls = [
+      ['morePages', 'Load 2,400 more commits', 'down', 'Load up to ten pages'],
       [
         'filters',
         'Filter loaded commits',
@@ -344,6 +354,7 @@ function contextActions() {
         )
     }
     add('Copy repository path', 'copy', model.repo.dir, actions.copyPath)
+    add('Show in folder', 'folder-open', model.repo.dir, actions.showInFolder)
     if (model.repo.branch)
       add(
         'Copy branch name',

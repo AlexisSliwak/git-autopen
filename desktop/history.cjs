@@ -114,6 +114,31 @@ function graphQuery(options) {
     query: requireText(query),
   }
 }
+async function graphSnapshot(workspace, options, engine) {
+  const { scope, order, filter, query } = graphQuery(options)
+  const args = [scope, order, filter, query]
+  const added = options.added ?? []
+  if (!Array.isArray(added)) throw new Error(invalid)
+  if (added.length) {
+    const names = added.map(({ name, tip }) => {
+      if (!/^refs\/heads\/.+/.test(requireText(name)) || /\p{Cc}/u.test(name))
+        throw new Error(invalid)
+      return name + '\t' + id(tip)
+    })
+    args.push(requireText(names.join('\n'), 4 * 1024 * 1024))
+  }
+  const binding = workspace.binding
+  const dir = await workspace.checkedDirectory()
+  const fields = await engine(dir, 'graph-snapshot', binding, ...args)
+  const [branch, head, snapshot, before] = fields
+  if (fields.length !== (added.length ? 4 : 3)) throw new Error(invalid)
+  return {
+    branch: requireText(branch),
+    head: head === '' ? '' : id(head),
+    snapshot: id(snapshot),
+    original: before === undefined ? snapshot : before && id(before),
+  }
+}
 async function graph(workspace, options) {
   const { scope, order, filter, query } = graphQuery(options)
   const { offset, snapshot } = options
@@ -477,6 +502,7 @@ async function discover(workspace, mode, path) {
 }
 module.exports = {
   graph,
+  graphSnapshot,
   trackedFiles,
   graphQuery,
   detail,

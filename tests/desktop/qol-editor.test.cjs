@@ -75,6 +75,161 @@ function reviewOf(s, impacts, changes = {}) {
   })
 }
 
+test('split previews use the original zero-context patches and keep them out of requests and drafts', async (t) => {
+  const s = selection()
+  const d = s.editor
+  const row = d.rows[0]
+  const renamed =
+    'diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n'
+  const binary = 'diff --git a/bin b/bin\nBinary files a/bin and b/bin differ\n'
+  const files = [
+    { path: 'new', from: 'old', added: 0, deleted: 0 },
+    { path: 'bin', from: '', added: null, deleted: null },
+  ]
+  const reads = []
+  const result = { files, patch: renamed + binary, clipped: false }
+  global.api = {
+    diff: async (request) => {
+      reads.push(request)
+      return result
+    },
+  }
+  t.after(() => delete global.api)
+  d.operation = 'split'
+  d.files = await editor.splitFiles(row)
+  assert.deepEqual(
+    d.files.map((file) => file.patch),
+    [renamed, binary],
+  )
+  assert.deepEqual(reads, [
+    { base: '', target: row.id, ignore: false, context: 0 },
+  ])
+  d.groupMessage = 'Keep the rename'
+  editor.input(s, { dataset: { pathIndex: '0' }, checked: true })
+  const draft = editor.snapshot(s)
+  const request = editor.request(s)
+  assert.deepEqual(request.paths, ['old', 'new'])
+  assert.doesNotMatch(JSON.stringify({ draft, request }), /diff --git/)
+  const restored = editor.restore(draft, d.rows)
+  assert.equal(restored.files, null)
+  row.parents = ['a'.repeat(40)]
+  restored.files = await editor.splitFiles(row)
+  assert.equal(reads[1].base, row.parents[0])
+  assert.deepEqual(restored.files, d.files)
+  result.patch = binary
+  // Never show one file under another name if the patch is ambiguous.
+  assert.ok((await editor.splitFiles(row)).every((file) => !file.patch))
+  result.clipped = true
+  await assert.rejects(editor.splitFiles(row), /truncated/)
+  row.parents.push('b'.repeat(40))
+  await assert.rejects(editor.splitFiles(row), /Merge/)
+  assert.equal(reads.length, 4)
+})
+
+test('browsing a filtered split crosses pages, moves a rename as one undo step and leaves review read-only', (t) => {
+  const s = selection()
+  const render = renderEditor(t, s)
+  const d = s.editor
+  d.operation = 'split'
+  d.groupMessage = 'First'
+  d.splitQuery = 'src/'
+  d.splitPart = 'second'
+  d.files = Array.from({ length: 204 }, (_, i) => ({
+    path: i === 0 ? 'other' : i === 201 ? 'renamed' : 'src/' + i,
+    from: i === 201 ? 'src/original' : '',
+    patch: 'patch ' + i,
+    added: 1,
+    deleted: 0,
+  }))
+  d.paths.add('src/203')
+  const list = {
+    isConnected: true,
+    dataset: { part: '1' },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  }
+  const open = (index) =>
+    editor.showSplitPatch(s, { dataset: { index }, closest: () => list })
+  let preview
+  const drafts = []
+  global.showSplitFile = (options) => {
+    preview = options
+  }
+  global.scheduleDraft = () => drafts.push(structuredClone(editor.snapshot(s)))
+  t.after(() => {
+    delete global.showSplitFile
+    delete global.scheduleDraft
+  })
+  open(1)
+  assert.equal(preview.position, 0)
+  assert.equal(preview.files.length, 202)
+  assert.equal(preview.files.at(-1).path, 'src/202')
+  preview.close(200)
+  assert.match(list.innerHTML, /data-path-index="201"/)
+  assert.equal(editor.snapshot(s), null)
+  assert.equal(drafts.length, 0)
+  open(201)
+  assert.equal(preview.position, 200)
+  const rename = preview.files[preview.position]
+  assert.equal(rename.patch, 'patch 201')
+  assert.equal(preview.move(rename, true), '')
+  assert.equal(preview.inFirst(rename), true)
+  assert.equal(preview.files.length, 202)
+  assert.equal(drafts.length, 1)
+  assert.deepEqual(drafts[0].paths, ['src/203', 'src/original', 'renamed'])
+  assert.doesNotMatch(JSON.stringify(drafts), /patch 201/)
+  preview.close(200)
+  assert.doesNotMatch(list.innerHTML, /data-path-index="201"/)
+  assert.match(list.innerHTML, /data-path-index="202"/)
+  global.announce = () => {}
+  t.after(() => delete global.announce)
+  editor.command(s, 'undoStructure', {}, () => {})
+  assert.deepEqual([...d.paths], ['src/203'])
+  editor.command(s, 'redoStructure', {}, () => {})
+  const before = editor.request(s)
+  const stale = preview
+  s.review = reviewOf(s, [])
+  render()
+  assert.match(stale.move(rename, false), /Reopen/)
+  open(0)
+  assert.equal(preview.move, null)
+  assert.equal(preview.files.length, 202)
+  assert.equal(preview.files[0].path, 'other')
+  preview.close(150)
+  assert.match(list.innerHTML, /151–202 of 202/)
+  assert.equal(drafts.length, 1)
+  assert.deepEqual(editor.request(s), before)
+})
+
+test('a failed move in a patch preview preserves the literal paths, undo history and draft', (t) => {
+  const s = selection()
+  const d = s.editor
+  d.operation = 'split'
+  d.files = [
+    { path: 'new', from: 'old', patch: 'rename' },
+    { path: 'unknown\uFFFD', patch: 'lossy' },
+    { path: 'long', from: 'x'.repeat(4097), patch: 'long rename' },
+    ...Array.from({ length: 4095 }, (_, i) => ({
+      path: String(i),
+      patch: 'text',
+    })),
+  ]
+  d.paths = new Set(d.files.slice(3).map((file) => file.path))
+  const before = [...d.paths]
+  let preview
+  global.showSplitFile = (options) => {
+    preview = options
+  }
+  t.after(() => delete global.showSplitFile)
+  editor.showSplitPatch(s, { dataset: { index: 0 }, closest: () => ({}) })
+  assert.match(preview.move(preview.files[0], true), /4,096 paths/)
+  assert.match(preview.move(preview.files[1], true), /replacement character/)
+  assert.match(preview.move(preview.files[2], true), /too long/)
+  assert.deepEqual([...d.paths], before)
+  assert.equal(editor.snapshot(s), null)
+  assert.equal(d.undoStructure, undefined)
+})
+
 test('split checks the message and both partitions, counting a rename as one file', () => {
   const s = selection()
   const d = s.editor
@@ -440,6 +595,123 @@ test('preview search reaches hidden pages without changing the reviewed plan', (
   assert.equal(result('.*').total, 0)
   assert.equal(editor.snapshot(s), null)
   assert.equal(s.review.affected, 500)
+})
+
+test('selective review jumps across filtered pages and copies only matching original IDs', async (t) => {
+  const s = selection(620)
+  const render = renderEditor(t, s)
+  const rows = s.data.rows
+  s.editor.common.sign = 'sign'
+  s.editor.dirty = true
+  const request = editor.request(s)
+  s.review = reviewOf(
+    s,
+    rows.map(({ id }, i) => ({
+      id,
+      role: 'edit',
+      oldMessage: 'Original',
+      newMessage: i % 2 ? 'Keep' : 'Changed',
+      signature: i % 3 ? 'sign' : '',
+    })),
+    { affected: 1000 },
+  )
+  const plan = structuredClone(s.review)
+  const results = {}
+  let focused
+  const copies = []
+  global.copyWorkspaceText = async (text) => copies.push(text)
+  t.after(() => delete global.copyWorkspaceText)
+  global.document.querySelector = (selector) => {
+    if (selector === '#impactResults') return results
+    return {
+      focus() {
+        focused = selector
+      },
+      scrollIntoView() {},
+    }
+  }
+  const filter = (id, value) =>
+    editor.input(s, { id, value, checked: value, dataset: {} })
+  const mark = (row) =>
+    editor.input(s, { dataset: { viewImpact: row.id }, checked: true })
+  const visible = () =>
+    [...results.innerHTML.matchAll(/data-view-impact="([\da-f]+)"/g)].map(
+      (m) => m[1],
+    )
+  const act = (name, index) => editor.command(s, name, { dataset: { index } })
+  render()
+  filter('impactSide', 'after')
+  filter('impactFind', 'changed')
+  filter('impactKind', 'signatures')
+  const matches = rows.filter((row, i) => i % 2 === 0 && i % 3)
+  assert.ok(matches.length > 150)
+  mark(matches[149])
+  await act('copyImpacts')
+  assert.equal(copies[0], matches.map((row) => row.id).join('\n'))
+  filter('impactHideViewed', true)
+  assert.deepEqual(
+    visible(),
+    matches
+      .filter((_, i) => i !== 149)
+      .slice(0, 150)
+      .map((row) => row.id),
+  )
+  await act('copyImpacts')
+  assert.equal(
+    copies[1],
+    matches
+      .filter((_, i) => i !== 149)
+      .map((row) => row.id)
+      .join('\n'),
+  )
+  filter('impactHideViewed', false)
+  editor.jumpUnviewed(s, 148, 1)
+  assert.equal(visible()[0], matches[150].id)
+  assert.match(focused, /nth-child\(1\)/)
+  editor.jumpUnviewed(s, 0, -1)
+  assert.equal(visible()[148], matches[148].id)
+  assert.match(focused, /nth-child\(149\)/)
+  editor.jumpUnviewed(s, 0, -1)
+  assert.equal(visible().at(-1), matches.at(-1).id)
+  assert.match(
+    focused,
+    new RegExp('nth-child\\(' + (matches.length - 150) + '\\)'),
+  )
+  editor.jumpUnviewed(s, matches.length - 151, 1)
+  assert.equal(visible()[0], matches[0].id)
+  assert.match(focused, /nth-child\(1\)/)
+  filter('impactFind', 'no such message')
+  await act('copyImpacts')
+  assert.equal(copies.length, 2)
+  assert.deepEqual(editor.request(s), request)
+  assert.deepEqual(s.review, plan)
+})
+
+test('oversized review ID lists offer page copying instead of a partial match list', async (t) => {
+  const s = selection()
+  const render = renderEditor(t, s)
+  s.review = reviewOf(
+    s,
+    Array.from({ length: 33000 }, (_, i) => ({
+      id: i.toString(16).padStart(64, '0'),
+      role: 'descendant',
+    })),
+  )
+  let copied
+  global.copyWorkspaceText = (text) => {
+    copied = text
+  }
+  t.after(() => delete global.copyWorkspaceText)
+  assert.match(render(), /Copy page IDs/)
+  editor.command(s, 'copyImpacts', {})
+  assert.equal(
+    copied,
+    s.review.impacts
+      .slice(0, 150)
+      .map((row) => row.id)
+      .join('\n'),
+  )
+  assert.equal(editor.impactPage(s).total, 33000)
 })
 
 test('hiding viewed commits can fill a page without scanning the rest of the review', () => {
@@ -2007,4 +2279,164 @@ test('split refuses unrepresentable literal paths on either side of a rename, in
     assert.equal(editor.input(s, boxes[1]), true)
     assert.deepEqual(editor.snapshot(s).paths, [boundary])
   }
+})
+
+test('reorder finds the correct gap in variable-height rows and leaves text and menus alone', (t) => {
+  const { destination } = require('../../desktop/renderer/editor-controls.js')
+  const rows = [0, 10, 40, 60].map((top, i) => ({
+    getBoundingClientRect: () => ({ top, height: [10, 30, 20, 40][i] }),
+  }))
+  assert.deepEqual(
+    [-2, 5, 20, 25, 48, 50, 76, 99].map((y) => destination(rows, 1, y)),
+    [0, 1, 1, 1, 1, 2, 2, 3],
+  )
+  const s = selection(4)
+  const render = renderEditor(t, s)
+  s.editor.operation = 'reorder'
+  assert.match(render(), /aria-keyshortcuts="Alt\+ArrowUp Alt\+ArrowDown"/)
+  const clicked = []
+  const event = {
+    key: 'ArrowDown',
+    altKey: true,
+    target: {
+      closest: (selector) =>
+        selector === '#editForm .edit-order button'
+          ? {
+              closest: () => ({
+                querySelector: (action) => ({
+                  click: () => clicked.push(action),
+                }),
+              }),
+            }
+          : null,
+    },
+  }
+  assert.equal(editor.key(event, s), true)
+  assert.equal(editor.key({ ...event, key: 'ArrowUp' }, s), true)
+  for (const patch of [
+    { target: { closest: () => null } },
+    { ctrlKey: true },
+    { metaKey: true },
+    { shiftKey: true },
+    { key: 'ArrowRight' },
+    { isComposing: true },
+  ])
+    assert.equal(editor.key({ ...event, ...patch }, s), false)
+  s.review = {}
+  assert.equal(editor.key(event, s), false)
+  s.review = null
+  s.editor.operation = 'squash'
+  assert.equal(editor.key(event, s), false)
+  assert.deepEqual(clicked, ['[data-h=moveDown]', '[data-h=moveUp]'])
+})
+
+test('only a changed reword offers the exact original from the commit, including blank lines', (t) => {
+  const s = selection()
+  const render = renderEditor(t, s)
+  const change = (value) =>
+    editor.input(s, { dataset: { field: 'message' }, value })
+  const original = s.editor.common.original
+  assert.match(render(), /data-h="restoreMessage"[^>]*hidden/)
+  change('New subject')
+  assert.doesNotMatch(render(), /data-h="restoreMessage"[^>]*hidden/)
+  assert.match(render(), /Restore original/)
+  change(original)
+  assert.match(render(), /data-h="restoreMessage"[^>]*hidden/)
+  s.editor.common.mode = 'append'
+  assert.doesNotMatch(render(), /data-h="restoreMessage"/)
+  s.editor.common.mode = 'reword'
+  s.editor.common.original = '\r\nTitle\r\n\r\nBody\r'
+  change('\nTitle\n\nBody\n')
+  assert.equal(s.editor.common.message, s.editor.common.original)
+  assert.match(render(), /data-h="restoreMessage"[^>]*hidden/)
+})
+
+test('known people follow the shared frequency tally, bound the list and include the saved identity once', () => {
+  const signing = require('../../desktop/renderer/signing.js')
+  const { suggestions } = require('../../desktop/renderer/editor-controls.js')
+  const rows = Array.from({ length: 8 }, (_, i) => ({
+    author: 'Name ' + i,
+    email: 'name' + i + '@example.test',
+    committer: 'Other & "Team"',
+    committerEmail: 'other@example.test',
+  }))
+  const saved = { name: 'Saved', email: 'saved@example.test' }
+  const tally = signing.identities(rows)
+  const names = (profile, text = '', trailer = false) =>
+    suggestions(tally, profile, text, trailer).map((p) => p.name)
+  assert.deepEqual(names(saved), [
+    'Other & "Team"',
+    'Name 0',
+    'Name 1',
+    'Name 2',
+    'Name 3',
+    'Saved',
+  ])
+  assert.deepEqual(names(tally[0]), [
+    'Other & "Team"',
+    'Name 0',
+    'Name 1',
+    'Name 2',
+    'Name 3',
+  ])
+  assert.deepEqual(names(saved, 'NAME7@'), ['Name 7'])
+  assert.deepEqual(names(saved, 'co-Authored-by: NaMe 4', true), ['Name 4'])
+  assert.deepEqual(names(saved, 'Saved', true), ['Saved'])
+  assert.deepEqual(names(saved, 'Signed-off-by:', true), [])
+  assert.deepEqual(names(saved, 'unknown'), [])
+  assert.equal(signing.identities(rows), tally)
+  rows.push({ ...rows[0], author: 'New person' })
+  assert.equal(
+    suggestions(signing.identities(rows), null, 'New')[0].name,
+    'New person',
+  )
+})
+
+test('suggestions exclude invalid or misleading identities and trailers too long for the field', () => {
+  const { suggestions } = require('../../desktop/renderer/editor-controls.js')
+  const sample = { name: 'Valid', email: 'here@example.test' }
+  const invalid = [
+    ...[
+      '',
+      ' leading',
+      'trailing ',
+      'X\nY',
+      '<markup>',
+      '\u202eobscured',
+      '�',
+      'two\u2028lines',
+      'x'.repeat(4097),
+    ].map((name) => ({ ...sample, name })),
+    ...['', 'no-at', 'a\tb@c', '<bad>@x', 'x@\u202cy', '�@x', 'x@z '].map(
+      (email) => ({ ...sample, email }),
+    ),
+  ]
+  for (const person of invalid)
+    assert.deepEqual(suggestions([person], person, ''), [])
+  const long = { ...sample, name: 'x'.repeat(4080) }
+  assert.equal(suggestions([long], null, '').length, 1)
+  assert.deepEqual(suggestions([long], long, '', true), [])
+  const [option] = suggestions([sample], null, '', true)
+  const s = selection()
+  const value = 'Co-authored-by: ' + option.label
+  editor.input(s, { dataset: { field: 'trailer' }, value })
+  assert.equal(editor.request(s).edits[0].trailer, value)
+  editor.input(s, {
+    dataset: { field: 'trailer' },
+    value: value + '\nSmuggled: another',
+  })
+  assert.throws(() => editor.request(s), /one trailer/)
+})
+
+test('restored drafts use the reloaded message as the original', async (t) => {
+  const s = selection()
+  s.editor.common.original = 'Untrusted original'
+  s.editor.common.message = 'Draft'
+  s.editor.dirty = true
+  const draft = editor.restore(editor.snapshot(s), s.data.rows)
+  global.api = { detail: async () => s.data.rows[0] }
+  t.after(() => delete global.api)
+  await editor.readRow(draft, draft.rows[0].id)
+  assert.equal(draft.common.original, '\nOriginal 0\n\nBody')
+  assert.equal(draft.common.message, 'Draft')
 })

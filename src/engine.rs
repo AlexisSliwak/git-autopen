@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use autopen_core::{
     git::{BatchCatFile, Git},
     gpg, history,
-    process::check_status,
+    process::{both, check_status},
     profile::MatchField,
     signing,
 };
@@ -104,7 +104,11 @@ fn dispatch(
         }
         ("tracked-files", []) => git.tracked_files()?,
         ("inspect", []) => {
-            let branch = git.capture(&["symbolic-ref", "--quiet", "HEAD"])?;
+            let (branch, profile) = both(
+                || git.capture(&["symbolic-ref", "--quiet", "HEAD"]),
+                || git.optional_profile(),
+            )?;
+            let branch = branch?;
             let branch = if branch.status.code() == Some(1) {
                 String::new()
             } else {
@@ -125,7 +129,7 @@ fn dispatch(
                     |_| "The repository path cannot be displayed reliably. Choose a Unicode path.",
                 )?;
             let mut fields = vec![session.identity.clone(), root, branch];
-            match git.optional_profile() {
+            match profile {
                 Ok(Some(profile)) => {
                     let program = profile.encoded_program()?;
                     let display = profile.display_program();
@@ -188,6 +192,22 @@ fn dispatch(
             let fields = result.desktop_fields(&profile)?;
             return emit(output, &fields).map_err(|error| result.output_error(error));
         }
+        ("graph-snapshot", [scope, order, filter, query, extra @ ..]) if extra.len() <= 1 => git
+            .graph_snapshot(
+                autopen_core::git::GraphQuery {
+                    scope: text(scope)?,
+                    order: text(order)?,
+                    filter: text(filter)?,
+                    query: text(query)?,
+                    offset: 0,
+                    snapshot: "",
+                },
+                extra
+                    .first()
+                    .map(|value| text(value))
+                    .transpose()?
+                    .unwrap_or(""),
+            )?,
         ("graph", [scope, order, filter, query, offset, snapshot]) => git.graph(
             autopen_core::git::GraphQuery {
                 scope: text(scope)?,
@@ -420,6 +440,7 @@ fn framed_request(
             | "detail"
             | "compare-details"
             | "graph"
+            | "graph-snapshot"
             | "diff"
             | "tree"
             | "blob"

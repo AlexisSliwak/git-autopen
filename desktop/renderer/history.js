@@ -15,9 +15,12 @@ const historyIcons = {
   previous: '<path d="M20 12H4m7-7-7 7 7 7"/>',
   file: '<path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h5"/>',
   fold: '<path d="m6 9 6 6 6-6"/>',
+  minus: '<path d="M5 12h14"/>',
+  grip: '<path stroke-width="3" d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01"/>',
   up: '<path d="M12 20V4m-6 6 6-6 6 6"/>',
   down: '<path d="M12 4v16m-6-6 6 6 6-6"/>',
   arrow: '<path d="M4 12h16m-6-6 6 6-6 6"/>',
+  skip: '<path d="m5 6 6 6-6 6m8-12 6 6-6 6"/>',
   diff: '<path d="M4 8h7M7.5 4.5v7M13 17h7M18 4 6 20"/>',
   filter: '<path d="M3 5h18M6 12h12M10 19h4"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2.2c-1 1-2 1-2 2.8m0 3h.01"/>',
@@ -46,6 +49,8 @@ function htmlOptions(items, value) {
 const historyWorkspace = (() => {
   const initial = () => ({
     data: null,
+    external: null,
+    dismissed: new Set(),
     staleHead: false,
     scope: 'head',
     sourceName: '',
@@ -113,9 +118,16 @@ const historyWorkspace = (() => {
     )
       return null
     if (!s.data) return model.historyView
-    if (s.data.rows.length > 2400) return null
-    const view = bookmark()
-    view.position.selected = [...view.position.selected]
+    const saved = bookmark()
+    const view = commitGraph.sessionView(
+      saved,
+      s.data.rows,
+      height(),
+      (rows) =>
+        matchRows({ ...s, ...saved.position, selectionView: null }, rows)
+          .matches?.length ?? rows.length,
+    )
+    if (!view) return null
     return { ...view, pin: s.pin?.id || '', folded: [...s.folded] }
   }
   function bookmark() {
@@ -248,7 +260,9 @@ const historyWorkspace = (() => {
       id: tip,
       kind: 'branch',
     }
-    s.data = { ...s.data, refs }
+    const added = (s.data.added || []).filter((ref) => ref.name !== fullName)
+    added.push({ name: fullName, tip })
+    s.data = { ...s.data, refs, added }
     indexRefs()
   }
   function indexRefs(state = s) {
@@ -393,6 +407,7 @@ const historyWorkspace = (() => {
       ...patch,
     }
     const older = direction === 'older'
+    const many = direction === 'many'
     const saved = ['back', 'forward'].includes(direction) && s[direction].at(-1)
     const previous =
       direction === 'refresh' && s.data && !s.editor && bookmark()
@@ -412,12 +427,16 @@ const historyWorkspace = (() => {
           s.data,
           options,
           (request) => {
-            if (older)
+            if (older || many)
               document.querySelector('.busy-line span').textContent =
-                'Finding older matches · Page ' + ++page + ' of 10'
+                (older ? 'Finding older matches' : 'Loading more history') +
+                ' · Page ' +
+                ++page +
+                ' of 10'
             return api.graph(request)
           },
           older ? olderMatch : undefined,
+          many ? 10 : undefined,
         )
       : located
         ? located.data
@@ -469,6 +488,8 @@ const historyWorkspace = (() => {
       next.review = null
       next.editor = null
       next.staleHead = false
+      next.external = null
+      next.dismissed = new Set()
       next.showBranch = false
       next.branchName = ''
       next.issue = ''
@@ -599,6 +620,58 @@ const historyWorkspace = (() => {
       invalidate(
         'The branch or tip changed. Your edits are intact. Check the current branch and tip before reviewing again.',
       )
+  }
+  // A focus check owns only the notice. The loaded rows, editor and reviewed
+  // plan stay bound to the original graph until an explicit user action.
+  async function observe() {
+    if (!s.data || model.busy || model.pending || s.staleHead) return
+    const { data, scope, order, filter, query, editor, review } = s
+    const operation = editor?.operation
+    const { repo, review: signing, activity } = model
+    try {
+      const current = await api.graphSnapshot({
+        scope,
+        order,
+        filter,
+        query,
+        added: data.added,
+      })
+      if (
+        !current ||
+        model.busy ||
+        model.activity !== activity ||
+        model.repo !== repo ||
+        s.data !== data ||
+        s.editor !== editor ||
+        s.editor?.operation !== operation ||
+        s.review !== review ||
+        model.review !== signing
+      )
+        return
+      s.external = commitGraph.changed(data, current, s.dismissed)
+        ? current
+        : null
+      externalNotice()
+    } catch {
+      // A failed background check is not a reason to interrupt editing.
+    }
+  }
+  function externalNotice() {
+    const notice = document.querySelector('#externalChange')
+    if (!notice) return
+    notice.hidden = !s.external
+    if (!s.external) return
+    const protect = !!(s.editor || s.review || model.review)
+    const moved =
+      s.data.head !== s.external.head || s.data.branch !== s.external.branch
+    const detail = protect
+      ? (moved ? 'The branch or tip moved. ' : 'Other refs changed. ') +
+        (s.editor ? 'Your edits are intact. ' : 'Your review is intact. ') +
+        'Git Autopen rechecks the branch and tip before applying changes.'
+      : 'Refresh to see the latest commits and refs.'
+    const message = notice.querySelector('span')
+    if (message.textContent !== detail) message.textContent = detail
+    notice.querySelector('[data-h=refreshExternal]').hidden = protect
   }
   function reload(patch, sourceName = '') {
     return run('Reading local history…', async () => {
@@ -809,9 +882,12 @@ const historyWorkspace = (() => {
       ${histIcon('forward', 'Next history view · Alt+→', 'arrow', s.forward.length ? '' : 'data-block')}
     </div>`
         : ''
+    const signing = model.repo.profile
+      ? ['preview', 'Preview history signing', 'fingerprint']
+      : ['profile', 'Set up signing profile', 'key-round']
     return `<div class="history-name"><h1 tabindex="-1">History</h1>${navigation}</div><span class="grow"></span>
       <div class="hero history-commands">${s.data ? histButton('finder', 'Go to', 'search', 'quiet') : goToButton()}${actionsButton()}${s.data ? histIcon('reflog', 'Recent HEAD movements · Reflog', 'history') : ''}${histIcon('help', 'Keyboard shortcuts', 'help')}${histIcon('reload', 'Refresh history', 'refresh-cw')}
-      ${model.repo.profile ? button('preview', 'Preview history signing', 'fingerprint', 'mini') : button('profile', 'Set up signing profile', 'key-round', 'mini')}</div>`
+      <button type="button" class="button mini" data-action="${signing[0]}" aria-label="${signing[1]}" title="${signing[1]}">${icon(signing[2])}<span>${signing[1]}</span></button></div>`
   }
   function searchView() {
     if (s.selectionView)
@@ -1018,11 +1094,16 @@ const historyWorkspace = (() => {
               shortBranch(s.data.branch) +
               ' can be edited.'
             : ''
-    return `<div class="history-workspace">${searchView()}
+    return `<div class="history-workspace">
+      <div id="externalChange" class="history-hint" role="status" hidden>
+        <strong>History changed outside Git Autopen</strong><span></span>
+        ${histButton('refreshExternal', 'Refresh', 'refresh-cw', 'quiet')}
+        ${histButton('dismissExternal', 'Dismiss', '', 'quiet')}
+      </div>${searchView()}
       <div id="historyMatches" role="group" aria-label="Matching commits" hidden></div>
       ${hint ? `<div class="history-hint">${icon('alert-circle')}${escape(hint)}</div>` : ''}
       ${s.checked ? `<div class="history-hint">${icon('shield-check')}<span>${escape(s.checked)}</span>${histIcon('hideChecks', 'Dismiss verification summary', 'x')}</div>` : ''}
-      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>← →</kbd> Parent / child</span> <span><kbd>PgUp PgDn</kbd> Page</span> <span><kbd>F3 / Shift F3</kbd> Next / previous match</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>S</kbd> Selected only</span> <span><kbd>${shortcutLabel('Z')}</kbd> Undo selection</span> <span><kbd>${shortcutLabel('C')}</kbd> Copy IDs</span> ${shortcutOwner('F') ? '' : `<span><kbd>${shortcutLabel('F')}</kbd> Search</span>`}${shortcutOwner('P') ? '' : `<span><kbd>${shortcutLabel('P')}</kbd> Go to</span>`} <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>Shift D</kbd> Compare with HEAD</span> <span><kbd>H</kbd> Go to HEAD</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
+      ${s.hotkeys ? `<div class="history-hint history-keys"><span><kbd>↑ ↓</kbd> Inspect</span> <span><kbd>← →</kbd> Parent / child</span> <span><kbd>PgUp PgDn</kbd> Page</span> <span><kbd>F5</kbd> Refresh</span> <span><kbd>F3 / Shift F3</kbd> Next / previous match</span> <span><kbd>Space</kbd> Select</span> <span><kbd>Shift + click</kbd> Range</span> <span><kbd>S</kbd> Selected only</span> <span><kbd>${shortcutLabel('Z')}</kbd> Undo selection</span> <span><kbd>${shortcutLabel('C')}</kbd> Copy IDs</span> ${shortcutOwner('F') ? '' : `<span><kbd>${shortcutLabel('F')}</kbd> Search</span>`}${shortcutOwner('P') ? '' : `<span><kbd>${shortcutLabel('P')}</kbd> Go to</span>`} <span><kbd>E</kbd> Edit</span> <span><kbd>D</kbd> Diff</span> <span><kbd>Shift D</kbd> Compare with HEAD</span> <span><kbd>H</kbd> Go to HEAD</span> <span><kbd>P</kbd> Pin</span> <span><kbd>C</kbd> Compare</span> <span><kbd>Shift F10</kbd> Menu</span> <span><kbd>Alt ← →</kbd> Navigate</span> <span><kbd>Esc</kbd> Back</span> ${histIcon('help', 'Close shortcuts', 'x')}</div>` : ''}
       ${s.query ? `<div class="history-hint">${glyph('search')}<span>Filtered history · ${escape({ follow: 'with renames', code: 'code changes', grep: 'messages' }[s.filter] || s.filter)} · ${escape(s.query)}</span>${['path', 'follow'].includes(s.filter) ? histButton('follow', s.filter === 'path' ? 'Follow renames' : 'Exact path', 'history', 'quiet') : ''}${!s.editor && !s.selectionView ? histButton('revealResult', 'Show in history', 'git-branch', 'quiet', 'title="Find this commit in the unfiltered graph. Back returns to these results."') : ''}${histButton('resetSearch', 'Clear', 'x', 'quiet')}</div>` : ''}
       <div id="comparePin"></div>
       <div id="historySplit" class="history-split ${s.expanded ? 'expanded' : ''} ${s.editor ? 'editing' : ''}">
@@ -1599,7 +1680,7 @@ const historyWorkspace = (() => {
       ${s.undoSelection.length ? histIcon('undoSelection', 'Undo selection · ' + shortcutLabel('Z'), 'undo') : ''}
       ${s.redoSelection.length ? histIcon('redoSelection', 'Redo selection · ' + shortcutLabel('Shift+Z'), 'redo') : ''}
       ${s.data.rows.length ? tools(count, hidden, signed) : ''}
-      ${s.data.more && !s.selectionView ? histButton('more', 'Load more', 'down', 'quiet') : ''}
+      ${s.data.more && !s.selectionView ? histButton('more', 'Load more', 'down', 'quiet') + histButton('morePages', 'Load 2,400', '', 'quiet', 'aria-label="Load 2,400 more commits" title="Load up to 10 more pages"') : ''}
       <span class="grow"></span>
       ${count === 2 ? histButton('compare', 'Compare', 'diff', 'quiet') : ''}
       ${count && model.repo.profile ? histIcon('signMany', 'Sign selected commits', 'fingerprint') : ''}
@@ -1736,6 +1817,7 @@ const historyWorkspace = (() => {
   function mount() {
     const viewport = document.querySelector('#graphViewport')
     if (!viewport || !s.data) return
+    externalNotice()
     dateFormats.clear()
     const parent = viewport.closest('.commit-list')
     parent.style.setProperty('--tree-width', trackWidth() + 'px')
@@ -1894,6 +1976,8 @@ const historyWorkspace = (() => {
       ${s.result ? `<div class="edit-result">${icon('circle-check')}<span>Saved ${short(s.result.newTip)} with a backup.</span>${button('backups', 'Backups', null, 'mini quiet')}${histIcon('clearResult', 'Dismiss confirmation', 'x')}</div>` : ''}
       ${view}`
     if (s.tab === 'files' && s.comparison) diffViewer.mount(s.comparison)
+    if (s.tab === 'edit' && s.editor && !s.review)
+      historyEditor.mount(s, inspector)
   }
   function refresh({
     reveal = false,
@@ -2367,11 +2451,22 @@ const historyWorkspace = (() => {
         )
       case 'reload':
         return reload()
+      case 'refreshExternal':
+        if (s.external && !s.editor && !s.review && !model.review)
+          return reload()
+        break
+      case 'dismissExternal':
+        if (s.external) s.dismissed.add(commitGraph.changeKey(s.external))
+        s.external = null
+        externalNotice()
+        break
       case 'back':
       case 'forward':
         return travel(action)
       case 'more':
         return run('Loading more history…', () => load(true))
+      case 'morePages':
+        return run('Loading more history…', () => load(true, {}, 'many'))
       case 'findOlder':
         return findOlder()
       case 'selection':
@@ -2422,6 +2517,8 @@ const historyWorkspace = (() => {
         return openEditor()
       case 'sign':
         return openEditor(true)
+      case 'splitPatch':
+        return historyEditor.showSplitPatch(s, button)
       case 'expand':
         s.expanded = !s.expanded
         refresh({ reveal: true })
@@ -2731,7 +2828,7 @@ const historyWorkspace = (() => {
   }
   function key(event) {
     if (!s.data || event.isComposing) return false
-    if (s.editor && historyEditor.key(event)) return true
+    if (s.editor && historyEditor.key(event, s)) return true
     if (
       event.key === 'F3' &&
       !event.altKey &&
@@ -2959,6 +3056,7 @@ const historyWorkspace = (() => {
     restoreDraft,
     savedProfileChanged,
     checkHead,
+    observe,
     identities: (match) => signingKeys.identities(s.data?.rows || [], match),
     invalidate,
     hasEditor: () => !!s.editor,

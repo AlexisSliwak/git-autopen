@@ -117,16 +117,17 @@ test('nightlies use the next patch, UTC date and unique workflow run', () => {
   )
 })
 
-test('nightly metadata isolates OS registration, app data and Linux window identity', () => {
+test('switching channels preserves OS registration, shortcuts, data and Linux window identity', () => {
   const stable = packageIdentity()
   const version = releasePlan({ ...main, versions: [manifest.version] }).version
   const nightly = packageIdentity(version)
   assert.equal(stable.version, manifest.version)
   assert.equal(stable.appId, manifest.build.appId)
   assert.equal(nightly.version, version)
-  assert.equal(nightly.productName, 'Git Autopen Nightly')
+  assert.equal(nightly.productName, 'Git Autopen')
   for (const field of ['name', 'productName', 'desktopName', 'appId'])
-    assert.notEqual(nightly[field], stable[field])
+    assert.equal(nightly[field], stable[field])
+  assert.deepEqual(nightly, { ...stable, version })
   for (const invalid of [
     '',
     'nightly',
@@ -201,7 +202,7 @@ test('both channels link directly to exactly the published installers and checks
 })
 
 test('release summaries are bounded plain text and only an unambiguous marker allows installation', () => {
-  const marker = '<!-- git-autopen-data:2 -->'
+  const marker = '<!-- git-autopen-data:3 -->'
   const text = '<img src=x> stays text.'
   const body = [
     marker,
@@ -214,7 +215,8 @@ test('release summaries are bounded plain text and only an unambiguous marker al
   assert.deepEqual(releaseInfo(body), { compatible: true, notes: text })
   for (const extra of [
     marker,
-    '<!-- git-autopen-data:3 -->',
+    '<!-- git-autopen-data:2 -->',
+    '<!-- git-autopen-data:4 -->',
     'git-autopen-data:invalid',
   ])
     assert.equal(releaseInfo(body + '\n' + extra).compatible, false)

@@ -3,10 +3,16 @@
 class HistoryDraftMismatch extends Error {}
 
 const historyEditor = (() => {
+  const controls =
+    typeof module !== 'undefined'
+      ? require('./editor-controls.js')
+      : editorControls
   const datesApi =
     typeof module !== 'undefined' ? require('./graph.js') : commitGraph
   const diffApi =
     typeof module !== 'undefined' ? require('./diff.js') : diffViewer
+  const { nextUnviewed, fitsClipboard } =
+    typeof module !== 'undefined' ? require('./review-list.js') : reviewList
   const operations = {
     edit: 'Edit metadata & signatures',
     squash: 'Squash commits',
@@ -38,6 +44,7 @@ const historyEditor = (() => {
     shift: '',
     shiftField: 'both',
   })
+  const originalMessage = (row) => row.message.replace(/\n$/, '')
   function forRow(row, { sign = false, reword = true } = {}) {
     const fields = newFields()
     if (row)
@@ -54,7 +61,7 @@ const historyEditor = (() => {
     if (sign) fields.sign = 'sign'
     else if (reword && row && canReword(row)) {
       fields.mode = 'reword'
-      fields.message = row.message.replace(/\n$/, '')
+      fields.message = originalMessage(row)
       fields.original = fields.message
     }
     return fields
@@ -133,6 +140,9 @@ const historyEditor = (() => {
     const row = await api.detail(id)
     if (row.id !== id)
       throw new Error('Unexpected commit. Open the selection again.')
+    const fields = d.rows.length === 1 ? d.common : d.overrides.get(id)
+    if (fields?.mode === 'reword' && canReword(row))
+      fields.original = originalMessage(row)
     if (d.rows.length === 1) d.rows[0] = row
     else {
       // Keep the graph's bounded subjects stable as full messages arrive.
@@ -155,7 +165,11 @@ const historyEditor = (() => {
       throw new Error(
         'The diff is truncated. Choose a smaller commit to split.',
       )
-    return data.files
+    const parts = diffApi.sections(data.patch)
+    // Keep splitting usable if Git's sections cannot be paired reliably.
+    // The patch is view state, never part of the path set or draft.
+    if (parts.length !== data.files.length) return data.files
+    return data.files.map((file, index) => ({ ...file, patch: parts[index] }))
   }
   const active = (d) =>
     d.scope === 'all' ? d.common : d.overrides.get(d.scope) || d.inspected
@@ -422,7 +436,16 @@ const historyEditor = (() => {
     problem.textContent = ''
   }
   function field(key, label, value, placeholder = '', extra = '') {
-    return `<label class="edit-field"><span>${label}</span><input data-field="${key}" id="edit-${key}" maxlength="4096" value="${escape(value)}" placeholder="${escape(placeholder)}" ${extra}></label>`
+    const suggest = [
+      'author',
+      'email',
+      'committer',
+      'committerEmail',
+      'trailer',
+    ].includes(key)
+      ? 'role="combobox" aria-autocomplete="list" aria-controls="editPeople" aria-expanded="false" autocomplete="off"'
+      : ''
+    return `<label class="edit-field"><span>${label}</span><input data-field="${key}" ${suggest} id="edit-${key}" maxlength="4096" value="${escape(value)}" placeholder="${escape(placeholder)}" ${extra}></label>`
   }
   function select(key, label, options, value) {
     return `<label class="edit-field"><span>${label}</span><select data-field="${key}" id="edit-${key}">${htmlOptions(options, value)}</select></label>`
@@ -438,6 +461,16 @@ const historyEditor = (() => {
     // preserve messages that start with one when a draft is rendered again.
     return `<label class="edit-field"><span>${label}</span><textarea maxlength="1048576" id="edit-${key}" rows="${rows}" data-field="${key}" placeholder="${escape(placeholder)}" ${hasSubject ? 'aria-describedby="messageInfo"' : ''}>
 ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="messageInfo">${messageInfo(value)}</p>` : ''}`
+  }
+  function restoreButton(f) {
+    if (f.mode !== 'reword' || f.original === undefined) return ''
+    return histButton(
+      'restoreMessage',
+      'Restore original',
+      'undo',
+      'quiet',
+      f.message === f.original ? 'hidden' : '',
+    )
   }
   function person(f, author) {
     const key = author ? 'changeAuthor' : 'changeCommitter',
@@ -953,7 +986,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     const profile = model.repo.profile
     return `${editScope(d)}
       ${single && !canReword(single) ? '<p class="key-warning">This message cannot be safely edited as plain UTF-8.</p>' : ''}
-      <div class="edit-group">${select('mode', 'Message', options, f.mode)}${body}
+      <div class="edit-group">${select('mode', 'Message', options, f.mode)}${body}${restoreButton(f)}
         ${canEditSubjects(d) ? histButton('editSubjects', 'Edit subjects', 'edit', 'quiet') : ''}
         ${field('trailer', 'Trailer (optional)', f.trailer, 'Co-authored-by: Name <you@example.com>')}</div>
       <div class="edit-group"><h3>Identity and time</h3>${person(f, true)}${person(f, false)}${dates(f)}</div>
@@ -969,7 +1002,8 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         f.sign,
       )}
       ${profile ? `<p class="edit-note">${icon('key-round')} ${escape(profile.name)} · ${escape(profile.fingerprint.slice(-12))} · ${escape(profile.match)}</p>` : `<p class="edit-note">Unsigned metadata edits work without a key.</p>${button('profile', 'Set up signing profile', 'key-round', 'mini quiet')}`}
-      ${f.sign === 'remove' ? '<p class="key-warning">Only existing signatures that verify with the saved key can be removed.</p>' : ''}</div>`
+      ${f.sign === 'remove' ? '<p class="key-warning">Only existing signatures that verify with the saved key can be removed.</p>' : ''}</div>
+      <div id="editPeople" popover="manual" role="listbox" aria-label="Known people"></div>`
   }
   function moveControl(d, i, short) {
     const index = `data-index="${i}"`
@@ -978,9 +1012,9 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       return histButton(
         'moveTo',
         String(i + 1),
-        'fold',
+        'grip',
         'quiet order-position',
-        `${index} title="${label}…" aria-label="${label}… Currently ${i + 1}"`,
+        `${index} title="Drag, choose a position or use Alt+↑ / Alt+↓" aria-label="${label}… Currently ${i + 1}" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"`,
       )
     // Build one position menu on demand, even for a 128-commit series.
     return `<select id="edit-position" aria-label="${label}" ${index}>${htmlOptions(
@@ -1070,15 +1104,13 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         (split ? 'file selection.' : 'order change.'),
     )
   }
-  function selectPaths(d, boxes, action) {
+  function assignPaths(d, files, action) {
     const paths = new Set(d.paths)
     let issue = ''
-    for (const box of boxes) {
-      const file = d.files[Number(box.dataset.pathIndex)]
-      const checked = !action
-        ? box.checked
-        : action === 'invertPaths'
-          ? !box.checked
+    for (const file of files) {
+      const checked =
+        action === 'invertPaths'
+          ? !d.paths.has(file.path)
           : action === 'includePaths'
       // A rename is a single choice containing both literal paths.
       for (const path of [file.from, file.path].filter(Boolean)) {
@@ -1095,12 +1127,25 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     // Reject the whole action before it can exceed the draft format's limit.
     if (paths.size > 4096)
       issue = 'Choose at most 4,096 paths. Renames count as two paths.'
-    if (issue) toast(issue)
-    else if (
+    if (issue) return issue
+    if (
       paths.size !== d.paths.size ||
       [...paths].some((path) => !d.paths.has(path))
     )
       setStructure(d, 'paths', paths)
+    return ''
+  }
+  function selectPaths(d, boxes, action) {
+    const files = Array.from(
+      boxes,
+      (box) => d.files[Number(box.dataset.pathIndex)],
+    )
+    const issue = assignPaths(
+      d,
+      files,
+      action || (boxes[0].checked ? 'includePaths' : 'excludePaths'),
+    )
+    if (issue) toast(issue)
     for (const box of boxes) {
       box.checked = d.paths.has(d.files[Number(box.dataset.pathIndex)].path)
     }
@@ -1118,14 +1163,87 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     return `<strong>${first} in first · ${total - first} in second</strong>
       ${warn ? '<span class="split-warning">Leave at least one file in each commit.</span>' : ''}`
   }
+  function splitMatches(d) {
+    const first = d.splitPart === 'first'
+    const second = d.splitPart === 'second'
+    const matches = diffApi.matchingFiles(d.files, d.splitQuery || '')
+    return first || second
+      ? matches.filter((index) => d.paths.has(d.files[index].path) === first)
+      : matches
+  }
+  function patchButton(file, index) {
+    return file.patch
+      ? histIcon(
+          'splitPatch',
+          'Preview changes in ' + file.path,
+          'diff',
+          `data-index="${index}" aria-haspopup="dialog"`,
+        )
+      : ''
+  }
+  function showSplitPatch(s, button) {
+    const { editor: d, review } = s
+    if (d?.operation !== 'split' || !d.files?.length) return
+    const group =
+      review &&
+      reviewFilters.get(review)?.fileGroups?.[
+        button.closest('.review-file-page')?.dataset.part
+      ]
+    if (review && !group) return
+    const index = Number(button.dataset.index)
+    // Freeze the matches as the dialog opens so moving the current file
+    // never replaces the patch under the reader in a filtered list.
+    const matches = group ? null : splitMatches(d)
+    const position = group ? index : matches.indexOf(index)
+    const files = group ? group.files : matches.map((i) => d.files[i])
+    if (!files[position]?.patch) return
+    const list = button.closest('.review-file-page, #splitResults')
+    const original = d.paths
+    function move(file, first) {
+      if (s.editor !== d || s.review || d.operation !== 'split')
+        return 'Reopen the split editor to move this file.'
+      const issue = assignPaths(
+        d,
+        [file],
+        first ? 'includePaths' : 'excludePaths',
+      )
+      if (!issue) {
+        clearProblem(button.form, button)
+        scheduleDraft()
+      }
+      return issue
+    }
+    showSplitFile({
+      files,
+      position,
+      inFirst: (file) => d.paths.has(file.path),
+      summary: () => splitSummary(d),
+      move: review ? null : move,
+      close(at) {
+        if (!list.isConnected || s.editor !== d || s.review !== review) return
+        const target = group ? at : matches[at]
+        if (group) {
+          const offset = at - (at % pageSize)
+          if (group.offset !== offset) {
+            group.offset = offset
+            list.innerHTML = reviewFilePage(group)
+          }
+        } else if (d.paths !== original || at !== position) {
+          d.splitFirst = target
+          list.innerHTML = splitResults(d)
+        }
+        const selector = '[data-h="splitPatch"]'
+        const active = list.querySelector(`${selector}[data-index="${target}"]`)
+        if (active) active.focus()
+        else if (!focusNeighbor(list, selector, 'index', target))
+          refocus('#splitPart')
+      },
+    })
+  }
   function splitResults(d) {
     const first = d.splitPart === 'first'
     const second = d.splitPart === 'second'
-    let matches = diffApi.matchingFiles(d.files, d.splitQuery || '')
-    if (first || second)
-      matches = matches.filter(
-        (index) => d.paths.has(d.files[index].path) === first,
-      )
+    const matches = splitMatches(d)
     // Moving a file can remove the page's anchor. Prefer its next neighbor,
     // or the previous page if the last match disappeared.
     const anchor =
@@ -1164,9 +1282,9 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
       ${page.indices
         .map((i) => {
           const file = d.files[i]
-          return `<label><input type="checkbox" data-path-index="${i}" ${d.paths.has(file.path) ? 'checked' : ''}>
+          return `<div class="split-file"><label><input type="checkbox" data-path-index="${i}" ${d.paths.has(file.path) ? 'checked' : ''}>
           <bdi>${fileLabel(file)}</bdi>
-          <span class="split-lines">${file.added === null ? 'Binary' : `<span>+${file.added}</span> −${file.deleted}`}</span></label>`
+          <span class="split-lines">${file.added === null ? 'Binary' : `<span>+${file.added}</span> −${file.deleted}`}</span></label>${patchButton(file, i)}</div>`
         })
         .join('')}`
   }
@@ -1174,6 +1292,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
     if (!d.files?.length)
       return '<p class="edit-note">This commit has no file changes.</p>'
     return `<fieldset class="split-paths"><legend>Files in first commit</legend>
+      ${d.files[0].patch ? '' : '<p class="edit-note">Patch previews unavailable. Git returned a different number of patches and files.</p>'}
       <div class="split-filters">
         <input type="search" aria-label="Filter changed files" placeholder="Filter paths, including old names" id="splitFind" value="${escape(d.splitQuery)}" maxlength="4096">
         <select id="splitPart" aria-label="Filter by proposed commit">${htmlOptions(
@@ -1268,7 +1387,7 @@ ${escape(value)}</textarea></label>${hasSubject ? `<p class="edit-note" id="mess
         'Keep the oldest commit message and identity. Fold later file changes into it.',
       drop: 'Remove commits that have the same tree as their single parent. The root is protected.',
       reorder:
-        'Choose a position or use the arrows to move a commit. Overlapping changes are refused during review.',
+        'Drag a numbered handle, choose a position or use Alt+↑ / Alt+↓. Overlapping changes are refused during review.',
       split:
         'Checked files go in the first commit. Unchecked files keep the original message.',
     }
@@ -1367,7 +1486,14 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
       : skippedImpact(item, s)
         ? 'Skipped · parent changed'
         : escape(role || item.role)
-    return `<article tabindex="-1"><header>${glyph('commit')}<code title="${item.id}">${item.id.slice(0, 10)}</code>
+    const copy = histButton(
+      'copyImpact',
+      item.id.slice(0, 10),
+      'copy',
+      'quiet',
+      `data-id="${item.id}" title="Copy original commit ID · ${item.id}" aria-label="Copy original commit ID ${item.id}"`,
+    )
+    return `<article tabindex="-1" ${viewed ? 'aria-keyshortcuts="J K V N Shift+N"' : ''}><header>${copy}
       <span>${label}</span>${item.signature ? `<span>${icon('fingerprint')}${escape(signature || item.signature)}</span>` : ''}
       ${viewed}
       ${adjust ? histButton('editImpact', 'Edit', 'edit', 'quiet', `data-id="${item.id}" aria-label="Edit commit ${item.id.slice(0, 10)} in this group"`) : ''}</header>
@@ -1411,7 +1537,7 @@ ${emphasize(newValue, span?.rightEnd)}</pre></div></div>`
         <span>${offset + 1}–${end} of ${files.length}</span>
         ${control(end, 'Next', 'arrow')}</div>`
         : ''
-    return `${pages}${shown.map((file) => `<code tabindex="-1"><bdi>${fileLabel(file)}</bdi></code>`).join('')}${pages}`
+    return `${pages}${shown.map((file, index) => `<div class="split-file"><code tabindex="-1"><bdi>${fileLabel(file)}</bdi></code>${patchButton(file, offset + index)}</div>`).join('')}${pages}`
   }
   function splitReview(s) {
     const filters = reviewFilters.get(s.review)
@@ -1533,7 +1659,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     <div class="impact-progress edit-note">
       <span id="impactProgress" role="status">${reviewProgress(r)}</span>
       <label class="edit-checkbox"><input type="checkbox" id="impactHideViewed" aria-controls="impactResults" ${filters.hideViewed ? 'checked' : ''}>Hide viewed</label>
-      <span>J/K to move · V to mark</span>
+      <span>J/K to move · V to mark · N to skip viewed</span>
     </div>`
   }
   const impactTerms = new WeakMap()
@@ -1619,6 +1745,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       hideViewed,
       viewed,
     } = {},
+    limit = pageSize,
   ) {
     const { impacts } = s.review
     const needle = query.trim().toLowerCase()
@@ -1626,11 +1753,12 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     const match = kind === 'all' ? null : categories[kind][1]
     const filtered = !!(terms || match || hideViewed)
     let total = 0
-    const items = []
+    let items
     if (!terms && !match && !(hideViewed && viewed?.size)) {
       total = impacts.length
-      items.push(...impacts.slice(offset, offset + pageSize))
+      items = impacts.slice(offset, offset + limit)
     } else {
+      items = []
       // A text query can skip descendants for which only a hex ID is available.
       const textOnly = terms && (side !== 'all' || /[^a-f0-9]/.test(needle))
       const size = textOnly ? terms.withText.length : impacts.length
@@ -1646,11 +1774,11 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
           )
         )
           continue
-        if (total >= offset && items.length < pageSize) items.push(impacts[i])
+        if (total >= offset && items.length < limit) items.push(impacts[i])
         total++
         // Only listed IDs can be marked. With no other filter we already
         // know the total, so marking a row need not scan the remaining pages.
-        if (!terms && !match && items.length === pageSize) {
+        if (!terms && !match && items.length === limit) {
           total = impacts.length - viewed.size
           break
         }
@@ -1659,10 +1787,58 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     return {
       items,
       total,
-      previous: offset > 0 ? Math.max(0, offset - pageSize) : null,
-      next: offset + pageSize < total ? offset + pageSize : null,
+      previous: offset > 0 ? Math.max(0, offset - limit) : null,
+      next: offset + limit < total ? offset + limit : null,
       filtered,
     }
+  }
+  function allMatches(s, filters) {
+    if (filters.total === s.review.impacts.length) return s.review.impacts
+    if (filters.total === filters.page.length) return filters.page
+    return impactPage(s, { ...filters, offset: 0 }, Infinity).items
+  }
+  function jumpUnviewed(s, index, step) {
+    const filters = reviewFilters.get(s.review)
+    if (!filters?.total) return
+    const { viewed, page, offset, total } = filters
+    const find = (rows, start) =>
+      start === -1
+        ? rows.findIndex((item) => !viewed.has(item.id))
+        : nextUnviewed(rows, viewed, start, step)
+    // Stay on the rendered page whenever possible. Only crossing its edge
+    // can require another pass through a large filtered review.
+    let next = find(page, index)
+    if (
+      total > page.length &&
+      (index === -1
+        ? offset || next < 0
+        : next < 0 || (next - index) * step < 0)
+    )
+      next = find(allMatches(s, filters), index === -1 ? -1 : offset + index)
+    else if (next >= 0) next += offset
+    if (next < 0)
+      return toast(
+        index === -1
+          ? 'All matching commits viewed.'
+          : 'No other unviewed commits in this list.',
+      )
+    const target = next - (next % pageSize)
+    if (offset !== target) {
+      filters.offset = target
+      updateImpacts(s)
+    }
+    refocus(`.impact-list article:nth-child(${next - target + 1})`)
+  }
+  function copyImpacts(s, filters) {
+    if (!filters.total) return
+    const pageOnly = !fitsClipboard(filters.page, filters.total)
+    const rows = pageOnly ? filters.page : allMatches(s, filters)
+    const count = rows.length.toLocaleString()
+    return copyWorkspaceText(
+      rows.map((row) => row.id).join('\n'),
+      'Original commit IDs',
+      `Copied ${count} original commit ID${rows.length === 1 ? '' : 's'}${pageOnly ? ' from this page' : ''}.`,
+    )
   }
   function impactResults(s) {
     const r = s.review
@@ -1677,6 +1853,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       return impactResults(s)
     }
     filters.page = items
+    filters.total = total
     const nav = (index, label, graphic) =>
       histButton(
         'pageImpacts',
@@ -1698,11 +1875,37 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       : !pages
         ? `${total.toLocaleString()} ${filtered ? (total === 1 ? 'match' : 'matches') : 'commits'}.`
         : `Showing ${(offset + 1).toLocaleString()}–${(offset + items.length).toLocaleString()} of ${total.toLocaleString()}${filtered ? ' matches' : ''}.`
+    const first =
+      total > 1
+        ? histButton(
+            'firstUnviewed',
+            'First unviewed',
+            '',
+            'quiet',
+            'title="Jump to the first unviewed match. On a card use N or Shift+N to skip viewed commits."',
+          )
+        : ''
+    const copy = fitsClipboard(items, total)
+      ? histButton(
+          'copyImpacts',
+          'Copy matching IDs',
+          'copy',
+          'quiet',
+          'title="Copy original commit IDs across all matching pages"',
+        )
+      : histButton(
+          'copyImpacts',
+          'Copy page IDs',
+          'copy',
+          'quiet',
+          'title="Too many matching IDs for the clipboard. Copy this page or narrow the results."',
+        )
     return `${
       r.impacts.length > 1
         ? `<div class="impact-count">
         <p class="edit-note" role="status">${count}
         ${filtered ? `Apply still covers all ${r.affected.toLocaleString()} affected commits.` : ''}</p>
+        ${first}${total ? copy : ''}
         ${filtered ? histButton('clearImpacts', 'Clear filters', 'x', 'quiet') : ''}
         ${pages}
       </div>`
@@ -1830,6 +2033,25 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     <div class="edit-footer">${histButton('discardEdit', 'Cancel', '', 'quiet')}<span class="grow"></span>
       <button type="submit" class="button primary mini" id="previewEdits" title="Review changes (${mac ? '⌘' : 'Ctrl+'}Enter)" aria-keyshortcuts="${mac ? 'Meta' : 'Control'}+Enter" ${disabled(d.operation !== 'edit' && d.rows.length > 128)}>${icon('scan-line')}Review changes</button></div></form>`
   }
+  function mount(s, refresh) {
+    const form = document.querySelector('#editForm')
+    const d = s.editor
+    const people = form?.querySelector('#editPeople')
+    if (people) controls.suggestPeople(form, people)
+    const list = form?.querySelector('.edit-order')
+    if (list && d.operation === 'reorder')
+      controls.reorder(list, (from, next) => {
+        if (
+          !form.isConnected ||
+          s.review ||
+          d !== s.editor ||
+          d.operation !== 'reorder'
+        )
+          return
+        move(d, from, next, refresh)
+        scheduleDraft()
+      })
+  }
   function viewImpact(s, id, checked) {
     const filters = reviewFilters.get(s.review)
     const index = filters.page.findIndex((item) => item.id === id)
@@ -1911,7 +2133,15 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       const before = d.overrides.size
       const edited = d.overrides.has(d.scope) && hasEdits(active(d))
       beginOverride(d)
-      active(d)[key] = el.type === 'checkbox' ? el.checked : el.value
+      const fields = active(d)
+      fields[key] = el.type === 'checkbox' ? el.checked : el.value
+      if (key === 'message' && fields.mode === 'reword') {
+        // Textareas normalize CRLF to LF. Restoring must keep the commit bytes.
+        if (el.value === fields.original?.replace(/\r\n?/g, '\n'))
+          fields.message = fields.original
+        const restore = el.form?.querySelector('[data-h=restoreMessage]')
+        if (restore) restore.hidden = fields.message === fields.original
+      }
       if (
         el.form &&
         d.scope !== 'all' &&
@@ -2067,7 +2297,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     } else if (key === 'mode') {
       beginOverride(d)
       const f = active(d)
-      if (value === 'reword') f.original = target(d).message.replace(/\n$/, '')
+      if (value === 'reword') f.original = originalMessage(target(d))
       f.textByMode = { ...f.textByMode, [f.mode]: f.message }
       f.mode = value
       f.message = f.textByMode[value] ?? (value === 'reword' ? f.original : '')
@@ -2101,6 +2331,13 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       return showScope(s, id, refresh)
     }
     const filters = reviewFilters.get(s.review)
+    if (action === 'firstUnviewed') return jumpUnviewed(s, -1, 1)
+    if (action === 'copyImpact') {
+      const item = filters.page.find((row) => row.id === button.dataset.id)
+      if (item) return copyWorkspaceText(item.id, 'Original commit ID')
+      return
+    }
+    if (action === 'copyImpacts') return copyImpacts(s, filters)
     if (action === 'pageReviewFiles') {
       const list = button.closest('.review-file-page')
       const group = filters.fileGroups[list.dataset.part]
@@ -2141,6 +2378,20 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     const d = s.editor
     if (!d) return
     if (s.review) return reviewCommand(s, action, button, refresh)
+    if (action === 'restoreMessage') {
+      const fields = active(d)
+      if (fields.mode !== 'reword' || fields.original === undefined) return
+      const input = button.form.querySelector('#edit-message')
+      input.focus()
+      input.select()
+      // Chromium puts this replacement on the field's native undo stack.
+      document.execCommand(
+        fields.original ? 'insertText' : 'delete',
+        false,
+        fields.original,
+      )
+      return
+    }
     if (action === 'editSubjects' || action === 'editShownSubjects')
       return showSubjects(s, action)
     if (action === 'pageSubjects')
@@ -2363,13 +2614,13 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     else choices[search ? 0 : i + (key === 'ArrowDown' ? 1 : -1)]?.focus()
     return true
   }
-  function impactKey(event) {
+  function impactKey(event, s) {
     const { target, key } = event
-    if (target.id === 'impactFind' && key === 'Enter') {
+    if (!event.shiftKey && target.id === 'impactFind' && key === 'Enter') {
       refocus('.impact-list article')
       return true
     }
-    if (!/^[jkv]$/i.test(key)) return false
+    if (!/^[jkvn]$/i.test(key)) return false
     const card = target.closest?.('.impact-list article')
     if (
       !card ||
@@ -2378,6 +2629,13 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       )
     )
       return false
+    if (key.toLowerCase() === 'n') {
+      if (!card.querySelector('[data-view-impact]')) return false
+      const index = [...card.parentElement.children].indexOf(card)
+      jumpUnviewed(s, index, event.shiftKey ? -1 : 1)
+      return true
+    }
+    if (event.shiftKey) return false
     if (key.toLowerCase() === 'v') {
       const checkbox = card.querySelector('[data-view-impact]')
       if (!checkbox) return false
@@ -2398,8 +2656,14 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     }
     return true
   }
-  function key(event) {
-    if (event.altKey || event.isComposing) return false
+  function key(event, s) {
+    if (event.isComposing) return false
+    if (event.altKey)
+      return (
+        !s?.review &&
+        s?.editor?.operation === 'reorder' &&
+        controls.orderKey(event)
+      )
     if (
       !event.ctrlKey &&
       !event.metaKey &&
@@ -2423,6 +2687,17 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       }
       return true
     }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      event.target.matches?.('.impact-list article') &&
+      shortcutCombination(event) === 'C' &&
+      !shortcutOwner('C') &&
+      document.getSelection().isCollapsed
+    ) {
+      if (!event.repeat)
+        event.target.querySelector('[data-h=copyImpact]').click()
+      return true
+    }
     if ((event.ctrlKey || event.metaKey) && /^[zy]$/i.test(event.key)) {
       const binding = shortcutCombination(event)
       if (
@@ -2442,8 +2717,8 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
       if (!event.repeat && !control.disabled) control.click()
       return true
     }
+    if (!event.ctrlKey && !event.metaKey && impactKey(event, s)) return true
     if (event.shiftKey) return false
-    if (!event.ctrlKey && !event.metaKey && impactKey(event)) return true
     if (
       event.key.toLowerCase() === 'f' &&
       (mac
@@ -2490,6 +2765,7 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
   }
   return {
     operations,
+    mount,
     view,
     create,
     input,
@@ -2503,7 +2779,9 @@ ${escape(combined.text)}</pre>${combined.complete ? histButton('editSquash', 'Ed
     restore,
     readRow,
     splitFiles,
+    showSplitPatch,
     impactPage,
+    jumpUnviewed,
     scopePage,
   }
 })()

@@ -97,7 +97,9 @@ impl Profile {
                 &self.fingerprint,
                 expected_commits,
             )),
-            Signer::Ssh(key) => Session::Ssh(crate::ssh::SshSigningSession::new(key)?),
+            Signer::Ssh(key) => {
+                Session::Ssh(crate::ssh::SshSigningSession::new(key, expected_commits)?)
+            }
         }))
     }
 

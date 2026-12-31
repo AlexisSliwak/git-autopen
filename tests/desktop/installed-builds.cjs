@@ -1,8 +1,10 @@
 // This test installs real packages. Never run it on a developer's desktop.
 const assert = require('node:assert/strict')
-const { execFileSync, spawnSync } = require('node:child_process')
-const { createHash } = require('node:crypto')
+const { execFileSync, spawn, spawnSync } = require('node:child_process')
+const { createHash, randomBytes } = require('node:crypto')
+const { once } = require('node:events')
 const {
+  copyFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -155,14 +157,67 @@ async function update(oldDir, nextDir, from, to) {
   assert.equal(result, true)
 }
 
+// Installer runs noninteractively on the hosted Mac. Stand in for the
+// supervisor after it exits so the installed app must check its own receipt,
+// initialize the renderer and paint a frame before acknowledging the switch.
+async function macRestart(executable, from, to) {
+  const id = randomBytes(16).toString('hex')
+  const stage = path.join(data, '.update-' + id)
+  const record = path.join(data, 'update-pending.json')
+  const ready = path.join(stage, 'updated.ready')
+  mkdirSync(stage, { mode: 0o700 })
+  copyFileSync(
+    path.join(runtime(executable).resources, 'engine', 'autopen-update'),
+    path.join(stage, 'autopen-update'),
+  )
+  writeFileSync(
+    record,
+    JSON.stringify({ id, pid: process.pid, from, to, kind }),
+    { flag: 'wx' },
+  )
+  const child = spawn(executable, [], {
+    cwd: path.dirname(executable),
+    env: {
+      ...process.env,
+      GIT_AUTOPEN_UPDATE: id,
+      GIT_AUTOPEN_PHASE: 'updated',
+    },
+    stdio: 'inherit',
+    timeout: 120000,
+    killSignal: 'SIGKILL',
+  })
+  await once(child, 'spawn')
+  const exited = once(child, 'exit')
+  const running = () => child.exitCode === null && child.signalCode === null
+  try {
+    for (let i = 0; i < 900 && running(); i++) {
+      if (existsSync(ready) && readFileSync(ready, 'utf8') === to) break
+      await delay(100)
+    }
+    assert.ok(running(), 'Installed app exited before it was ready')
+    assert.equal(readFileSync(ready, 'utf8'), to)
+    writeFileSync(path.join(stage, 'updated.accepted'), '', { flag: 'wx' })
+    for (let i = 0; i < 100 && running() && existsSync(stage); i++)
+      await delay(100)
+    assert.ok(running() && !existsSync(stage) && !existsSync(record))
+    console.log('Installed renderer confirmed ' + to)
+  } finally {
+    if (running()) child.kill()
+    await exited
+  }
+}
+
 async function verify(executable, version) {
   assert.equal(location(), executable)
-  await checkInstallation(
-    runtime(executable),
-    kind,
+  assert.ok(existsSync(executable), 'Missing installed executable')
+  const current = runtime(executable)
+  assert.equal(
+    readFileSync(path.join(current.resources, 'update-version'), 'utf8').split(
+      '\n',
+    )[0],
     version,
-    AbortSignal.timeout(20000),
   )
+  await checkInstallation(current, kind, version, AbortSignal.timeout(20000))
   assert.equal(readFileSync(draft, 'utf8'), 'saved draft')
   assert.equal(readFileSync(note, 'utf8'), 'keep')
   await preferences.load()
@@ -235,7 +290,15 @@ async function exercise() {
       ui('restart', executable, to)
       assert.ok(!existsSync(path.join(data, 'update-pending.json')))
       ui('shortcut', executable, to, link)
-    } else install(installer(b, to))
+    } else {
+      await preferences.change(
+        'global',
+        'channel',
+        to === stable ? 'stable' : 'nightly',
+      )
+      install(installer(b, to))
+      await macRestart(executable, from, to)
+    }
     await verify(executable, to)
   }
   if (!windows) return

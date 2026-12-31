@@ -9,6 +9,7 @@ const {
   applyUpdate,
   startup,
   checkInstallation,
+  macReceiptOwnsApp,
   guid,
 } = require('../../desktop/installation.cjs')
 const { dataMarker } = require('../../desktop/release-info.cjs')
@@ -168,6 +169,45 @@ test('native settings allow a downgrade in place and reject development copies',
     ),
     /original shortcut/,
   )
+})
+
+test('a macOS receipt must own the exact executable in Applications on the startup volume', () => {
+  const info = [
+    'package-id: ' + manifest.build.appId,
+    'version: 0.5.0',
+    'volume: /',
+    'location: Applications',
+    'install-time: 1798729103',
+  ].join('\n')
+  const binary = 'Git Autopen.app/Contents/MacOS/Git Autopen'
+  const files = [
+    'Git Autopen.app',
+    'Git Autopen.app/Contents',
+    binary,
+    binary + ' Helper',
+  ].join('\n')
+  assert.equal(macReceiptOwnsApp(info, files), true)
+  assert.equal(
+    macReceiptOwnsApp(
+      info.replace('Applications', '/Applications'),
+      './' + binary,
+    ),
+    true,
+  )
+  for (const [receipt, entries] of [
+    [
+      info.replace(manifest.build.appId, manifest.build.appId + '.nightly'),
+      files,
+    ],
+    [info.replace('volume: /', 'volume: /Volumes/Other'), files],
+    [info.replace('Applications', 'Users/Other/Applications'), files],
+    [info.replace('location:', 'unknown:'), files],
+    [info, 'Git Autopen.app'],
+    [info, binary + ' Helper'],
+    [info, 'Other/' + binary],
+    ['', files],
+  ])
+    assert.equal(macReceiptOwnsApp(receipt, entries), false)
 })
 
 test('the recovery tag must be exact, published, compatible and complete', async () => {

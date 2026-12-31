@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
+const { realpathSync } = require('node:fs')
 
 function git(...args) {
   const cwd = process.env.AUTOPEN_TEST_REPO
@@ -282,10 +283,9 @@ async function appearance({
     await click('[data-action=showInFolder]')
     await waitFor(() => locations.length === 1)
     await js('window.autopen.showInFolder("another-folder")')
-    assert.deepEqual(locations, [
-      process.env.AUTOPEN_TEST_REPO,
-      process.env.AUTOPEN_TEST_REPO,
-    ])
+    // The Windows temporary folder can use an 8.3 alias for the user name.
+    const worktree = realpathSync.native(process.env.AUTOPEN_TEST_REPO)
+    assert.deepEqual(locations, [worktree, worktree])
   } finally {
     shell.showItemInFolder = original
   }
@@ -1110,13 +1110,22 @@ async function pages({ win, js, click, text, expect, shot, fill }) {
   await text('Open a Git repository')
   await click('.hero [data-action=pick]')
   await text('240+ commits')
+  // Initial bounds are clamped to the primary display on small runners.
+  win.setSize(1380, 880)
+  await expect('document.querySelector(".commit-list").clientWidth > 680')
   await shot('load-more')
   await atMaxZoom({ win, js, expect }, 'Load more history')
   await footer({ win, js, click, expect, fill })
   await reorder({ win, js, click, text, expect, shot })
   await click('[data-check]')
+  const selected = await js(
+    'document.querySelector(".commit-row.selected.focused").dataset.oid',
+  )
   await js('document.querySelector("#graphViewport").scrollTop=840')
-  await expect('document.querySelector("#graphViewport").scrollTop===840')
+  // scrollTop changes before the next frame replaces the virtualized rows.
+  await expect(
+    'document.querySelector("#graphViewport").scrollTop===840 && Number(document.querySelector(".commit-row")?.getAttribute("aria-posinset")) > 1',
+  )
   const position = () =>
     js(`[
     document.querySelector('.commit-row').getAttribute('aria-setsize'),
@@ -1124,6 +1133,7 @@ async function pages({ win, js, click, text, expect, shot, fill }) {
     document.querySelector('#graphViewport').getAttribute('aria-activedescendant'),
     document.querySelector('#graphCount').innerText]`)
   const before = await position()
+  assert.deepEqual(before, ['240', 840, null, '1 selected'])
   // Let any focus check from the pointer test leave the two-second throttle.
   await new Promise((resolve) => setTimeout(resolve, 2050))
   git('tag', 'external-while-scrolled')
@@ -1189,7 +1199,8 @@ async function pages({ win, js, click, text, expect, shot, fill }) {
   const saved = (await js('window.autopen.state()')).historyView
   assert.equal(saved.count, 2400)
   assert.equal(saved.position.scroll, 840)
-  assert.equal(saved.position.selected.length, 1)
+  assert.equal(saved.position.focus, selected)
+  assert.deepEqual(saved.position.selected, [selected])
   await click('[data-page=history]')
   await expect('!!document.querySelector("[data-h=more]")')
   await click('[data-h=more]')

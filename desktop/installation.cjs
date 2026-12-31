@@ -30,6 +30,8 @@ const {
 } = require('./releases.cjs')
 
 const guid = '8097e62e-3b80-5581-8f9d-2edecca9b002'
+const macId = 'com.gitautopen.desktop'
+const macBinary = 'Git Autopen.app/Contents/MacOS/Git Autopen'
 const helper = 'autopen-update' + (process.platform === 'win32' ? '.exe' : '')
 const marker = 'update-pending.json'
 const kinds = ['exe', 'pkg', 'deb', 'rpm']
@@ -40,14 +42,29 @@ const unavailable =
 const interrupted =
   'The previous update was interrupted. Check the running version in Settings → Updates before trying again.'
 const run = promisify(execFile)
-async function query(program, args, signal) {
+async function query(program, args, signal, maxBuffer = 16384) {
   const { stdout } = await run(program, args, {
     signal,
     windowsHide: true,
     timeout: 10000,
-    maxBuffer: 16384,
+    maxBuffer,
   })
   return stdout.trim()
+}
+
+// A reverse lookup with pkgutil --file-info can omit the owning receipt.
+// Check our package directly. Its file list is relative to its install root.
+function macReceiptOwnsApp(info, files) {
+  const lines = info.split('\n')
+  return (
+    lines.includes('package-id: ' + macId) &&
+    lines.includes('volume: /') &&
+    (lines.includes('location: Applications') ||
+      lines.includes('location: /Applications')) &&
+    files
+      .split('\n')
+      .some((file) => file === macBinary || file === './' + macBinary)
+  )
 }
 
 async function registered(executable, kind, signal) {
@@ -76,17 +93,12 @@ async function registered(executable, kind, signal) {
     )
   }
   if (process.platform === 'darwin') {
-    if (
-      kind !== 'pkg' ||
-      executable !== '/Applications/Git Autopen.app/Contents/MacOS/Git Autopen'
-    )
+    if (kind !== 'pkg' || executable !== '/Applications/' + macBinary)
       return false
-    const receipt = await query(
-      '/usr/sbin/pkgutil',
-      ['--file-info', executable],
-      signal,
-    )
-    return /^pkgid:\s*com\.gitautopen\.desktop$/m.test(receipt)
+    const pkgutil = '/usr/sbin/pkgutil'
+    const info = await query(pkgutil, ['--pkg-info', macId], signal)
+    const files = await query(pkgutil, ['--files', macId], signal, 1024 * 1024)
+    return macReceiptOwnsApp(info, files)
   }
   if (executable !== '/opt/git-autopen-desktop/git-autopen-desktop')
     return false
@@ -466,4 +478,10 @@ async function startup(data, version, env = process.env) {
     kind,
   }
 }
-module.exports = { applyUpdate, startup, checkInstallation, guid }
+module.exports = {
+  applyUpdate,
+  startup,
+  checkInstallation,
+  guid,
+  macReceiptOwnsApp,
+}
